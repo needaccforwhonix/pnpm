@@ -26,6 +26,7 @@ use super::{
     same_path,
     warn,
 };
+use pnpm_exportable_manifest::override_publish_config;
 use pnpm_fs::write_atomic;
 use pnpm_local_spec::LocalSpec;
 #[cfg(windows)]
@@ -303,13 +304,17 @@ pub(super) fn copy_project(src: PathBuf, dest: &Path, files: CopyFiles) -> miett
 /// project: that one keeps naming the copy, so the deploy does not
 /// depend on the source checkout. A specifier that already names the
 /// copy from `deploy_dir` is left as declared, so a source `readPackage`
-/// hook still matches it.
+/// hook still matches it. The `publishConfig` overrides are applied as
+/// `pnpm pack` applies them.
 pub(super) fn apply_deploy_hook(deploy_dir: &Path, project_dir: &Path) -> miette::Result<()> {
     let mut manifest =
         PackageManifest::from_path(pnpm_package_manifest::project_manifest_path(deploy_dir))
             .wrap_err("read deployed manifest")?;
     rebase_local_specifiers(manifest.value_mut(), project_dir, deploy_dir);
     apply_deploy_manifest_hook(manifest.value_mut());
+    if let Some(manifest) = manifest.value_mut().as_object_mut() {
+        override_publish_config(manifest);
+    }
     manifest.save().wrap_err("write deployed manifest")
 }
 

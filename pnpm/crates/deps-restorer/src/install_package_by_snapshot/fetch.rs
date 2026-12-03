@@ -10,7 +10,11 @@ use crate::{
     CreateVirtualDirBySnapshot,
     create_virtual_store::requires_build_from_cas_paths,
 };
-use pnpm_config::NodeLinker;
+use pnpm_config::{
+    DeployedManifest,
+    DeployedManifests,
+    NodeLinker,
+};
 use pnpm_directory_fetcher::{
     CopyFiles,
     DirectoryFetchOutput,
@@ -28,6 +32,7 @@ use pnpm_package_manifest::PackageBin;
 use pnpm_reporter::{
     LogEvent,
     LogLevel,
+    PnpmLog,
     ProgressLog,
     ProgressMessage,
     Reporter,
@@ -157,6 +162,43 @@ pub(super) fn fetch_directory_resolution(
         walk_directory(lexical_normalize(&workspace_root.join(&dir_resolution.directory)), files)
             .map_err(InstallPackageBySnapshotError::DirectoryFetch)?;
     Ok((pnpm_fs::cas_paths_from_paths(output.files_map), output.exists))
+}
+
+/// Swap the fetched `package.json` of a workspace package that `pnpm deploy`
+/// installs for its published form.
+fn use_deployed_manifest<Reporter: self::Reporter>(
+    deployed_manifests: &DeployedManifests,
+    source_dir: &Path,
+    cas_paths: &mut pnpm_fs::CasPaths,
+    requester: &str,
+) {
+    if !cas_paths.contains_key("package.json") {
+        return;
+    }
+    let Some(deployed) = dunce::canonicalize(source_dir)
+        .ok()
+        .and_then(|source_dir| deployed_manifests.get(&source_dir))
+    else {
+        return;
+    };
+    match deployed {
+        DeployedManifest::Published(manifest_path) => {
+            cas_paths.insert(
+                "package.json".to_string(),
+                pnpm_fs::StoreFile::new(manifest_path.clone()),
+            );
+        }
+        DeployedManifest::Unpublishable { reason } => {
+            Reporter::emit(&LogEvent::Pnpm(PnpmLog {
+                level: LogLevel::Warn,
+                message: format!(
+                    "Deploying {} with its package.json unchanged: {reason}",
+                    source_dir.display(),
+                ),
+                prefix: requester.to_string(),
+            }));
+        }
+    }
 }
 
 /// The directory fetch every directory resolution goes through.
@@ -336,12 +378,20 @@ impl InstallPackageBySnapshot<'_> {
                 // `import_indexed_dir` hardlink-or-copy from those
                 // source paths into the slot / hoisted directory just
                 // like they would from a CAS-resident entry.
-                fetch_directory_resolution(
+                let (mut cas_paths, exists) = fetch_directory_resolution(
                     self.ctx.workspace_root,
                     dir_resolution,
                     CopyFiles::from_deploy_all_files(config.deploy_all_files),
-                )
-                .map(|(cas_paths, exists)| without_metadata(cas_paths, exists))
+                )?;
+                if let Some(deployed_manifests) = &config.deployed_manifests {
+                    use_deployed_manifest::<Reporter>(
+                        deployed_manifests,
+                        &self.ctx.workspace_root.join(&dir_resolution.directory),
+                        &mut cas_paths,
+                        self.ctx.requester,
+                    );
+                }
+                Ok(without_metadata(cas_paths, exists))
             }
             // Runtime artifacts (Node.js / Bun / Deno). `Binary`
             // and `Variations` carry a `BinaryResolution` describing
