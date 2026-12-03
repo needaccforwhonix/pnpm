@@ -356,7 +356,6 @@ impl InstallPackageBySnapshot<'_> {
         &self,
         fetch: SnapshotFetch<'_>,
     ) -> Result<FetchedCasPaths, InstallPackageBySnapshotError> {
-        let config = self.ctx.config;
         // Named local so both git fetchers can borrow it across their
         // `.await` without depending on temporary-lifetime extension.
         let allow_build = self.allow_build();
@@ -366,32 +365,7 @@ impl InstallPackageBySnapshot<'_> {
                 .await
                 .map(|(cas_paths, extracted)| (cas_paths, extracted, true)),
             LockfileResolution::Directory(dir_resolution) => {
-                // Injected workspace dep (`file:./local-pkg` with
-                // `dependenciesMeta[*].injected = true`). The source
-                // dir resolves as
-                // `path.resolve(opts.lockfileDir, resolution.directory)`
-                // and the fetcher returns `local: true` with a
-                // `filesMap` that points directly at the source files
-                // (no CAFS write). The `files_map` keys are the
-                // forward-slash relative paths, the values are the
-                // source paths, and downstream `link_file` /
-                // `import_indexed_dir` hardlink-or-copy from those
-                // source paths into the slot / hoisted directory just
-                // like they would from a CAS-resident entry.
-                let (mut cas_paths, exists) = fetch_directory_resolution(
-                    self.ctx.workspace_root,
-                    dir_resolution,
-                    CopyFiles::from_deploy_all_files(config.deploy_all_files),
-                )?;
-                if let Some(deployed_manifests) = &config.deployed_manifests {
-                    use_deployed_manifest::<Reporter>(
-                        deployed_manifests,
-                        &self.ctx.workspace_root.join(&dir_resolution.directory),
-                        &mut cas_paths,
-                        self.ctx.requester,
-                    );
-                }
-                Ok(without_metadata(cas_paths, exists))
+                self.fetch_directory::<Reporter>(dir_resolution)
             }
             // Runtime artifacts (Node.js / Bun / Deno). `Binary`
             // and `Variations` carry a `BinaryResolution` describing
@@ -426,6 +400,36 @@ impl InstallPackageBySnapshot<'_> {
                 })
             }
         }
+    }
+
+    /// Injected workspace dep (`file:./local-pkg` with
+    /// `dependenciesMeta[*].injected = true`). The source dir resolves as
+    /// `path.resolve(opts.lockfileDir, resolution.directory)` and the
+    /// fetcher returns `local: true` with a `filesMap` that points directly
+    /// at the source files (no CAFS write). The `files_map` keys are the
+    /// forward-slash relative paths, the values are the source paths, and
+    /// downstream `link_file` / `import_indexed_dir` hardlink-or-copy from
+    /// those source paths into the slot / hoisted directory just like they
+    /// would from a CAS-resident entry.
+    fn fetch_directory<Reporter: self::Reporter>(
+        &self,
+        dir_resolution: &DirectoryResolution,
+    ) -> Result<FetchedCasPaths, InstallPackageBySnapshotError> {
+        let config = self.ctx.config;
+        let (mut cas_paths, exists) = fetch_directory_resolution(
+            self.ctx.workspace_root,
+            dir_resolution,
+            CopyFiles::from_deploy_all_files(config.deploy_all_files),
+        )?;
+        if let Some(deployed_manifests) = &config.deployed_manifests {
+            use_deployed_manifest::<Reporter>(
+                deployed_manifests,
+                &self.ctx.workspace_root.join(&dir_resolution.directory),
+                &mut cas_paths,
+                self.ctx.requester,
+            );
+        }
+        Ok(without_metadata(cas_paths, exists))
     }
 
     async fn fetch_snapshot_tarball<Reporter: self::Reporter>(
