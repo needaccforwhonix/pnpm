@@ -158,10 +158,17 @@ pub(super) fn fetch_directory_resolution(
     dir_resolution: &DirectoryResolution,
     files: CopyFiles,
 ) -> Result<(pnpm_fs::CasPaths, bool), InstallPackageBySnapshotError> {
-    let output =
-        walk_directory(lexical_normalize(&workspace_root.join(&dir_resolution.directory)), files)
-            .map_err(InstallPackageBySnapshotError::DirectoryFetch)?;
+    let output = walk_directory(directory_resolution_dir(workspace_root, dir_resolution), files)
+        .map_err(InstallPackageBySnapshotError::DirectoryFetch)?;
     Ok((pnpm_fs::cas_paths_from_paths(output.files_map), output.exists))
+}
+
+/// The source directory a directory resolution is fetched from.
+fn directory_resolution_dir(
+    workspace_root: &Path,
+    dir_resolution: &DirectoryResolution,
+) -> PathBuf {
+    lexical_normalize(&workspace_root.join(&dir_resolution.directory))
 }
 
 /// Swap the fetched `package.json` of a workspace package that `pnpm deploy`
@@ -402,15 +409,10 @@ impl InstallPackageBySnapshot<'_> {
         }
     }
 
-    /// Injected workspace dep (`file:./local-pkg` with
-    /// `dependenciesMeta[*].injected = true`). The source dir resolves as
-    /// `path.resolve(opts.lockfileDir, resolution.directory)` and the
-    /// fetcher returns `local: true` with a `filesMap` that points directly
-    /// at the source files (no CAFS write). The `files_map` keys are the
-    /// forward-slash relative paths, the values are the source paths, and
-    /// downstream `link_file` / `import_indexed_dir` hardlink-or-copy from
-    /// those source paths into the slot / hoisted directory just like they
-    /// would from a CAS-resident entry.
+    /// The files of an injected local directory, imported straight from
+    /// the source without a store write. Under `pnpm deploy` the
+    /// `package.json` is the published one, see
+    /// [`pnpm_config::DeployedManifests`].
     fn fetch_directory<Reporter: self::Reporter>(
         &self,
         dir_resolution: &DirectoryResolution,
@@ -424,7 +426,7 @@ impl InstallPackageBySnapshot<'_> {
         if let Some(deployed_manifests) = &config.deployed_manifests {
             use_deployed_manifest::<Reporter>(
                 deployed_manifests,
-                &self.ctx.workspace_root.join(&dir_resolution.directory),
+                &directory_resolution_dir(self.ctx.workspace_root, dir_resolution),
                 &mut cas_paths,
                 self.ctx.requester,
             );

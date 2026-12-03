@@ -21,8 +21,9 @@ use pnpm_fs::write_atomic;
 use pnpm_package_manifest::safe_read_package_json_from_dir;
 use std::fs;
 
-/// The published manifests of the workspace packages a deploy installs, as
-/// `pnpm pack` writes them, with the scripts kept. The files live in a
+/// The published manifests of the workspace packages, as `pnpm pack` writes
+/// them, with the scripts kept. The deploy install uses the ones of the
+/// packages it installs. The files live in a
 /// directory inside the deploy target until this value is dropped, so drop
 /// it only once the deploy install has imported them.
 pub(super) struct PublishedManifests {

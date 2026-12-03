@@ -126,7 +126,8 @@ Since v12.16.0, it checks the source workspace lockfile against [`minimumRelease
   installed with its `package.json` as `pnpm pack` writes it, with its
   `scripts` kept. The `publishConfig` overrides apply, and its `workspace:`
   and `catalog:` specifiers become the versions they resolve to. The
-  `package.json` in the workspace does not change.
+  `package.json` in the workspace does not change. A project whose manifest is
+  `package.yaml` or `package.json5` is installed with it unchanged.
 * If such a project has a `workspace:` specifier that pnpm cannot resolve to a
   version, for example because the target project has no `version` field, the
   project is installed with its `package.json` unchanged, and pnpm prints a
