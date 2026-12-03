@@ -201,6 +201,10 @@ mod build_workspace_state_tests;
 /// the connect at once on every OS, with no name to resolve.
 const PARTIAL_INSTALL_LOCKFILE: &str = text_block! {
     "lockfileVersion: '9.0'"
+    "settings:"
+    "  autoInstallPeers: true"
+    "  excludeLinksFromLockfile: false"
+    "  addMissingPeerTypes: true"
     "importers:"
     "  .:"
     "    dependencies:"

@@ -71,7 +71,15 @@ fn install_via_pnpr_rejects_a_lockfile_resolved_without_project_scoped_optional_
     let mut older_server = mockito::Server::new();
     let done = serde_json::json!({
         "type": "done",
-        "lockfile": { "lockfileVersion": "9.0", "importers": { ".": {} } },
+        "lockfile": {
+            "lockfileVersion": "9.0",
+            "settings": {
+                "autoInstallPeers": true,
+                "excludeLinksFromLockfile": false,
+                "addMissingPeerTypes": true,
+            },
+            "importers": { ".": {} },
+        },
     });
     let resolve_mock = older_server
         .mock("POST", "/-/pnpr/v0/resolve")

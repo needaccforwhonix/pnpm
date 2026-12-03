@@ -238,6 +238,12 @@ fn changed_settings(
     ) {
         changed.push(ChangedSetting::ExcludeLinksFromLockfile);
     }
+    if pnpm_lockfile::add_missing_peer_types_changed(
+        recorded,
+        pnpm_lockfile::recorded_add_missing_peer_types(Some(settings)),
+    ) {
+        changed.push(ChangedSetting::AddMissingPeerTypes);
+    }
     changed.extend(changed_flags(recorded, settings));
     if pnpm_lockfile::recorded_peers_suffix_max_length(recorded)
         != pnpm_lockfile::recorded_peers_suffix_max_length(Some(settings))
@@ -272,9 +278,8 @@ fn changed_flags<'a>(
     settings: &'a LockfileSettings,
 ) -> impl Iterator<Item = ChangedSetting> + 'a {
     type RecordedFlag = fn(Option<&LockfileSettings>) -> bool;
-    let flags: [(ChangedSetting, RecordedFlag); 4] = [
+    let flags: [(ChangedSetting, RecordedFlag); 3] = [
         (ChangedSetting::DedupePeers, pnpm_lockfile::recorded_dedupe_peers),
-        (ChangedSetting::AddMissingPeerTypes, pnpm_lockfile::recorded_add_missing_peer_types),
         (
             ChangedSetting::ProjectScopedOptionalPeers,
             pnpm_lockfile::recorded_project_scoped_optional_peers,

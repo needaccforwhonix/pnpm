@@ -24,6 +24,7 @@ const LOCKFILE: &str = "lockfileVersion: '9.0'
 settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
+  addMissingPeerTypes: true
   injectWorkspacePackages: true
 
 importers:

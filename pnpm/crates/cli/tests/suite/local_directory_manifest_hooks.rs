@@ -184,7 +184,7 @@ fn package_extensions_on_an_injected_directory_outside_the_patterns_pass_frozen_
     let extensions = [
         (
             "packageExtensions:\n  peer@1.0.0:\n    peerDependencies:\n      host: 1.0.0\n",
-            "    peerDependencies:\n      host: 1.0.0\n",
+            "      host: 1.0.0\n",
         ),
         (
             "packageExtensions:\n  peer@1.0.0:\n    dependencies:\n      host: workspace:../host\n",

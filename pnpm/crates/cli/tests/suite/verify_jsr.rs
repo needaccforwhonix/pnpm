@@ -21,6 +21,7 @@ use tempfile::{
 const JSR_LOCKFILE: &str = r"lockfileVersion: '9.0'
 
 settings:
+  addMissingPeerTypes: true
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 

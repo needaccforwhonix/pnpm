@@ -20,7 +20,7 @@ fn fixture() -> CommandTempCwd<()> {
     fixture
 }
 
-const LOCKFILE: &str = "lockfileVersion: '9.0'\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\nimporters:\n  .: {}\n";
+const LOCKFILE: &str = "lockfileVersion: '9.0'\nsettings:\n  addMissingPeerTypes: true\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\nimporters:\n  .: {}\n";
 
 #[test]
 fn queries_do_not_create_a_manifest() {

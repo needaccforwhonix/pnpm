@@ -48,6 +48,10 @@ fn build_tarball_with_postinstall(name: &str, version: &str) -> (Vec<u8>, String
 fn shape_mismatched_lockfile_yaml(name: &str, version: &str, integrity: &str) -> String {
     format!(
         "lockfileVersion: '9.0'
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+  addMissingPeerTypes: true
 importers:
   .:
     dependencies:
