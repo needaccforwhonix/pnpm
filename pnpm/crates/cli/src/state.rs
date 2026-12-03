@@ -1,31 +1,61 @@
-pub(crate) use project_installability::ProjectHost;
+pub(crate) use project_installability::{
+    ProjectHost,
+    host_requirements,
+};
 
-use derive_more::{Display, Error};
-use miette::Diagnostic;
+use derive_more::{
+    Display,
+    Error,
+};
+use miette::{
+    Diagnostic,
+    WrapErr,
+};
 use pipe_trait::Pipe;
 use pnpm_config::Config;
-use pnpm_lockfile::{LazyLockfile, MaybeLazyLockfile};
-use pnpm_network::{ForInstallsError, ThrottledClient};
+use pnpm_lockfile::{
+    LazyLockfile,
+    MaybeLazyLockfile,
+};
+use pnpm_network::{
+    ForInstallsError,
+    ThrottledClient,
+};
 use pnpm_package_is_installable::InstallabilityError;
 use pnpm_package_manager::{
-    CommandLockfile, DedicatedProjectInstall, ResolvedPackages, SharedInstallCaches,
+    CommandLockfile,
+    DedicatedProjectInstall,
+    ResolvedPackages,
+    SharedDevPreinstall,
+    SharedInstallCaches,
     WorkspaceDependenciesInstalled,
 };
-use pnpm_package_manifest::{PackageManifest, PackageManifestError};
+use pnpm_package_manifest::{
+    PackageManifest,
+    PackageManifestError,
+};
 use pnpm_reporter::LogEvent;
 use pnpm_tarball::MemCache;
 use std::{
-    path::{Path, PathBuf},
+    path::{
+        Path,
+        PathBuf,
+    },
     sync::Arc,
 };
 
+type DedicatedWorkspaceStates =
+    Vec<(&'static Config, pnpm_package_manager::InstalledWorkspaceState)>;
+
 /// What the per-project installs of a workspace whose projects keep their
-/// own lockfiles share: the tarball cache every [`State`] carries, and the
-/// rest of [`SharedInstallCaches`].
+/// own lockfiles share: the tarball cache every [`State`] carries, the rest
+/// of [`SharedInstallCaches`], and the workspace root's [`SharedDevPreinstall`].
 #[derive(Default, Clone)]
 pub(crate) struct DedicatedCaches {
     pub(crate) tarballs: Arc<MemCache>,
     pub(crate) install: SharedInstallCaches,
+    pub(crate) dev_preinstall: SharedDevPreinstall,
+    pub(crate) installed_states: Option<Arc<std::sync::Mutex<DedicatedWorkspaceStates>>>,
 }
 
 /// Application state when running `pacquet run` or `pacquet install`.
@@ -72,9 +102,7 @@ pub(crate) fn command_lockfile<'a>(
     path: &'a Path,
 ) -> miette::Result<CommandLockfile<'a>> {
     let source = MaybeLazyLockfile::Lazy(lockfile);
-    let document = source
-        .get()
-        .map_err(|err| miette::Report::new(err).wrap_err("load the lockfile"))?;
+    let document = source.get().wrap_err("load the lockfile")?;
     Ok(CommandLockfile { document, source, path: Some(path) })
 }
 
@@ -93,6 +121,9 @@ pub enum InitStateError {
 
     #[diagnostic(transparent)]
     Installability(#[error(source)] Box<InstallabilityError>),
+
+    #[display("loading the project runtime lockfile: {_0}")]
+    Lockfile(#[error(not(source))] String),
 }
 
 impl State {
@@ -134,6 +165,7 @@ impl State {
             dedicated: Some(DedicatedProjectInstall {
                 caches: caches.install.clone(),
                 dependencies_installed,
+                dev_preinstall: caches.dev_preinstall.clone(),
             }),
             discovered_workspace: workspace,
             ..self
@@ -158,8 +190,8 @@ impl State {
     }
 
     /// The lazy wanted lockfile [`Self::init`] would build. Split out
-    /// so a caller with work between here and the install — project
-    /// discovery above all — can build it first and start its
+    /// so a caller with work between here and the install (project
+    /// discovery above all) can build it first and start its
     /// [`LazyLockfile::prefetch`] over that work, handing the result to
     /// [`Self::init_with_lockfile`].
     #[must_use]
@@ -199,7 +231,8 @@ impl State {
             &config.tls_by_uri,
             &config.network_settings(),
         )
-        .map(|client| Arc::new(client.with_max_sockets_per_host(config.max_sockets)))
+        .map(|client| client.with_max_sockets_per_host(config.max_sockets))
+        .map(Arc::new)
         .map_err(InitStateError::Network)
     }
 
@@ -223,7 +256,7 @@ impl State {
         })
     }
 
-    /// The directory of the project the command runs in — where its
+    /// The directory of the project the command runs in, where its
     /// `package.json` lives.
     pub fn project_dir(&self) -> &Path {
         self.manifest
@@ -283,12 +316,7 @@ fn load_or_create_manifest(
 }
 
 fn apply_runtime_on_fail(mut manifest: PackageManifest, config: &Config) -> PackageManifest {
-    if let Some(runtime_on_fail) = config.runtime_on_fail {
-        pnpm_package_manifest::apply_runtime_on_fail_override(
-            manifest.value_mut(),
-            runtime_on_fail.as_str(),
-        );
-    }
+    pnpm_package_manager::apply_runtime_on_fail(config, &mut manifest);
     manifest
 }
 
@@ -305,7 +333,10 @@ pub(crate) fn check_root_project_engine(
     else {
         return Ok(());
     };
-    let Some(requirements) = pnpm_deps_restorer::project_host_requirements(manifest.value()) else {
+    let Some(requirements) = pnpm_deps_restorer::project_host_requirements(
+        manifest.value(),
+        config.runtime_on_fail.map(pnpm_config::RuntimeOnFail::as_str),
+    ) else {
         return Ok(());
     };
     let host = ProjectHost::new(config, project_dir);

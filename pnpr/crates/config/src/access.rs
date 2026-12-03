@@ -1,29 +1,19 @@
 use super::{
-    AccessList, AccessToken, BTreeSet, Deserialize, IndexMap, RegistryError, TeamDirectory, Teams,
+    AccessList,
+    AccessToken,
+    BTreeSet,
+    Deserialize,
+    RegistryError,
+    Serialize,
 };
 
-/// One `packages:` map value: `access` / `publish` / `unpublish` are
-/// permission lists (the built-in `$all` / `$authenticated` / `$anonymous`
-/// pseudo-groups, bare account IDs, and `team:<id>` references to the owning
-/// registry's declared teams), compiled into the owning registry's
-/// [`pnpr_policy::PackageRules`]. An omitted field falls back to the registry-level
-/// default. The map key set doubles as the registry's declared namespace, so
-/// one declaration routes, filters, and authorizes.
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PackageAccess {
-    pub access: Option<AccessSpec>,
-    pub publish: Option<AccessSpec>,
-    pub unpublish: Option<AccessSpec>,
-}
-
 /// A YAML permission value: a sequence of tokens, or a scalar naming exactly
-/// one token. Every entry is taken verbatim — there is no whitespace
+/// one token. Every entry is taken verbatim; there is no whitespace
 /// splitting inside a scalar or a sequence element, so a multi-token list
 /// must be a YAML sequence (`access: [$authenticated, admin]`). Verdaccio's
 /// space-separated form (`access: $authenticated admin`) is rejected with a
 /// pointer at the sequence syntax rather than silently misread as one token.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AccessSpec {
     One(String),
@@ -41,117 +31,36 @@ impl AccessSpec {
     }
 
     /// Compile into an [`AccessList`], rejecting any entry that is not a
-    /// single well-formed token ([`validate_access_token`]) and binding
-    /// `team:` references to the owning registry's `teams` — a team the
-    /// roster does not hold at load is an error, so a typo cannot silently
-    /// become a grant to nobody. The returned error is the reason only; the
+    /// single well-formed token ([`validate_access_token`]). A `team:<id>`
+    /// entry is not checked against the teams that exist: a team that does
+    /// not exist has no members. The returned error is the reason only; the
     /// caller prefixes the registry/field context it alone knows.
-    pub(super) fn to_access_list(&self, teams: &TeamDirectory) -> Result<AccessList, String> {
-        let declared = teams.snapshot();
+    pub(super) fn to_access_list(&self) -> Result<AccessList, String> {
         let mut tokens = Vec::with_capacity(self.entries().len());
         for entry in self.entries() {
             validate_access_token(entry)?;
             tokens.push(match entry.strip_prefix("team:") {
-                Some(team) if declared.contains_key(team) => {
-                    AccessToken::Team { id: team.to_string(), directory: teams.clone() }
-                }
-                Some(_) => {
-                    return Err(format!(
-                        "access token {entry:?} references a team this registry does not \
-                         declare{}",
-                        declared_teams(&declared),
-                    ));
-                }
+                Some(id) => AccessToken::Team(id.to_string()),
                 None => AccessToken::from(entry.as_str()),
             });
         }
         Ok(AccessList::new(tokens))
     }
-
-    /// Account IDs in declared order, rejecting access tokens among the members.
-    pub(super) fn member_names(&self) -> Result<&[String], String> {
-        for member in self.entries() {
-            validate_member_name(member)?;
-        }
-        Ok(self.entries())
-    }
-}
-
-/// The declared team IDs for an undeclared-reference error, so a typo'd
-/// `team:` token points at what exists.
-pub(super) fn declared_teams(teams: &Teams) -> String {
-    if teams.is_empty() {
-        return " (it declares no `teams:`)".to_string();
-    }
-    let names = teams
-        .keys()
-        .map(|name| format!("{name:?}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("; its declared teams are {names}")
-}
-
-pub(super) fn build_teams(
-    registry: &str,
-    file: &IndexMap<String, TeamFile>,
-) -> Result<Teams, RegistryError> {
-    let mut teams = Teams::default();
-    for (team, record) in file {
-        validate_team_name(team)
-            .map_err(|reason| RegistryError::InvalidConfig {
-                reason: format!("registry {registry:?} has an invalid team name: {reason}"),
-            })?;
-        validate_team_name(&record.name)
-            .map_err(|reason| RegistryError::InvalidConfig {
-                reason: format!(
-                    "registry {registry:?} team {team:?} has an invalid name: {reason}",
-                ),
-            })?;
-        if teams
-            .values()
-            .any(|existing: &pnpr_policy::Team| existing.name == record.name)
-        {
-            return Err(RegistryError::InvalidConfig {
-                reason: format!(
-                    "registry {registry:?} team {team:?} has duplicate team name {:?}",
-                    record.name,
-                ),
-            });
-        }
-        let members = record.members
-            .member_names()
-            .map_err(|reason| RegistryError::InvalidConfig {
-                reason: format!(
-                    "registry {registry:?} team {team:?} has an invalid member list: {reason}",
-                ),
-            })?;
-        teams.insert(
-            team.clone(),
-            pnpr_policy::Team::new(&record.name, members.iter().cloned().collect()),
-        );
-    }
-    Ok(teams)
-}
-
-/// Compile a permission list given as its tokens, with the rules YAML
-/// applies: each entry is one well-formed token, and a `team:` reference must
-/// name a team `teams` holds.
-pub fn compile_access_list(
-    entries: Vec<String>,
-    teams: &TeamDirectory,
-) -> Result<AccessList, String> {
-    AccessSpec::Many(entries).to_access_list(teams)
 }
 
 /// Compile `auth.admins`, rejecting any entry that is not one account ID.
-pub(super) fn build_admins(names: &[String]) -> Result<BTreeSet<String>, RegistryError> {
+/// The account IDs of an `auth` admin list; `field` names the list in errors.
+pub(super) fn build_admins(
+    field: &str,
+    names: &[String],
+) -> Result<BTreeSet<String>, RegistryError> {
     names
         .iter()
         .map(|name| {
             validate_member_name(name)
                 .map(|()| name.clone())
                 .map_err(|reason| RegistryError::InvalidConfig {
-                    reason: format!("`auth.admins` has an invalid entry: {reason}"),
+                    reason: format!("`{field}` has an invalid entry: {reason}"),
                 })
         })
         .collect()
@@ -181,15 +90,15 @@ pub fn validate_member_name(member: &str) -> Result<(), String> {
     }
     if member.contains(':') {
         return Err(format!(
-            "team member {member:?} is not a username; a team cannot include another team — \
-             list its users, or share one roster with a YAML anchor",
+            "team member {member:?} is not a username; a team cannot include another team, so \
+             list its users",
         ));
     }
     Ok(())
 }
 
 /// Reject unknown built-ins and typed prefixes, reserved aliases, and malformed IDs.
-pub(super) fn validate_access_token(token: &str) -> Result<(), String> {
+pub fn validate_access_token(token: &str) -> Result<(), String> {
     validate_single_token(token)?;
     if let Some(builtin) = token.strip_prefix('$') {
         if !matches!(builtin, "all" | "authenticated" | "anonymous" | "owners") {
@@ -208,8 +117,7 @@ pub(super) fn validate_access_token(token: &str) -> Result<(), String> {
             "team" if !name.is_empty() => Ok(()),
             "team" => Err(format!("access token {token:?} names no team; write `team:<id>`")),
             "group" | "groups" => Err(format!(
-                "unknown access token type {kind:?} in {token:?}; teams are declared per \
-                 registry — did you mean \"team:{name}\"?",
+                r#"unknown access token type {kind:?} in {token:?}; did you mean "team:{name}"?"#,
             )),
             _ => Err(format!(
                 "unknown access token type {kind:?} in {token:?}; the only typed token is \
@@ -242,11 +150,4 @@ pub(super) fn validate_single_token(token: &str) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct TeamFile {
-    pub(super) name: String,
-    pub(super) members: AccessSpec,
 }

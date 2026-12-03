@@ -2,15 +2,25 @@
 //! one, and the lockfile entry each resolves to.
 
 use super::{
-    FreshnessCheckError, ImporterSatisfactionCheck, LocalDepContext, is_declared_by_path,
-    is_declared_local_directory, is_deploy_file_url_key, local_dependency_outdated,
+    FreshnessCheckError,
+    ImporterSatisfactionCheck,
+    LocalDepContext,
+    is_declared_local_directory,
+    is_deploy_file_url_key,
+    local_dependency_outdated,
     package::check_single_directory_dep_freshness,
-    scope::{Visited, importer_aliases},
-    spec, spec_dirs,
+    scope::{
+        Visited,
+        importer_aliases,
+    },
+    spec,
+    spec_dirs,
 };
 use pnpm_package_manifest::DependencyGroup;
 use pnpm_resolving_deps_resolver::{
-    dependency_is_injected, dependency_meta_is_injected, directory_package_dir,
+    dependency_is_injected,
+    dependency_meta_is_injected,
+    directory_package_dir,
 };
 
 pub(crate) fn check_directory_dependencies_freshness(
@@ -76,7 +86,7 @@ fn check_importer_link_freshness(
                     link_target,
                 ));
     if !satisfied {
-        return Err(local_dependency_outdated(dep_name, link_target));
+        return Err(local_dependency_outdated(dep_name.to_owned(), link_target.to_owned()));
     }
     Ok(())
 }
@@ -111,7 +121,7 @@ fn check_single_dep_spec_directory_freshness(
         .as_ref()
         .and_then(|p| p.get(&pkg_key.without_peer()))
     else {
-        return Err(local_dependency_outdated(&dep_str, &dep_spec.specifier));
+        return Err(local_dependency_outdated(dep_str, dep_spec.specifier.clone()));
     };
     let pnpm_lockfile::LockfileResolution::Directory(dir_res) = &pkg_meta.resolution else {
         return Ok(());
@@ -142,13 +152,11 @@ fn check_directory_resolution(
     if is_deploy_file_url_key(dep_spec, pkg_key, rel_path) {
         return snapshot
             .map(|_| ())
-            .ok_or_else(|| local_dependency_outdated(dep_str, rel_path));
+            .ok_or_else(|| local_dependency_outdated(dep_str.to_owned(), rel_path.to_owned()));
     }
     let local_dep_dir = directory_package_dir(check.lockfile_dir, rel_path);
     let dep = LocalDepContext {
         name: dep_str,
-        declared_by_path: is_declared_by_path(&dep_spec.specifier),
-        declaration_assumed: false,
         rel_path,
         dir: &local_dep_dir,
         dirs: spec_dirs(check),

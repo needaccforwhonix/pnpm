@@ -1,8 +1,27 @@
 use super::{
-    Arc, BTreeMap, DependencySpec, DirectDep, HashMap, HashSet, HoistMissingScope,
-    HoistPeersOptions, ImporterHoistState, MissingPeerInfo, ParentPkgAliases, PeerDiscoveryResult,
-    PeerHoistDiscovery, PreferredVersions, RequiredRound, ResolveImporterError, Resolver,
-    WorkspaceRootDep, apply_hoist_missing_scope, extend_tree, hoist_peers, index_missing_names,
+    Arc,
+    BTreeMap,
+    DependencySpec,
+    DirectDep,
+    HashMap,
+    HashSet,
+    HoistMissingScope,
+    HoistPeersOptions,
+    ImporterHoistState,
+    MissingPeerInfo,
+    OptionalPeerCandidates,
+    ParentPkgAliases,
+    PeerDiscoveryResult,
+    PeerHoistDiscovery,
+    PreferredVersions,
+    RequiredRound,
+    ResolveImporterError,
+    Resolver,
+    WorkspaceRootDep,
+    apply_hoist_missing_scope,
+    extend_tree,
+    hoist_peers,
+    index_missing_names,
     partition_missing_peers,
 };
 use crate::peer_provider::optional_peer_specifier;
@@ -81,7 +100,7 @@ impl ImporterHoistState {
 
     pub(super) fn begin_required_round(&mut self) {
         // The hoist input must not see missing peers declared inside a
-        // subtree owned by another importer's shared children context —
+        // subtree owned by another importer's shared children context,
         // the owner walk's children report is reused there, so those
         // peers never reach a non-owner importer's hoist. The final peer
         // pass keeps the unscoped options so warnings stay complete.
@@ -142,6 +161,7 @@ impl ImporterHoistState {
                 Some(round) => round,
                 None => self.next_required_round(peer_discovery),
             };
+            peer_discovery.check_snapshot_limit()?;
             self.merge_missing_issues(&round.discovery, round.walk_was_full);
             let (missing_required, fresh_optional) = partition_missing_peers(
                 &self.progress.merged_missing,
@@ -182,18 +202,7 @@ impl ImporterHoistState {
     where
         Chain: Resolver + ?Sized,
     {
-        let missing_as_pairs: Vec<(String, MissingPeerInfo)> = missing_required
-            .iter()
-            .map(|(n, info)| (n.clone(), info.clone()))
-            .collect();
-        let names = || missing_as_pairs.iter().map(|(name, _)| name.as_str());
-        let hoist_preferred =
-            self.ctx.preferred_versions_for_names(&self.selection.preferred_versions, names());
-        let resolved_versions = self.ctx.run_resolved_versions(names());
-        let hoisted = hoist_peers(
-            &self.hoist_peers_options(&hoist_preferred, &resolved_versions),
-            &missing_as_pairs,
-        );
+        let hoisted = self.pick_validated_hoisted_peers(missing_required)?;
         if hoisted.is_empty() {
             return Ok(false);
         }
@@ -211,12 +220,39 @@ impl ImporterHoistState {
             &self.ctx,
             resolver,
             new_wanted,
-            &self.importer_id,
+            None,
             &ParentPkgAliases::root(self.dependencies.parent_pkg_aliases.clone()),
         )
         .await?;
         self.dependencies.direct.extend(new_direct);
         Ok(true)
+    }
+
+    fn pick_validated_hoisted_peers(
+        &self,
+        missing_required: &BTreeMap<String, MissingPeerInfo>,
+    ) -> Result<BTreeMap<String, String>, ResolveImporterError> {
+        let missing_as_pairs: Vec<(String, MissingPeerInfo)> = missing_required
+            .iter()
+            .map(|(n, info)| (n.clone(), info.clone()))
+            .collect();
+        let names = || missing_as_pairs.iter().map(|(name, _)| name.as_str());
+        let resolved_versions = self.ctx.run_resolved_versions(names());
+        let hoist_preferred = self.required_peer_preferred_versions(names());
+        let hoist_opts = self.hoist_peers_options(&hoist_preferred, &resolved_versions);
+        let hoisted = hoist_peers(&hoist_opts, &missing_as_pairs);
+        let reachability = crate::resolve_dependency_tree::HoistedPeerReachability::new(
+            &self.ctx,
+            &self.dependencies.direct,
+        );
+        for (alias, specifier) in &hoisted {
+            crate::resolve_dependency_tree::validate_hoisted_peer_spec(
+                &reachability,
+                &hoist_opts,
+                (&missing_as_pairs, alias, specifier),
+            )?;
+        }
+        Ok(hoisted)
     }
 
     pub(super) fn hoist_peers_options<'a>(
@@ -231,6 +267,7 @@ impl ImporterHoistState {
             override_bare_specifier: self.selection.override_bare_specifier.as_deref(),
             project_dir: &self.project_dir,
             resolved_versions,
+            locked_versions: self.selection.locked_versions.versions(self.ctx.workspace()),
         }
     }
 
@@ -333,6 +370,7 @@ impl ImporterHoistState {
     pub(crate) async fn hoist_optional_round<Chain>(
         &mut self,
         resolver: &Chain,
+        candidates: OptionalPeerCandidates,
     ) -> Result<bool, ResolveImporterError>
     where
         Chain: Resolver + ?Sized,
@@ -342,7 +380,7 @@ impl ImporterHoistState {
         {
             return Ok(false);
         }
-        let hoistable = self.hoistable_optional_peers(resolver).await?;
+        let hoistable = self.hoistable_optional_peers(resolver, candidates).await?;
         let hoisted_optional = hoistable.versions;
         let rejected = &mut self.dependencies.rejected_optional_peers;
         rejected.retain(|name| !hoisted_optional.contains_key(name));
@@ -369,7 +407,7 @@ impl ImporterHoistState {
             &self.ctx,
             resolver,
             new_wanted,
-            &self.importer_id,
+            None,
             &ParentPkgAliases::root(self.dependencies.parent_pkg_aliases.clone()),
         )
         .await?;

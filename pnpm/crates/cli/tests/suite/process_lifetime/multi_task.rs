@@ -3,12 +3,24 @@
 //! failed. A bail stopping the tasks still running is the second place pnpm
 //! differs on purpose.
 
-use super::{Leftover, launcher_args, surviving, write_fixture};
+use super::{
+    Leftover,
+    launcher_args,
+    surviving,
+    write_fixture,
+};
 use crate::_utils::wait_for_child;
 use command_extra::CommandExtra;
-use pnpm_testing_utils::bin::CommandTempCwd;
-use serde_json::{Value, json};
-use std::{fs, path::Path, process::Stdio};
+use pnpm_testing_utils_registry::bin::CommandTempCwd;
+use serde_json::{
+    Value,
+    json,
+};
+use std::{
+    fs,
+    path::Path,
+    process::Stdio,
+};
 
 const LEFTOVERS: [Leftover; 2] = [Leftover::Detached, Leftover::Attached];
 
@@ -49,8 +61,8 @@ fn leftovers_of_a_finished_script_survive_a_recursive_run() {
 
     let mut run = pacquet
         .with_args(["--workspace-concurrency=1", "--no-sort", "-r", "run", "build"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .with_stdout(Stdio::null())
+        .with_stderr(Stdio::null())
         .spawn()
         .expect("spawn pacquet");
     let status = wait_for_child(&mut run);
@@ -81,8 +93,8 @@ fn leftovers_of_the_script_a_bail_follows_survive_it() {
 
     let mut run = pacquet
         .with_args(["--workspace-concurrency=2", "--no-sort", "-r", "run", "build"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .with_stdout(Stdio::null())
+        .with_stderr(Stdio::null())
         .spawn()
         .expect("spawn pacquet");
     let status = wait_for_child(&mut run);
@@ -118,8 +130,12 @@ fn recursive_run_bail_stops_running_scripts_gracefully_then_kills_them() {
     let mut run = pacquet
         .with_env("TRACE", "pacquet::process_tracker=debug")
         .with_args(["--workspace-concurrency=3", "--no-sort", "-r", "run", "build"])
-        .stdout(log.try_clone().expect("share the pnpm log"))
-        .stderr(log)
+        .with_stdout(
+            log.try_clone()
+                .expect("share the pnpm log")
+                .into(),
+        )
+        .with_stderr(log.into())
         .spawn()
         .expect("spawn pacquet");
     let report = || bail_report(&workspace, &log_path);
@@ -142,7 +158,7 @@ fn recursive_run_bail_stops_running_scripts_gracefully_then_kills_them() {
     // Well inside the grace: the script that ignored `SIGTERM` is still
     // running, and pnpm still waits for it.
     std::thread::sleep(std::time::Duration::from_secs(1));
-    let running_in_grace = is_running(stubborn)
+    let running_in_grace = pnpm_testing_utils_registry::process_liveness::is_running(stubborn)
         && run
             .try_wait()
             .expect("poll pnpm")
@@ -213,7 +229,7 @@ fn bail_report(workspace: &Path, log_path: &Path) -> String {
         .collect();
     let log = fs::read_to_string(log_path).unwrap_or_else(|error| format!("<{error}>"));
     let processes = std::process::Command::new("ps")
-        .args(["-A", "-o", "pid,ppid,pgid,stat,command"])
+        .with_args(["-A", "-o", "pid,ppid,pgid,stat,command"])
         .output()
         .map(|output| {
             String::from_utf8_lossy(&output.stdout)
@@ -272,8 +288,8 @@ fn recursive_run_bail_ends_a_detached_grandchild_of_a_running_script() {
 
     let mut run = pacquet
         .with_args(["--workspace-concurrency=2", "--no-sort", "-r", "run", "build"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .with_stdout(Stdio::null())
+        .with_stderr(Stdio::null())
         .spawn()
         .expect("spawn pacquet");
     let connection = super::killed::accept_detached_connection(&listener, &mut run);
@@ -284,25 +300,11 @@ fn recursive_run_bail_ends_a_detached_grandchild_of_a_running_script() {
     drop(root);
 }
 
-/// Whether `pid` still runs. A process that has exited but that its new
-/// parent has not reaped yet has stopped running.
-#[cfg(unix)]
-fn is_running(pid: libc::pid_t) -> bool {
-    // SAFETY: signal 0 only probes the process the fixture recorded.
-    let alive = unsafe { libc::kill(pid, 0) == 0 };
-    let zombie = fs::read_to_string(format!("/proc/{pid}/stat"))
-        .is_ok_and(|stat| {
-            stat.rsplit_once(") ")
-                .is_some_and(|(_, rest)| rest.starts_with('Z'))
-        });
-    alive && !zombie
-}
-
 /// Whether `pid` stops running within `deadline`.
 #[cfg(unix)]
 fn ends_within(pid: libc::pid_t, deadline: std::time::Duration) -> bool {
     let until = std::time::Instant::now() + deadline;
-    while is_running(pid) {
+    while pnpm_testing_utils_registry::process_liveness::is_running(pid) {
         if std::time::Instant::now() >= until {
             return false;
         }

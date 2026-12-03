@@ -1,6 +1,16 @@
 use super::{
-    Arc, BTreeMap, DependencySpec, DirectDepVersion, DirectDepVersions, PkgName, PkgNameVerPeer,
-    ProjectSnapshot, ResolvedDependencyMap, SnapshotDepRef, SnapshotEntry, TreeCtx,
+    Arc,
+    BTreeMap,
+    DependencySpec,
+    DirectDepVersion,
+    DirectDepVersions,
+    PkgName,
+    PkgNameVerPeer,
+    ProjectSnapshot,
+    ResolvedDependencyMap,
+    SnapshotDepRef,
+    SnapshotEntry,
+    TreeCtx,
     lock_recoverable,
 };
 
@@ -35,7 +45,7 @@ pub(crate) fn record_changed_direct_deps(
     }
 }
 
-fn direct_dep_specifier_unchanged(
+pub(crate) fn direct_dep_specifier_unchanged(
     lockfile: &pnpm_lockfile::Lockfile,
     prior: Option<&ProjectSnapshot>,
     alias: &str,
@@ -53,7 +63,7 @@ fn direct_dep_specifier_unchanged(
 /// [`fn@record_changed_direct_deps`] have their `catalog:` protocol
 /// already replaced by the catalog's range
 /// ([`fn@resolve_catalog_specifiers`]), while the importer snapshot
-/// records the literal `catalog:` / `catalog:<name>` form — comparing
+/// records the literal `catalog:` / `catalog:<name>` form, comparing
 /// those directly would mark every catalog-managed dep as changed on
 /// every install, and the changed-direct-dep reuse gate would then
 /// re-resolve (and drift) every subtree depending on one. The edge is
@@ -100,13 +110,13 @@ pub(super) fn importer_dep_specifier<'a>(
 /// [`crate::resolve_dependency_tree::workspace_ctx::WorkspacePreferredVersions::direct_dep_versions`]: crate::resolve_dependency_tree::workspace_ctx::WorkspacePreferredVersions::direct_dep_versions
 pub(in super::super) fn record_direct_dep_versions(
     ctx: &TreeCtx,
-    importer_id: &str,
+    importer_id: String,
     level: &BTreeMap<String, Vec<String>>,
 ) {
     let changed_versions =
         Arc::clone(&lock_recoverable(&ctx.workspace.versions.changed_direct_dep_versions));
     let mut versions = lock_recoverable(&ctx.workspace.versions.direct_dep_versions);
-    let by_name = Arc::make_mut(versions.entry(importer_id.to_string()).or_default());
+    let by_name = Arc::make_mut(versions.entry(importer_id).or_default());
     extend_parsed_versions(by_name, level, &ctx.workspace.cache.registry_context);
     for (name, candidates) in changed_versions.iter() {
         by_name.entry(name.clone()).or_insert_with(|| candidates.clone());
@@ -449,7 +459,7 @@ where
         pick_overlay: ctx.options.base.version.preferred_versions_overlay.clone(),
         parent_dir: None,
         parent_pkg_aliases,
-        parent_is_workspace: false,
+        parent_origin: super::ParentOrigin::RootOrLocal,
     };
     purpose.try_resolve_edge(ctx, resolver, &mut wanted_dep, &edge, prior_key.as_ref()).await
 }

@@ -1,7 +1,29 @@
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+};
+
+use serde_json::Value;
+
 use super::{
-    Config, EnvVar, EnvVarOs, GetCurrentDir, GetHomeDir, Host, LinkProbe, LoadWorkspaceYamlError,
-    NpmrcAuth, Path, PathBuf, Pipe, TrustedSettings, WorkspaceSettings, api::FsReadFile,
-    read_npm_env, read_npmrc_file, read_pnpm_env,
+    Config,
+    EnvVar,
+    EnvVarOs,
+    GetCurrentDir,
+    GetHomeDir,
+    Host,
+    LinkProbe,
+    LoadWorkspaceYamlError,
+    NpmrcAuth,
+    Path,
+    PathBuf,
+    Pipe,
+    TrustedSettings,
+    WorkspaceSettings,
+    api::FsReadFile,
+    read_npm_env,
+    read_npmrc_file,
+    read_pnpm_env,
 };
 
 /// The merged `.npmrc` view, and the same merge restricted to sources
@@ -33,7 +55,7 @@ where
         Some(path) => npmrc_source::<Host>(path, |text| {
             // Relative `cafile`/`certfile` entries resolve against
             // the file's directory; for a bare filename (no parent)
-            // that's the empty path — i.e. the process cwd — never
+            // that's the empty path (i.e. the process cwd) never
             // the file itself.
             let dir = path
                 .parent()
@@ -65,6 +87,12 @@ pub(super) fn npmrc_source<Sys: FsReadFile>(
 
 fn parse_trusted_source<Sys: EnvVar>(text: &str, dir: &Path, path: &Path) -> NpmrcAuth {
     let mut auth = NpmrcAuth::from_ini::<Sys>(text, dir);
+    auth.routes.trusted_http_registries = auth.routes.default
+        .iter()
+        .chain(auth.routes.scoped.values())
+        .filter(|url| is_http_registry(url))
+        .cloned()
+        .collect();
     auth.rescope_unscoped(&path.display().to_string());
     auth
 }
@@ -72,8 +100,8 @@ fn parse_trusted_source<Sys: EnvVar>(text: &str, dir: &Path, path: &Path) -> Npm
 /// URL-scoped credentials from `npm_config_//...` / `pnpm_config_//...`
 /// environment variables. These are trusted (they come from the
 /// environment, not the repository) and host-scoped by construction, so
-/// they sit at the top of the precedence chain — above the project
-/// `.npmrc` — following the env-over-workspace ordering.
+/// they sit at the top of the precedence chain (above the project
+/// `.npmrc`) following the env-over-workspace ordering.
 fn env_scoped_auth_source<Sys: EnvVar>() -> Option<NpmrcAuth> {
     let auth = NpmrcAuth::from_url_scoped_env::<Sys>();
     (!auth.creds_by_scope_by_uri.is_empty()).then_some(auth)
@@ -130,6 +158,107 @@ pub(super) fn note_declared_registries(
     }
 }
 
+fn npm_registry_urls(settings: &WorkspaceSettings) -> impl Iterator<Item = &String> {
+    use crate::workspace_yaml::registries::{
+        Ecosystem,
+        RegistryEntry,
+    };
+
+    let declared = settings.registries
+        .iter()
+        .flatten()
+        .filter_map(|(key, entry)| match entry {
+            RegistryEntry::ScopeRoute(url) => Some(url),
+            RegistryEntry::Declaration(declaration)
+                if declaration.ecosystem() == Ecosystem::Npm =>
+            {
+                Some(key)
+            }
+            RegistryEntry::Declaration(_) => None,
+        });
+    settings.registry.iter().chain(declared)
+}
+
+fn is_http_registry(url: &str) -> bool {
+    url.split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http"))
+}
+
+fn extend_trusted_http_registries<'a>(
+    urls: &mut Vec<String>,
+    settings: impl Iterator<Item = &'a WorkspaceSettings> + Clone,
+) {
+    if settings.clone().any(|layer| layer.named_registries.is_some()) {
+        let prefixes = WorkspaceSettings::trusted_registry_prefixes(settings.clone());
+        urls.extend(prefixes.into_values().filter(|url| is_http_registry(url)));
+    }
+    urls.extend(
+        settings
+            .flat_map(npm_registry_urls)
+            .filter(|url| is_http_registry(url))
+            .cloned(),
+    );
+    urls.sort_unstable();
+    urls.dedup();
+}
+
+fn is_trusted_auth_file<Sys: GetCurrentDir>(
+    project_npmrc_path: &Path,
+    user_npmrc_path: Option<&Path>,
+) -> bool {
+    user_npmrc_path.is_some_and(|user| {
+        if user.is_absolute() {
+            user == project_npmrc_path
+        } else {
+            Sys::current_dir().is_ok_and(|cwd| cwd.join(user) == project_npmrc_path)
+        }
+    })
+}
+
+fn is_dlx_stripped_npmrc_key(key: &str) -> bool {
+    matches!(
+        key,
+        "https-proxy"
+            | "http-proxy"
+            | "proxy"
+            | "no-proxy"
+            | "noproxy"
+            | "strict-ssl"
+            | "local-address"
+            | "ca"
+            | "cafile"
+            | "cert"
+            | "key",
+    ) || [":ca", ":cafile", ":cert", ":certfile", ":key", ":keyfile"]
+        .iter()
+        .any(|suffix| key.ends_with(suffix))
+}
+
+/// [`NpmrcAuth::raw_ini_config`] keeps only the last value of each key, so
+/// `ca` comes from the inline CA list, which keeps every entry and merges
+/// across sources the same way.
+fn raw_auth_config(auth: &mut NpmrcAuth) -> BTreeMap<String, Value> {
+    let mut raw: BTreeMap<String, Value> = std::mem::take(&mut auth.raw_ini_config)
+        .into_iter()
+        .map(|(key, value)| (key, Value::String(value)))
+        .collect();
+    if auth.tls.ca.len() > 1 {
+        let entries = auth.tls.ca
+            .iter()
+            .cloned()
+            .map(Value::String)
+            .collect();
+        raw.insert("ca".to_string(), Value::Array(entries));
+    }
+    raw
+}
+
+fn clear_dlx_untrusted_project_npmrc(auth: &mut NpmrcAuth) {
+    auth.proxy = crate::npmrc_auth::NpmrcProxy::default();
+    auth.tls = crate::npmrc_auth::NpmrcTls::default();
+    auth.raw_ini_config.retain(|key, _| !is_dlx_stripped_npmrc_key(key));
+}
+
 impl Config {
     /// The project `.npmrc`, parsed as untrusted unless the user-level auth
     /// file explicitly points at it. A registry URL it may not expand fails the
@@ -143,25 +272,18 @@ impl Config {
         Sys: EnvVar + GetCurrentDir,
     {
         let project_npmrc_path = project_npmrc_dir.join(".npmrc");
-        // When npmrcAuthFile explicitly points at the project .npmrc, the user has
-        // opted in to trusting it — allow auth env expansion and suppress the warning.
-        // A relative value (e.g. `PNPM_CONFIG_NPMRC_AUTH_FILE=.npmrc`) is anchored
-        // at the cwd — where the user-level read actually reads it from, and
-        // how pnpm's `path.resolve` anchors it.
-        let project_is_trusted_auth_file = user_npmrc_path.is_some_and(|user| {
-            if user.is_absolute() {
-                user == project_npmrc_path
-            } else {
-                Sys::current_dir().is_ok_and(|cwd| cwd.join(user) == project_npmrc_path)
-            }
-        });
+        let project_is_trusted = is_trusted_auth_file::<Sys>(&project_npmrc_path, user_npmrc_path);
+        let is_dlx = self.cli.command_target == crate::CommandTarget::Dlx;
         let mut source = npmrc_source::<Host>(&project_npmrc_path, |text| {
-            let mut auth = if project_is_trusted_auth_file {
+            let mut auth = if project_is_trusted {
                 NpmrcAuth::from_ini::<Sys>(text, project_npmrc_dir)
             } else {
                 NpmrcAuth::from_project_ini::<Sys>(text, project_npmrc_dir)
             };
             auth.rescope_unscoped(&project_npmrc_path.display().to_string());
+            if is_dlx && !project_is_trusted {
+                clear_dlx_untrusted_project_npmrc(&mut auth);
+            }
             auth
         });
         if let Some(key) =
@@ -191,12 +313,49 @@ impl Config {
         if self.settings_read == crate::SettingsRead::PinDecision {
             return Ok(AuthSources::none());
         }
-        self.collect_auth_sources::<Sys>(
+        let auth_settings = global_settings.map(|global| self.global_auth_settings(global));
+        let mut sources = self.collect_auth_sources::<Sys>(
             start_dir,
             workspace_yaml,
-            global_settings.map(|global| &global.settings),
+            auth_settings.as_deref(),
             global_config_dir,
-        )
+        )?;
+        let settings = global_settings
+            .into_iter()
+            .flat_map(|global| {
+                let section = global.machine.global_packages_config
+                    .as_deref()
+                    .filter(|_| self.cli.command_target == crate::CommandTarget::GlobalPackages);
+                std::iter::once(&global.settings).chain(section)
+            });
+        let registries = &mut sources.trusted_auth.routes.trusted_http_registries;
+        extend_trusted_http_registries(registries, settings);
+        sources.npmrc_auth.routes.trusted_http_registries.clone_from(registries);
+        Ok(sources)
+    }
+
+    /// The global `config.yaml` settings that name credential sources. A
+    /// command that acts on the global packages takes `_auth` and
+    /// `npmrcAuthFile` from `globalPackagesConfig` over the top level.
+    fn global_auth_settings<'global>(
+        &self,
+        global: &'global TrustedSettings,
+    ) -> Cow<'global, WorkspaceSettings> {
+        let section = global.machine.global_packages_config
+            .as_deref()
+            .filter(|_| self.cli.command_target == crate::CommandTarget::GlobalPackages)
+            .filter(|section| section.auth.is_some() || section.npmrc_auth_file.is_some());
+        let Some(section) = section else {
+            return Cow::Borrowed(&global.settings);
+        };
+        let mut settings = global.settings.clone();
+        if section.auth.is_some() {
+            settings.auth.clone_from(&section.auth);
+        }
+        if section.npmrc_auth_file.is_some() {
+            settings.npmrc_auth_file.clone_from(&section.npmrc_auth_file);
+        }
+        Cow::Owned(settings)
     }
 
     /// The `.npmrc` layers that contribute credentials, folded into the merged
@@ -264,7 +423,7 @@ impl Config {
         // Retain the merged raw `.npmrc` / `auth.ini` config keys for
         // `pnpm config get` / `pnpm config list` before the structured fields
         // are consumed below.
-        self.raw_auth_config = std::mem::take(&mut npmrc_auth.raw_ini_config);
+        self.raw_auth_config = raw_auth_config(&mut npmrc_auth);
 
         npmrc_auth.move_warnings_to(self);
         let trusted_auth = merge_auth_sources(trusted_sources);

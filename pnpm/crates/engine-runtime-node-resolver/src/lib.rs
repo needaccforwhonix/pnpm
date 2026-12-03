@@ -13,19 +13,43 @@
 extern crate pnpm_http as reqwest;
 
 pub use get_node_artifact_address::{
-    GetNodeArtifactAddressOptions, NodeArtifactAddress, get_node_artifact_address,
+    GetNodeArtifactAddressOptions,
+    NodeArtifactAddress,
+    get_node_artifact_address,
 };
 pub use get_node_mirror::{
-    DEFAULT_NODE_MIRROR_BASE_URL, UNOFFICIAL_NODE_MIRROR_BASE_URL, get_node_mirror,
+    DEFAULT_NODE_MIRROR_BASE_URL,
+    NodeMirrors,
+    UNOFFICIAL_NODE_MIRROR_BASE_URL,
+    get_node_mirror,
 };
 pub use node_resolver::{
-    NodeResolver, NodeResolverError, normalize_node_runtime_version_specifier,
+    NodeResolver,
+    NodeResolverError,
+    normalize_node_runtime_version_specifier,
 };
 pub use normalize_arch::get_normalized_arch;
-pub use parse_node_specifier::{NodeSpecifier, ParseNodeSpecifierError, parse_node_specifier};
+pub use parse_node_specifier::{
+    NodeSpecifier,
+    ParseNodeSpecifierError,
+    RELEASE_CHANNELS,
+    parse_node_specifier,
+    strip_leading_v,
+};
+pub use pnpm_resolving_resolver_base::{
+    ResolutionPolicyOptions,
+    VariantPlatforms,
+};
 pub use resolve_node_version::{
-    NODE_EXTRAS_IGNORE_PATTERN, ResolveNodeVersionError, resolve_node_version,
-    resolve_node_version_with_auth, resolve_node_versions, resolve_node_versions_with_auth,
+    NODE_EXTRAS_IGNORE_PATTERN,
+    NodeRelease,
+    ResolveNodeVersionError,
+    fetch_node_releases,
+    pick_node_version,
+    resolve_node_version,
+    resolve_node_version_with_auth,
+    resolve_node_versions,
+    resolve_node_versions_with_auth,
 };
 
 mod get_node_artifact_address;
@@ -33,4 +57,5 @@ mod get_node_mirror;
 mod node_resolver;
 mod normalize_arch;
 mod parse_node_specifier;
+mod release_age;
 mod resolve_node_version;

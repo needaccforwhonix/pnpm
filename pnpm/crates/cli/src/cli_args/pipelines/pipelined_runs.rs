@@ -14,24 +14,41 @@
 //! install waits for its dependencies before it starts.
 
 use super::{
-    Arc, Config, DedicatedProjectRuns, HashMap, HashSet, Path, PathBuf, State,
-    dedicated_runs::record_dedicated_result, sequence_project_dependencies,
+    Arc,
+    Config,
+    DedicatedProjectRuns,
+    HashMap,
+    HashSet,
+    Path,
+    PathBuf,
+    State,
+    dedicated_runs::record_dedicated_result,
+    sequence_project_dependencies,
 };
 use crate::state::DedicatedCaches;
 use futures_util::{
     FutureExt,
     future::BoxFuture,
-    stream::{FuturesUnordered, StreamExt},
+    stream::{
+        FuturesUnordered,
+        StreamExt,
+    },
 };
 use pnpm_package_manager::WorkspaceDependenciesInstalled;
 use std::{
     future::Future,
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{
+            AtomicBool,
+            Ordering,
+        },
     },
 };
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{
+    Semaphore,
+    watch,
+};
 
 /// How far a project's install got, for the projects that depend on it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,6 +109,7 @@ fn can_start_early(manifest: &serde_json::Value) -> bool {
 impl DedicatedProjectRuns<'_> {
     pub(super) async fn run_projects_pipelined<Runner, RunFuture>(
         &self,
+        caches: &DedicatedCaches,
         run: Runner,
     ) -> miette::Result<()>
     where
@@ -111,7 +129,7 @@ impl DedicatedProjectRuns<'_> {
             slots: Semaphore::new(concurrency),
             stopped: Arc::new(AtomicBool::new(false)),
             first_error: Mutex::new(None),
-            caches: DedicatedCaches::default(),
+            caches: caches.clone(),
             run: &run,
         };
         let position: HashMap<&Path, usize> = order
@@ -129,7 +147,8 @@ impl DedicatedProjectRuns<'_> {
         run.first_error
             .into_inner()
             .expect("dedicated install error lock is not poisoned")
-            .map_or(Ok(()), Err)
+            .map(Err)
+            .unwrap_or(Ok(()))
     }
 }
 

@@ -1,10 +1,32 @@
 use super::{
-    Arc, ArchiveStoreProjection, AuthHeaders, CafsFileInfo, HashMap, IngestTarballToStore,
-    PackageFilesIndex, PathBuf, PrefetchIntegrityCheck, PrefetchedCasPaths,
-    SharedReportedProgressKeys, SharedVerifiedFilesCache, SilentReporter, StoreIndex,
-    StoreIndexWriter, TarballError, UNREACHABLE_URL, assert_eq, fast_fail_client, gzipped_tar,
-    integrity, prefetch_cas_paths, store_index_cache_key, store_index_key, store_paths, tempdir,
-    tempdir_with_leaked_path, test_retry_opts,
+    Arc,
+    ArchiveStoreProjection,
+    AuthHeaders,
+    CafsFileInfo,
+    HashMap,
+    IngestTarballToStore,
+    PackageFilesIndex,
+    PathBuf,
+    PrefetchIntegrityCheck,
+    PrefetchedCasPaths,
+    SharedReportedProgressKeys,
+    SharedVerifiedFilesCache,
+    SilentReporter,
+    StoreIndex,
+    StoreIndexWriter,
+    TarballError,
+    UNREACHABLE_URL,
+    assert_eq,
+    fast_fail_client,
+    gzipped_tar,
+    integrity,
+    prefetch_cas_paths,
+    store_index_cache_key,
+    store_index_key,
+    store_paths,
+    tempdir,
+    tempdir_with_leaked_path,
+    test_retry_opts,
 };
 
 /// When the `SQLite` index already has an entry for this
@@ -82,7 +104,7 @@ async fn reuses_cached_cas_paths_when_index_entry_is_live() {
             id: pkg_id,
         },
         store: crate::ArchiveStoreContext {
-            dir: store_path,
+            dir: std::borrow::Cow::Borrowed(store_path),
             index: StoreIndex::shared_readonly_in(store_path),
             index_writer: None,
             verify_integrity: true,
@@ -137,7 +159,7 @@ async fn reuses_prefetched_cas_paths_when_provided() {
     let pkg_id = "fake@1.0.0";
     let cache_key = store_index_key(&pkg_integrity.to_string(), pkg_id);
 
-    // Synthetic cas-path map — its values just need to be returned
+    // Synthetic cas-path map; its values just need to be returned
     // verbatim by the prefetched short-circuit. They don't need to
     // resolve to anything on disk because no integrity check runs
     // on this path.
@@ -168,7 +190,7 @@ async fn reuses_prefetched_cas_paths_when_provided() {
             id: pkg_id,
         },
         store: crate::ArchiveStoreContext {
-            dir: store_path,
+            dir: std::borrow::Cow::Borrowed(store_path),
             index: None,
             index_writer: None,
             verify_integrity: true,
@@ -179,7 +201,7 @@ async fn reuses_prefetched_cas_paths_when_provided() {
 
         // No SQLite handle: any fall-through to the per-snapshot
         // SQLite lookup would just miss, so a network attempt
-        // would follow — and that would fail against the
+        // would follow, and that would fail against the
         // unreachable URL below, failing the test.
         requester: "",
 
@@ -429,7 +451,7 @@ async fn prefetch_cas_paths_rereads_gypfile_for_rows_that_predate_it() {
 
 /// With `verify_store_integrity = false`, `prefetch_cas_paths`
 /// goes through `build_file_maps_from_index` instead of
-/// `check_pkg_files_integrity` — the index row is trusted and
+/// `check_pkg_files_integrity`, the index row is trusted and
 /// no `fs::metadata` syscalls run per file. The result must
 /// still surface an entry for the requested key, even when no
 /// CAFS blob exists on disk; correctness is left to the caller's
@@ -677,7 +699,7 @@ async fn falls_through_when_cafs_file_missing() {
             id: pkg_id,
         },
         store: crate::ArchiveStoreContext {
-            dir: store_path,
+            dir: std::borrow::Cow::Borrowed(store_path),
             index: StoreIndex::shared_readonly_in(store_path),
             index_writer: None,
             verify_integrity: true,
@@ -759,7 +781,7 @@ async fn falls_through_when_cafs_path_is_a_directory() {
             id: pkg_id,
         },
         store: crate::ArchiveStoreContext {
-            dir: store_path,
+            dir: std::borrow::Cow::Borrowed(store_path),
             index: StoreIndex::shared_readonly_in(store_path),
             index_writer: None,
             verify_integrity: true,
@@ -796,21 +818,98 @@ fn mem_cache_keys_include_every_file_set_discriminator() {
         integrity,
         false,
     );
-    let first_manifest =
-        ArchiveStoreProjection::Package { append_manifest: Some(br#"{"name":"first"}"#) }
-            .mem_cache_key(package_url, integrity, false);
-    let same_manifest =
-        ArchiveStoreProjection::Package { append_manifest: Some(br#"{"name":"first"}"#) }
-            .mem_cache_key(package_url, integrity, false);
-    let second_manifest =
-        ArchiveStoreProjection::Package { append_manifest: Some(br#"{"name":"second"}"#) }
-            .mem_cache_key(package_url, integrity, false);
+    let first_manifest = ArchiveStoreProjection::Package {
+        append_manifest: Some(super::tarball_manifest(br#"{"name":"first"}"#)),
+    }
+    .mem_cache_key(package_url, integrity, false);
+    let same_manifest = ArchiveStoreProjection::Package {
+        append_manifest: Some(super::tarball_manifest(br#"{"name":"first"}"#)),
+    }
+    .mem_cache_key(package_url, integrity, false);
+    let second_manifest = ArchiveStoreProjection::Package {
+        append_manifest: Some(super::tarball_manifest(br#"{"name":"second"}"#)),
+    }
+    .mem_cache_key(package_url, integrity, false);
 
     assert_ne!(raw, package);
     assert_ne!(raw, first_manifest);
     assert_ne!(package, first_manifest);
     assert_eq!(first_manifest, same_manifest);
     assert_ne!(first_manifest, second_manifest);
+}
+
+/// One download unpacked two ways is two rows. The package id stays last,
+/// where the content check reads it.
+#[test]
+fn the_store_index_key_of_a_synthesized_manifest_names_the_layout() {
+    use pnpm_lockfile::BinaryArchive;
+    let manifest = br#"{"name":"tool"}"#;
+    let key_of = |archive| {
+        ArchiveStoreProjection::Package {
+            append_manifest: Some(crate::SynthesizedManifest { bytes: manifest, archive }),
+        }
+        .store_index_key("sha256-AAAA", "tool@1.0.0")
+    };
+    let layouts = [
+        BinaryArchive::Tarball,
+        BinaryArchive::Zip,
+        BinaryArchive::File,
+        BinaryArchive::Gz,
+        BinaryArchive::TarXz,
+    ];
+    let keys: std::collections::BTreeSet<String> = layouts
+        .into_iter()
+        .map(key_of)
+        .collect();
+    assert_eq!(keys.len(), layouts.len());
+    let without_layout =
+        crate::store_index_key_without_layout(manifest, "sha256-AAAA", "tool@1.0.0");
+    assert!(!keys.contains(&without_layout));
+    for key in keys.iter().chain([&without_layout]) {
+        assert!(key.ends_with("\ttool@1.0.0"), "{key}");
+    }
+}
+
+#[test]
+fn a_row_whose_one_program_is_the_download_fits_only_the_bare_program_layout() {
+    use pnpm_lockfile::BinaryArchive;
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let download = b"#!/bin/sh\necho tool\n";
+    let integrity = ssri::IntegrityOpts::new()
+        .algorithm(ssri::Algorithm::Sha256)
+        .chain(download)
+        .result();
+    let row = |files: &[(&str, &std::path::Path)]| {
+        let paths = files
+            .iter()
+            .map(|(name, path)| ((*name).to_string(), path.to_path_buf()))
+            .collect();
+        pnpm_fs::cas_paths_from_paths(paths)
+    };
+    let (manifest, program, unpacked, readme) = (
+        write("package.json", b"{}"),
+        write("program", download),
+        write("unpacked", b"what the archive holds"),
+        write("readme", b"read me"),
+    );
+    let bare_program = row(&[("package.json", &manifest), ("tool", &program)]);
+    let one_file_archive = row(&[("package.json", &manifest), ("tool", &unpacked)]);
+    let archive = row(&[("package.json", &manifest), ("tool", &program), ("README", &readme)]);
+    for layout in
+        [BinaryArchive::Tarball, BinaryArchive::Zip, BinaryArchive::Gz, BinaryArchive::TarXz]
+    {
+        assert!(!crate::row_fits_layout(&bare_program, &integrity, layout), "{layout:?}");
+        assert!(crate::row_fits_layout(&one_file_archive, &integrity, layout), "{layout:?}");
+        assert!(crate::row_fits_layout(&archive, &integrity, layout), "{layout:?}");
+    }
+    assert!(crate::row_fits_layout(&bare_program, &integrity, BinaryArchive::File));
+    assert!(!crate::row_fits_layout(&one_file_archive, &integrity, BinaryArchive::File));
+    assert!(!crate::row_fits_layout(&archive, &integrity, BinaryArchive::File));
 }
 
 #[tokio::test]
@@ -873,7 +972,7 @@ async fn raw_archive_projection_ignores_legacy_package_rows() {
             id: package_id,
         },
         store: crate::ArchiveStoreContext {
-            dir: store_path,
+            dir: std::borrow::Cow::Borrowed(store_path),
             index: StoreIndex::shared_readonly_in(store_path),
             index_writer: Some(Arc::clone(&writer)),
             verify_integrity: true,

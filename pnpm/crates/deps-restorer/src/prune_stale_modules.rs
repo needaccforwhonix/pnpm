@@ -1,9 +1,9 @@
 //! Reconcile an existing `node_modules` with the wanted lockfile before
 //! linking: the port of the removal half of pnpm's `modules-cleaner`
 //! `prune`. Removes direct-dependency links (and their bin shims) the
-//! wanted lockfile no longer records — or, under `dedupeDirectDeps`, that
-//! the workspace root now provides — unlinks hoisted aliases whose
-//! owner snapshot disappeared, and emits the `pnpm:root` `removed` and
+//! wanted lockfile no longer records (or, under `dedupeDirectDeps`, that
+//! the workspace root now provides) unlinks hoisted aliases absent
+//! from the wanted hoist plan, and emits the `pnpm:root` `removed` and
 //! `pnpm:stats` `removed` events pnpm emits from the same spot. Runs
 //! before the link passes so a follow-up hoist can claim the vacated
 //! slots; over-removal of a still-wanted entry is self-healing because
@@ -18,25 +18,46 @@ use crate::{
     SkippedSnapshots,
     hoist::HoistedDependencies,
     prune_direct_deps::{
-        PruneDirectDepsError, UnlinkedDependency, confined_modules_dir, is_real_dir,
+        PruneDirectDepsError,
+        UnlinkedDependency,
+        is_real_dir,
         remove_direct_dep_link,
     },
-    symlink_direct_dependencies::{importer_root_dir, link_target_dir, validate_importer_id},
+    symlink_direct_dependencies::{
+        importer_root_dir,
+        link_target_dir,
+        validate_importer_id,
+    },
 };
 use pnpm_config::Config;
 use pnpm_lockfile::{
-    ImporterDepVersion, Lockfile, PkgName, ProjectSnapshot, ResolvedDependencyMap,
+    ImporterDepVersion,
+    Lockfile,
+    PkgName,
+    ProjectSnapshot,
+    ResolvedDependencyMap,
     ResolvedDependencySpec,
 };
 use pnpm_modules_yaml::HoistKind;
 use pnpm_package_manifest::DependencyGroup;
 use pnpm_reporter::{
-    DependencyType, LogEvent, LogLevel, RemovedRoot, Reporter, RootLog, RootMessage,
+    DependencyType,
+    LogEvent,
+    LogLevel,
+    RemovedRoot,
+    Reporter,
+    RootLog,
+    RootMessage,
 };
 use std::{
-    collections::{HashMap, HashSet},
-    ffi::OsStr,
-    path::{Path, PathBuf},
+    collections::{
+        HashMap,
+        HashSet,
+    },
+    path::{
+        Path,
+        PathBuf,
+    },
 };
 
 /// Remove what a previous install materialized that the wanted lockfile
@@ -81,7 +102,7 @@ impl PruneStaleModules<'_> {
     pub fn run<Reporter: self::Reporter>(self) -> Result<u64, PruneDirectDepsError> {
         StaleDirectDepLinks {
             workspace_root: self.workspace_root,
-            modules_dir_name: self.config.modules_dir_name(),
+            modules_dirs: crate::ImporterModulesDirs::from_config(self.config, self.workspace_root),
             wanted_lockfile: self.wanted_lockfile,
             current_lockfile: self.current_lockfile,
             linked: self.linked,
@@ -97,34 +118,29 @@ impl PruneStaleModules<'_> {
     }
 
     fn prune_orphan_entries(&self) -> Result<u64, PruneDirectDepsError> {
-        let removed = prune_orphan_snapshots(
-            self.config,
-            self.workspace_root,
-            self.wanted_lockfile,
-            self.current_lockfile,
-            self.prior_hoisted_dependencies,
-        )?;
-        prune_workspace_hoists(
-            &WorkspaceHoistDirs {
-                workspace_root: self.workspace_root,
-                private: &self.config.install_state_dir.join("node_modules"),
-                public: &self.config.modules_dir,
-            },
-            self.current_lockfile,
-            self.prior_hoisted_dependencies,
+        let dirs = HoistDirs {
+            modules_dirs: &crate::ImporterModulesDirs::from_config(
+                self.config,
+                self.workspace_root,
+            ),
+            private: &self.config.install_state_dir.join("node_modules"),
+            public: &self.config.modules_dir,
+        };
+        dirs.prune_stale_aliases(
+            self.prior_hoisted_dependencies.into_iter().flatten(),
             self.wanted_hoisted_dependencies,
         )?;
-        Ok(removed)
+        Ok(orphan_package_count(self.wanted_lockfile, self.current_lockfile))
     }
 }
 
 /// The direct-dependency links a previous install wrote that the wanted
 /// lockfile no longer records at the same version, or that the workspace
 /// root now provides under `dedupeDirectDeps`. Both linkers write these
-/// links to `<importer>/<modules_dir_name>`, and both prune them here.
+/// links to the importer's modules directory, and both prune them here.
 pub(crate) struct StaleDirectDepLinks<'a> {
     pub workspace_root: &'a Path,
-    pub modules_dir_name: &'a OsStr,
+    pub modules_dirs: crate::ImporterModulesDirs,
     pub wanted_lockfile: &'a Lockfile,
     pub current_lockfile: &'a Lockfile,
     pub linked: LinkedDirectDeps<'a>,
@@ -173,10 +189,9 @@ impl<'a> StaleDirectDepLinks<'a> {
                 continue;
             }
             let importer_dir = importer_root_dir(self.workspace_root, importer_id);
-            let Some(modules_dir) = confined_modules_dir(
-                &importer_dir.join(self.modules_dir_name),
-                self.workspace_root,
-            ) else {
+            let Some(modules_dir) =
+                self.modules_dirs.confined(&self.modules_dirs.of(&importer_dir))
+            else {
                 continue;
             };
             let wanted_specs = self.linked.of(wanted_snapshot);
@@ -199,7 +214,7 @@ impl<'a> StaleDirectDepLinks<'a> {
     /// `dedupeDirectDeps`'s removal half. The link pass only decides
     /// which links to *create*, so a sibling's link that an earlier
     /// install legitimately created has to be retired once the root
-    /// starts providing the same resolution — otherwise the layout would
+    /// starts providing the same resolution; otherwise the layout would
     /// depend on install history rather than on the manifests. Pnpm
     /// folds the same condition into this diff.
     fn wanted_root_deps(&self) -> Option<RootDeps<'a>> {
@@ -264,49 +279,34 @@ impl<'a> LinkedDirectDeps<'a> {
     }
 }
 
-/// Where [`prune_workspace_hoists`] looks for each kind of workspace
-/// hoist link. Both are confined to `workspace_root`.
-pub(crate) struct WorkspaceHoistDirs<'a> {
-    pub workspace_root: &'a Path,
+/// The directories that hold an install's private and public hoist links.
+pub(crate) struct HoistDirs<'a> {
+    pub modules_dirs: &'a crate::ImporterModulesDirs,
     pub private: &'a Path,
     pub public: &'a Path,
 }
 
-/// Unlink the workspace-project hoists `prior_hoisted_dependencies`
-/// records that `wanted_hoisted_dependencies` does not. Entries keyed by
-/// a package of `current_lockfile` are regular hoists and stay.
-pub(crate) fn prune_workspace_hoists(
-    dirs: &WorkspaceHoistDirs<'_>,
-    current_lockfile: &Lockfile,
-    prior_hoisted_dependencies: Option<&HoistedDependencies>,
-    wanted_hoisted_dependencies: Option<&HoistedDependencies>,
-) -> Result<(), PruneDirectDepsError> {
-    let Some(prior) = prior_hoisted_dependencies else { return Ok(()) };
-    let private_dir = confined_modules_dir(dirs.private, dirs.workspace_root);
-    let public_dir = confined_modules_dir(dirs.public, dirs.workspace_root);
-    for (project_id, aliases) in prior {
-        if project_id
-            .parse()
-            .ok()
-            .is_some_and(|key| {
-                current_lockfile.packages
-                    .as_ref()
-                    .is_some_and(|packages| packages.contains_key(&key))
-            })
-        {
-            continue;
+impl HoistDirs<'_> {
+    pub(crate) fn prune_stale_aliases<'a>(
+        &self,
+        prior: impl Iterator<Item = (&'a String, &'a indexmap::IndexMap<String, HoistKind>)>,
+        wanted: Option<&HoistedDependencies>,
+    ) -> Result<(), PruneDirectDepsError> {
+        let private_dir = self.modules_dirs.confined(self.private);
+        let public_dir = self.modules_dirs.confined(self.public);
+        for (owner, aliases) in prior {
+            prune_owner_aliases(
+                aliases,
+                wanted.and_then(|deps| deps.get(owner)),
+                private_dir.as_deref(),
+                public_dir.as_deref(),
+            )?;
         }
-        prune_workspace_project_hoists(
-            aliases,
-            wanted_hoisted_dependencies.and_then(|wanted| wanted.get(project_id)),
-            private_dir.as_deref(),
-            public_dir.as_deref(),
-        )?;
+        Ok(())
     }
-    Ok(())
 }
 
-fn prune_workspace_project_hoists(
+fn prune_owner_aliases(
     prior: &indexmap::IndexMap<String, HoistKind>,
     wanted: Option<&indexmap::IndexMap<String, HoistKind>>,
     private_dir: Option<&Path>,
@@ -367,6 +367,9 @@ fn unlink_stale_direct_deps<Reporter: self::Reporter>(
             message: RootMessage::Removed {
                 prefix: importer_dir.display().to_string(),
                 removed: RemovedRoot {
+                    registry_package: current_spec.version
+                        .registry_package(alias)
+                        .map(ToString::to_string),
                     name: alias_name,
                     version: removed_version(current_spec, unlinked),
                     dependency_type: Some(dependency_type(group)),
@@ -387,63 +390,16 @@ fn is_still_wanted(
         .any(|(name, spec, _)| *name == alias && spec.version == current_spec.version)
 }
 
-/// Diff the snapshot key sets, unlink the hoisted aliases the orphans
-/// owned, and return the unique orphan-package count.
-fn prune_orphan_snapshots(
-    config: &Config,
-    workspace_root: &Path,
-    wanted_lockfile: &Lockfile,
-    current_lockfile: &Lockfile,
-    prior_hoisted_dependencies: Option<&HoistedDependencies>,
-) -> Result<u64, PruneDirectDepsError> {
+fn orphan_package_count(wanted_lockfile: &Lockfile, current_lockfile: &Lockfile) -> u64 {
     let empty = HashMap::new();
     let current_snapshots = current_lockfile.snapshots.as_ref().unwrap_or(&empty);
     let wanted_snapshots = wanted_lockfile.snapshots.as_ref().unwrap_or(&empty);
-    let orphan_keys: Vec<_> = current_snapshots
+    current_snapshots
         .keys()
         .filter(|key| !wanted_snapshots.contains_key(*key))
-        .collect();
-
-    let orphan_pkg_ids: HashSet<String> = orphan_keys
-        .iter()
-        .map(|key| format!("{}@{}", key.name, key.suffix.version()))
-        .collect();
-    let removed = orphan_pkg_ids.len() as u64;
-
-    let Some(prior_hoisted) = prior_hoisted_dependencies else {
-        return Ok(removed);
-    };
-    // Hoist links live in exactly two dirs; resolve + confine each once.
-    let private_dir = config.install_state_dir.join("node_modules");
-    let private_dir = confined_modules_dir(&private_dir, workspace_root);
-    let public_dir = confined_modules_dir(&config.modules_dir, workspace_root);
-    for key in orphan_keys {
-        let Some(aliases) = prior_hoisted.get(&key.to_string()) else {
-            continue;
-        };
-        unlink_hoisted_aliases(aliases, private_dir.as_deref(), public_dir.as_deref())?;
-    }
-    Ok(removed)
-}
-
-/// Unlink one orphan's hoisted aliases from whichever of the two hoist
-/// dirs owns them. No `pnpm:root` event for hoist unlinks — pnpm
-/// removes these with `muteLogs: true`.
-fn unlink_hoisted_aliases(
-    aliases: &indexmap::IndexMap<String, HoistKind>,
-    private_dir: Option<&Path>,
-    public_dir: Option<&Path>,
-) -> Result<(), PruneDirectDepsError> {
-    for (alias, kind) in aliases {
-        let target_dir = match kind {
-            HoistKind::Private => private_dir,
-            HoistKind::Public => public_dir,
-        };
-        if let Some(target_dir) = target_dir {
-            remove_direct_dep_link(target_dir, alias)?;
-        }
-    }
-    Ok(())
+        .map(|key| (&key.name, key.suffix.version()))
+        .collect::<HashSet<_>>()
+        .len() as u64
 }
 
 /// The `(alias, spec, group)` view of an importer snapshot, in the
@@ -474,7 +430,7 @@ pub(crate) fn direct_deps_of<'a>(
     deps
 }
 
-/// Peer-free version string for the `pnpm:root` `removed` payload —
+/// Peer-free version string for the `pnpm:root` `removed` payload,
 /// the same wire formatting the `added` emit uses. A `link:` dependency
 /// has no lockfile version, so it reports its unlinked package's.
 fn removed_version(

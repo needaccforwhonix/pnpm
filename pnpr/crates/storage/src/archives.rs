@@ -1,6 +1,6 @@
 //! A namespace's archives: stored once by the identity of their bytes, and
 //! reached through the files of packages the metadata maps to them (see
-//! [`crate::metadata::BlobRow`]).
+//! [`crate::database::BlobRow`]).
 
 #[cfg(test)]
 pub(crate) mod testing;
@@ -10,13 +10,33 @@ mod reclaim;
 mod tests;
 
 use crate::{
-    BlobId, BlobSlot, GetRange, RangedBlob, Storage,
-    metadata::{ArtifactBlob, BlobLookup, BlobRef, BlobRow, PublishBase, PublishIncarnation},
+    BlobId,
+    BlobSlot,
+    GetRange,
+    HostedDocumentVersion,
+    RangedBlob,
+    Storage,
+    database::{
+        ArtifactBlob,
+        BlobLookup,
+        BlobRef,
+        BlobRow,
+        PublishBase,
+        PublishIncarnation,
+    },
 };
 use axum::body::Body;
 use pnpr_error::Result;
 use pnpr_package_name::CanonicalPackageName;
 use std::collections::BTreeMap;
+
+/// Outcome of [`Storage::remove_package_if_current`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageRemoval {
+    Removed,
+    NotFound,
+    Conflict,
+}
 
 /// A staged archive, stored or found stored under an incarnation.
 #[derive(Debug, Clone)]
@@ -43,7 +63,7 @@ impl Storage {
         self.hosted.open_archive(&blob.key()).await
     }
 
-    /// Open only the requested bytes, without reading the preceding content.
+    /// Open the requested bytes after verifying the stored archive.
     pub async fn open_hosted_blob_range(
         &self,
         name: &CanonicalPackageName,
@@ -83,8 +103,8 @@ impl Storage {
 
     /// The rows of `ids` in this namespace, read from the primary.
     pub async fn blob_rows(&self, ids: Vec<BlobId>) -> Result<BTreeMap<BlobId, BlobRow>> {
-        let (catalog, ecosystem) = (self.metadata.catalog(), self.metadata.ecosystem());
-        self.database.blob_rows(catalog, ecosystem, ids).await
+        let (namespace, ecosystem) = (self.metadata.namespace(), self.metadata.ecosystem());
+        self.database.blob_rows(namespace, ecosystem, ids).await
     }
 
     /// Reserve a staging slot for the archive `filename` of `name`. The
@@ -98,11 +118,13 @@ impl Storage {
         filename: &str,
     ) -> Result<BlobSlot> {
         let tmp_path = self.hosted.reserve_archive_tmp().await?;
+        let guard = crate::TempFileGuard::new(tmp_path.clone());
         Ok(BlobSlot {
             tmp_path,
             name: name.clone(),
             filename: filename.to_string(),
             version: String::new(),
+            guard,
         })
     }
 
@@ -121,10 +143,10 @@ impl Storage {
     /// live incarnation is reused and nothing is stored; otherwise the next
     /// incarnation is stored. Either way the staged file is consumed, and
     /// the commit that maps the file decides whether the incarnation holds
-    /// (see [`crate::metadata::BlobFence`]).
+    /// (see [`crate::database::BlobFence`]).
     pub async fn promote_blob_slot(
         &self,
-        slot: BlobSlot,
+        mut slot: BlobSlot,
         (id, size): (BlobId, u64),
         row: Option<&BlobRow>,
     ) -> Result<PromotedArchive> {
@@ -138,11 +160,12 @@ impl Storage {
         } else {
             let _ = tokio::fs::remove_file(&slot.tmp_path).await;
         }
+        slot.guard.disarm();
         let artifact = ArtifactBlob {
             ecosystem: self.metadata.ecosystem(),
             name: slot.name.as_str().to_string(),
-            version: slot.version,
-            artifact: slot.filename,
+            version: std::mem::take(&mut slot.version),
+            artifact: std::mem::take(&mut slot.filename),
             blob,
             size,
         };
@@ -152,14 +175,46 @@ impl Storage {
     /// Map `artifact` outside a publication commit, as an image blob's
     /// upload does, refused as a commit depending on it would be.
     pub async fn map_hosted_artifact(&self, artifact: ArtifactBlob) -> Result<()> {
-        self.database.map_artifact(self.metadata.catalog(), artifact).await
+        self.map_hosted_artifact_for_owner(artifact, None).await
+    }
+
+    /// Like [`Self::map_hosted_artifact`], enforcing in the same transaction
+    /// that `required_owner` still owns the package once owners are recorded.
+    pub async fn map_hosted_artifact_for_owner(
+        &self,
+        artifact: ArtifactBlob,
+        required_owner: Option<&str>,
+    ) -> Result<()> {
+        self.database.map_artifact_for_owner(self.metadata.namespace(), artifact, required_owner)
+            .await
     }
 
     /// Remove the package's metadata, then reclaim the blobs its files were
     /// mapped to that nothing else maps. Reports whether there was any.
-    pub async fn remove_package(&self, name: &CanonicalPackageName) -> Result<bool> {
-        let Some(ids) = self.metadata.remove_package(name).await? else {
-            return Ok(false);
+    pub async fn remove_package(
+        &self,
+        name: &CanonicalPackageName,
+        principal: Option<&str>,
+    ) -> Result<bool> {
+        let version = HostedDocumentVersion::Unversioned;
+        match self.remove_package_if_current(name, &version, principal).await? {
+            PackageRemoval::Removed => Ok(true),
+            PackageRemoval::NotFound | PackageRemoval::Conflict => Ok(false),
+        }
+    }
+
+    /// [`Self::remove_package`] while the package's stored document is still
+    /// at `version`.
+    pub async fn remove_package_if_current(
+        &self,
+        name: &CanonicalPackageName,
+        version: &HostedDocumentVersion,
+        principal: Option<&str>,
+    ) -> Result<PackageRemoval> {
+        let ids = match self.metadata.remove_package(name, Some(version), principal).await? {
+            crate::database::sql::RemovedPackage::Removed(ids) => ids,
+            crate::database::sql::RemovedPackage::NotFound => return Ok(PackageRemoval::NotFound),
+            crate::database::sql::RemovedPackage::Conflict => return Ok(PackageRemoval::Conflict),
         };
         if let Err(error) = self.reclaim_blobs(ids).await {
             tracing::warn!(
@@ -168,7 +223,7 @@ impl Storage {
                 "the archives of a removed package were not reclaimed; `pnpr gc` reclaims them",
             );
         }
-        Ok(true)
+        Ok(PackageRemoval::Removed)
     }
 
     /// The blobs the files of `versions` of `name` are mapped to: what a
@@ -183,6 +238,32 @@ impl Storage {
             return Ok(Vec::new());
         }
         self.metadata.version_blobs(name, versions).await
+    }
+}
+
+/// The local temporary-file bases where hosted archive writes stage before
+/// promotion, across `namespaces` for a filesystem store or in the shared
+/// `.staging/` directory for an object store.
+#[must_use]
+pub fn archive_temp_bases(
+    config: &pnpr_config::StorageConfig,
+    namespaces: &[(String, pnpr_package_name::Ecosystem)],
+) -> Vec<std::path::PathBuf> {
+    match &config.hosted_backend {
+        pnpr_config::HostedStoreConfig::Fs => namespaces
+            .iter()
+            .map(|(namespace, ecosystem)| {
+                let mut base = config.hosted_dir.clone();
+                base.extend(crate::layout::namespace_segments(namespace, *ecosystem));
+                base.push(crate::ARCHIVES_DIR);
+                base.push("archive");
+                base
+            })
+            .collect(),
+        pnpr_config::HostedStoreConfig::S3(_)
+        | pnpr_config::HostedStoreConfig::ObjectStore { .. } => {
+            vec![crate::cache_staging_tmp_base(&config.cache_dir)]
+        }
     }
 }
 

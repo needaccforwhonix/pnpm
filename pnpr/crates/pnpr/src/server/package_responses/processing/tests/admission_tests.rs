@@ -1,11 +1,23 @@
 use super::{
-    AppState, Arc, AtomicBool, CanonicalPackageName, Config, MockConfigPresets, Ordering,
-    PackumentProcessing, TempDir, Workers, document,
+    AppState,
+    Arc,
+    AtomicBool,
+    CanonicalPackageName,
+    Config,
+    MockConfigPresets,
+    Ordering,
+    PackumentProcessing,
+    TempDir,
+    Workers,
+    document,
 };
 
 #[tokio::test]
 async fn admission_precedes_polling_the_source_loader() {
-    use std::{future::Future, task::Poll};
+    use std::{
+        future::Future,
+        task::Poll,
+    };
     let processing = PackumentProcessing {
         admissions: super::super::admission::Admissions::new(1),
         ..PackumentProcessing::default()
@@ -42,7 +54,7 @@ async fn admission_precedes_polling_the_source_loader() {
 #[tokio::test]
 async fn slow_origins_do_not_hold_stored_or_other_upstream_admission() {
     let admissions = super::super::admission::Admissions::new(1);
-    let slow = admissions.upstream("slow-example");
+    let slow = admissions.upstream("slow-example".to_owned());
     let permit = slow.acquire().await.unwrap();
     let stored =
         admissions.serve(super::super::admission::DocumentSource::Stored, async { "stored" });
@@ -66,7 +78,10 @@ async fn slow_upstream_misses_do_not_block_a_fresh_cached_package() {
     use axum::{
         Router,
         body::Body,
-        http::{Request, StatusCode},
+        http::{
+            Request,
+            StatusCode,
+        },
         routing::get,
     };
     use tower::ServiceExt;
@@ -90,6 +105,7 @@ async fn slow_upstream_misses_do_not_block_a_fresh_cached_package() {
     let tmp = TempDir::new().unwrap();
     let mut config = Config::proxy("127.0.0.1:0".parse().unwrap(), tmp.path().to_path_buf());
     config.routing.upstreams.get_mut("npmjs").unwrap().url = format!("http://{address}");
+    allow_loopback_upstreams(&mut config);
     let (state, app) =
         crate::server::routing::state_and_router(config, pnpr_auth::AuthState::in_memory(), None)
             .unwrap();
@@ -101,7 +117,7 @@ async fn slow_upstream_misses_do_not_block_a_fresh_cached_package() {
         .await
         .unwrap();
     let admissions = &state.inner.packuments.admissions;
-    let slots = admissions.upstream(&namespace);
+    let slots = admissions.upstream(namespace.clone());
     let mut requests = Vec::new();
     for index in 0..admissions.capacity {
         let app = app.clone();
@@ -141,7 +157,10 @@ async fn slow_upstream_misses_do_not_block_a_fresh_cached_package() {
 
 #[tokio::test]
 async fn upstream_admission_has_an_instance_wide_bound() {
-    use super::super::admission::{Admissions, DocumentSource};
+    use super::super::admission::{
+        Admissions,
+        DocumentSource,
+    };
     use std::future::Future;
 
     let admissions = Admissions::new(2);
@@ -213,7 +232,7 @@ async fn shared_upstream_readers_admit_sources_before_waiting_for_workers() {
             crate::server::load_upstream_packument(
                 &state,
                 &namespace,
-                state.inner.proxy.upstreams.get("npmjs").unwrap(),
+                &state.routing().upstream_clients["npmjs"],
                 &name,
                 std::time::Duration::from_mins(5),
             )
@@ -238,7 +257,7 @@ async fn shared_upstream_readers_admit_sources_before_waiting_for_workers() {
     tokio::time::timeout(std::time::Duration::from_secs(5), readers_queued)
         .await
         .unwrap();
-    let slots = state.inner.packuments.admissions.upstream(&namespace);
+    let slots = state.inner.packuments.admissions.upstream(namespace.clone());
     assert_eq!(slots.available_permits(), 0);
     assert!(upstream.fetched.try_recv().is_err());
     for request in requests {
@@ -261,7 +280,12 @@ struct ControlledUpstream {
 }
 
 async fn controlled_upstream(cache: bool, capacity: usize) -> ControlledUpstream {
-    use axum::{Json, Router, extract::Path, routing::get};
+    use axum::{
+        Json,
+        Router,
+        extract::Path,
+        routing::get,
+    };
 
     let release = Arc::new(tokio::sync::Notify::new());
     let origin_release = Arc::clone(&release);
@@ -291,6 +315,7 @@ async fn controlled_upstream(cache: bool, capacity: usize) -> ControlledUpstream
     let upstream = config.routing.upstreams.get_mut("npmjs").unwrap();
     upstream.url = format!("http://{address}");
     upstream.cache = cache;
+    allow_loopback_upstreams(&mut config);
     let mut inner =
         crate::server::state::AppInner::new(config, pnpr_auth::AuthState::in_memory(), None)
             .unwrap();
@@ -308,18 +333,26 @@ async fn controlled_upstream(cache: bool, capacity: usize) -> ControlledUpstream
     }
 }
 
+/// Let `config` reach the mock upstreams this module serves on loopback.
+fn allow_loopback_upstreams(config: &mut Config) {
+    config.http.public_url = Some("http://example.test".to_string());
+    config.routing.route_policy.allowed_private_networks =
+        vec![pnpr_config::IpNetwork::parse("127.0.0.0/8").unwrap()];
+}
+
 async fn read_upstream(state: &AppState, name: &str) -> Option<Vec<u8>> {
     let namespace = crate::server::upstream_cache_namespace(state, "npmjs");
     let name = CanonicalPackageName::parse(name, pnpr_package_name::Ecosystem::Npm).unwrap();
     crate::server::load_upstream_packument(
         state,
         &namespace,
-        state.inner.proxy.upstreams.get("npmjs").unwrap(),
+        &state.routing().upstream_clients["npmjs"],
         &name,
         std::time::Duration::from_mins(5),
     )
     .await
     .unwrap()
+    .map(|doc| doc.bytes)
 }
 
 async fn stop_upstream(upstream: ControlledUpstream) {
@@ -361,7 +394,7 @@ async fn duplicate_fetch_followers_leave_admission_for_other_packages() {
         })
         .await;
         let namespace = crate::server::upstream_cache_namespace(&upstream.state, "npmjs");
-        let slots = upstream.state.inner.packuments.admissions.upstream(&namespace);
+        let slots = upstream.state.inner.packuments.admissions.upstream(namespace.clone());
         assert_eq!(slots.available_permits(), 1);
         let other = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -400,7 +433,7 @@ async fn rendered_cache_and_response_bytes_do_not_retain_fetch_admission() {
     let response = crate::server::serve_packument_via_upstream(
         &upstream.state,
         &crate::server::Identity::Anonymous,
-        &super::HeaderMap::new(),
+        &axum::http::HeaderMap::new(),
         "npmjs",
         &name,
         "https://registry.example",
@@ -409,7 +442,7 @@ async fn rendered_cache_and_response_bytes_do_not_retain_fetch_admission() {
     .await;
     assert_eq!(response.status(), axum::http::StatusCode::OK);
     let namespace = crate::server::upstream_cache_namespace(&upstream.state, "npmjs");
-    let slots = upstream.state.inner.packuments.admissions.upstream(&namespace);
+    let slots = upstream.state.inner.packuments.admissions.upstream(namespace.clone());
     assert_eq!(slots.available_permits(), 2);
     drop(response);
     stop_upstream(upstream).await;
@@ -426,7 +459,7 @@ async fn fetched_responses_wait_for_stored_capacity_before_rendering() {
         crate::server::serve_packument_via_upstream(
             &state,
             &crate::server::Identity::Anonymous,
-            &super::HeaderMap::new(),
+            &axum::http::HeaderMap::new(),
             "npmjs",
             &name,
             "https://registry.example",

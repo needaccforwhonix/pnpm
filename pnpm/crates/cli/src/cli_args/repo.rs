@@ -1,24 +1,49 @@
 use crate::cli_args::{
     package_spec::PackageSpec,
     registry_client::{
-        build_registry_client, resolve_registries_with_override,
+        build_registry_client,
+        resolve_registries_with_override,
         resolve_target_registry_for_package,
     },
 };
 use clap::Args;
-use derive_more::{Display, Error};
-use miette::{Context, Diagnostic, IntoDiagnostic};
-use pnpm_config::Config;
-use pnpm_network::{RetryOpts, ThrottledClient, redact_url_for_display};
-use pnpm_network_web_auth::OpenUrlAndWait;
-use pnpm_package_manifest::{PackageManifest, safe_read_project_manifest_from_dir};
-use pnpm_reporter::{LogEvent, LogLevel, PnpmLog, Reporter};
-use pnpm_resolving_npm_resolver::{
-    FetchFullMetadataOptions, FetchFullMetadataOutcome, fetch_full_metadata,
+use derive_more::{
+    Display,
+    Error,
 };
-use std::{borrow::Cow, collections::HashMap};
+use miette::{
+    Context,
+    Diagnostic,
+    IntoDiagnostic,
+};
+use pnpm_config::Config;
+use pnpm_network::{
+    RetryOpts,
+    ThrottledClient,
+    redact_url_for_display,
+};
+use pnpm_network_web_auth::OpenUrlAndWait;
+use pnpm_package_manifest::{
+    PackageManifest,
+    safe_read_project_manifest_from_dir,
+};
+use pnpm_reporter::{
+    LogEvent,
+    LogLevel,
+    PnpmLog,
+    Reporter,
+};
+use pnpm_resolving_npm_resolver::{
+    FetchFullMetadataOptions,
+    FetchFullMetadataOutcome,
+    fetch_full_metadata,
+};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+};
 
-/// Opens the URL of the package's repository in a browser.
+/// Prints the URL of a package's repository and opens it in the browser.
 #[derive(Debug, Args)]
 pub struct RepoArgs {
     /// The base URL of the npm registry.
@@ -78,17 +103,13 @@ impl RepoArgs {
 }
 
 fn open_repo_url<Sys: OpenUrlAndWait, Rep: Reporter>(url: &str, prefix: &str) {
-    match Sys::open_url_and_wait(url) {
-        Ok(()) => {}
-        Err(e) => {
-            let redacted = redact_url_for_display(url);
-            Rep::emit(&LogEvent::Pnpm(PnpmLog {
-                level: LogLevel::Warn,
-                message: format!("Could not open browser: {e}"),
-                prefix: prefix.to_string(),
-            }));
-            pnpm_diagnostics::println!("{redacted}");
-        }
+    pnpm_diagnostics::println!("{}", redact_url_for_display(url));
+    if let Err(e) = Sys::open_url_and_wait(url) {
+        Rep::emit(&LogEvent::Pnpm(PnpmLog {
+            level: LogLevel::Warn,
+            message: format!("Could not open browser: {e}"),
+            prefix: prefix.to_string(),
+        }));
     }
 }
 
@@ -152,7 +173,7 @@ async fn get_repo_url_from_registry(
             Ok(pick_repository_url_from_package(&pkg, range)?)
         }
         FetchFullMetadataOutcome::NotModified => {
-            miette::bail!("registry returned 304 Not Modified unexpectedly")
+            miette::bail!("registry returned 304 Not Modified unexpectedly");
         }
     }
 }

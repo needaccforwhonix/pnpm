@@ -1,4 +1,8 @@
-use super::{Duration, ThrottledClient, origin_of};
+use super::{
+    Duration,
+    ThrottledClient,
+    origin_of,
+};
 
 #[test]
 fn origin_of_extracts_scheme_host_and_port() {
@@ -48,7 +52,7 @@ async fn assert_streamed_response_permits(
 ) {
     use futures_util::StreamExt;
 
-    let guard = client.acquire_for_url(url).await;
+    let guard = client.acquire_for_url(url).await.expect("registry client");
     let response = guard.get(url).send().await.unwrap();
     let response = guard.retain_for_body(response, Duration::from_secs(30));
     assert_eq!(response.url().as_str(), url);
@@ -72,6 +76,7 @@ async fn assert_streamed_response_permits(
     }
     let guard = tokio::time::timeout(Duration::from_secs(1), client.acquire_for_url(url))
         .await
-        .unwrap();
+        .unwrap()
+        .expect("registry client");
     drop(guard);
 }

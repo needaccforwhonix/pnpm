@@ -1,38 +1,82 @@
 mod platform;
 use platform::{
-    ArtifactPlatform, artifact_platform, digest_integrity, package_version, patch_hash,
+    ArtifactPlatform,
+    artifact_platform,
+    digest_integrity,
+    package_version,
+    patch_hash,
 };
 
 mod persisted;
 use persisted::{
-    decoded_trusted_keys, insert_side_effects_map, quarantine_remote_side_effects, store_holds,
-    stored_remote_side_effects_are_verified, stored_remote_side_effects_blobs_are_valid,
+    decoded_trusted_keys,
+    insert_side_effects_map,
+    quarantine_remote_side_effects,
+    store_holds,
+    stored_remote_side_effects_are_verified,
+    stored_remote_side_effects_blobs_are_valid,
     take_persisted_remote_side_effects,
 };
 
 mod remote;
 use remote::{
-    ApplyResolvedRemoteArtifacts, RemoteCacheSetup, apply_resolved_remote_artifacts,
-    remote_cache_setup, resolve_remote_artifacts,
+    ApplyResolvedRemoteArtifacts,
+    RemoteCacheSetup,
+    apply_resolved_remote_artifacts,
+    remote_cache_setup,
+    resolve_remote_artifacts,
 };
 
 mod planning;
-use planning::{CandidatePlan, plan_candidate_groups, plan_eligible_roots};
+use planning::{
+    CandidatePlan,
+    plan_candidate_groups,
+    plan_eligible_roots,
+};
 
 use crate::{
-    AllowBuildPolicy, RemoteSideEffectsQuarantineBySnapshot, RequiresBuildBySnapshot,
-    SideEffectsBySnapshot, SideEffectsMapsBySnapshot, StoreIndexKeysBySnapshot,
+    AllowBuildPolicy,
+    RemoteSideEffectsQuarantineBySnapshot,
+    RequiresBuildBySnapshot,
+    SideEffectsBySnapshot,
+    SideEffectsCacheKey,
+    SideEffectsMapsBySnapshot,
+    StoreIndexKeysBySnapshot,
+    artifact_signer_settings,
+    artifact_store_options,
 };
 use pnpm_config::Config;
-use pnpm_lockfile::{PackageKey, PackageMetadata, ProjectSnapshot, SnapshotEntry};
-use pnpm_pnpr_client::{
-    ARTIFACT_KIND, ArtifactBlobSource, ArtifactCandidate, ArtifactFile, ArtifactManifest,
-    ArtifactPayload, ArtifactPublication, ArtifactSigner, ArtifactStore, ArtifactSubject,
-    CompatibilityConstraints, OwnerScope, PackageIdentity,
+use pnpm_lockfile::{
+    PackageKey,
+    PackageMetadata,
+    ProjectSnapshot,
+    SnapshotEntry,
 };
-use pnpm_store_dir::{CafsFileInfo, StoreIndexWriter};
+use pnpm_pnpr_client::{
+    ARTIFACT_KIND,
+    ArtifactBlobSource,
+    ArtifactCandidate,
+    ArtifactFile,
+    ArtifactManifest,
+    ArtifactPayload,
+    ArtifactPublication,
+    ArtifactSigner,
+    ArtifactStore,
+    ArtifactSubject,
+    CompatibilityConstraints,
+    OwnerScope,
+    PackageIdentity,
+};
+use pnpm_store_dir::{
+    CafsFileInfo,
+    StoreIndexWriter,
+};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{
+        BTreeMap,
+        HashMap,
+        HashSet,
+    },
     sync::Arc,
 };
 
@@ -44,6 +88,8 @@ pub struct SharedSideEffectsPublisher {
     organization: String,
     packages: HashSet<String>,
     platform: ArtifactPlatform<'static>,
+    /// See [`SideEffectsCacheKey::env_hash`].
+    env_hash: Option<String>,
     runtime: tokio::runtime::Handle,
 }
 
@@ -185,18 +231,20 @@ pub(crate) fn shared_side_effects_publisher(
 ) -> Option<SharedSideEffectsPublisher> {
     let packages = &config.remote_side_effects_cache.as_ref()?.packages;
     let settings = config.remote_cache_settings();
-    if settings.publish != Some(true) {
+    if !settings.publish.unwrap_or(false) {
         return None;
     }
-    let platform = artifact_platform(importers)?;
+    let cache_key = SideEffectsCacheKey::from_config(config);
+    let platform = artifact_platform(importers, &cache_key)?;
     let organization = non_empty(settings.org.as_deref()?)?.to_string();
-    let store = ArtifactStore::from_config(config, &settings).ok()??;
+    let store = ArtifactStore::from_options(artifact_store_options(config, &settings)).ok()??;
     Some(SharedSideEffectsPublisher {
-        signer: ArtifactSigner::from_settings(&settings).ok()?,
+        signer: ArtifactSigner::from_settings(artifact_signer_settings(&settings)).ok()?,
         store,
         organization,
         packages: packages.iter().cloned().collect(),
         platform,
+        env_hash: cache_key.env_hash,
         runtime: tokio::runtime::Handle::current(),
     })
 }
@@ -226,8 +274,12 @@ impl SharedSideEffectsPublisher {
         let Some(subject) = self.subject(&snapshot_key.without_peer(), metadata) else {
             return Ok(());
         };
-        let input_key =
-            pnpm_graph_hasher::calc_dep_state_input_key(graph, snapshot_key, patch_file_hash);
+        let input_key = pnpm_graph_hasher::calc_dep_state_input_key(
+            graph,
+            snapshot_key,
+            patch_file_hash,
+            self.env_hash.as_deref(),
+        );
         let upload = artifact_upload(diff.added.unwrap_or_default(), store)?;
         let payload = ArtifactPayload {
             kind: ARTIFACT_KIND.to_string(),

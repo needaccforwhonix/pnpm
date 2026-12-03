@@ -1,9 +1,17 @@
 use super::get_hoisting_limits;
 use pnpm_config::HoistingLimits;
 use pnpm_lockfile::{
-    Lockfile, PkgName, PkgVerPeer, ProjectSnapshot, ResolvedDependencyMap, ResolvedDependencySpec,
+    Lockfile,
+    PkgName,
+    PkgVerPeer,
+    ProjectSnapshot,
+    ResolvedDependencyMap,
+    ResolvedDependencySpec,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{
+    BTreeSet,
+    HashMap,
+};
 
 fn project_with_deps(names: &[&str]) -> ProjectSnapshot {
     let mut deps = ResolvedDependencyMap::new();
@@ -54,7 +62,7 @@ fn workspaces_mode_borders_packages_at_root() {
     importers.insert(Lockfile::ROOT_IMPORTER_KEY.to_string(), project_with_deps(&["a"]));
     importers.insert("packages/foo".to_string(), project_with_deps(&["b"]));
 
-    let limits = get_hoisting_limits(&importers, HoistingLimits::Workspaces);
+    let limits = get_hoisting_limits(&importers, HoistingLimits::Projects);
     assert_eq!(
         limits
             .keys()
@@ -87,7 +95,7 @@ fn workspaces_mode_borders_packages_at_root_when_root_importer_omitted() {
     let mut importers = HashMap::new();
     importers.insert("packages/foo".to_string(), project_with_deps(&["b"]));
 
-    let limits = get_hoisting_limits(&importers, HoistingLimits::Workspaces);
+    let limits = get_hoisting_limits(&importers, HoistingLimits::Projects);
     assert_eq!(
         limits
             .keys()

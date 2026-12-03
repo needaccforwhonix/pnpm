@@ -5,20 +5,51 @@
 //! canonicalization algorithm before they can interoperate.
 
 pub use compatibility::{
-    CompatibilityScopes, compatibility_rank, compatibility_rank_prevalidated, compatibility_scopes,
-    linux_glibc_supported_tags, linux_glibc_tag, macos_supported_tags, macos_tag,
-    platform_fingerprint, validate_supported_tags, windows_supported_tags, windows_tag,
+    CompatibilityScopes,
+    compatibility_rank,
+    compatibility_rank_prevalidated,
+    compatibility_scopes,
+    linux_glibc_supported_tags,
+    linux_glibc_tag,
+    macos_supported_tags,
+    macos_tag,
+    platform_fingerprint,
+    validate_supported_tags,
+    windows_supported_tags,
+    windows_tag,
 };
 pub use signatures::decode_trusted_keys;
-pub use validation::{blob_id, validate_manifest_path, verify_blob, verify_blob_digest};
+pub use validation::{
+    blob_id,
+    validate_manifest_path,
+    verify_blob,
+    verify_blob_digest,
+};
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{
+    BTreeMap,
+    BTreeSet,
+    HashSet,
+};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
-use derive_more::{Display, Error};
-use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
-use serde::{Deserialize, Serialize};
-use sha2::{Sha256, Sha512};
+use derive_more::{
+    Display,
+    Error,
+};
+use p256::ecdsa::{
+    Signature,
+    SigningKey,
+    VerifyingKey,
+};
+use serde::{
+    Deserialize,
+    Serialize,
+};
+use sha2::{
+    Sha256,
+    Sha512,
+};
 
 pub const DEPENDENCY_SIDE_EFFECTS_ARTIFACT_KIND: &str = "dependency-side-effects:v1";
 pub const DEPENDENCY_SIDE_EFFECTS_INPUT_KEY_PREFIX: &str = "dependency-side-effects:v1:";
@@ -112,10 +143,13 @@ pub enum ArtifactSubject {
     WorkspaceTask { project: String, task: String },
 }
 
+/// The `node_major` of each platform below is `None` for a project whose
+/// side-effects cache key leaves the Node.js major out. Its tags then have no
+/// Node.js dimension, and never match a tag that has one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinuxGlibcPlatform<'a> {
     pub architecture: &'a str,
-    pub node_major: u32,
+    pub node_major: Option<u32>,
     pub glibc_major: u32,
     pub glibc_minor: u32,
 }
@@ -123,7 +157,7 @@ pub struct LinuxGlibcPlatform<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MacOsPlatform<'a> {
     pub architecture: &'a str,
-    pub node_major: u32,
+    pub node_major: Option<u32>,
     pub macos_major: u32,
     pub macos_minor: u32,
 }
@@ -131,7 +165,7 @@ pub struct MacOsPlatform<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowsPlatform<'a> {
     pub architecture: &'a str,
-    pub node_major: u32,
+    pub node_major: Option<u32>,
     pub windows_major: u32,
     pub windows_minor: u32,
     pub windows_build: u32,
@@ -319,4 +353,7 @@ use compatibility::validate_compatibility;
 
 mod validation;
 
-use validation::{hex, validate_scalar};
+use validation::{
+    hex,
+    validate_scalar,
+};

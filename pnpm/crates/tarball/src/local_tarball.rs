@@ -4,14 +4,32 @@
 //! local archive without going through the store.
 
 use super::{
-    Cursor, MAX_UNTRUSTED_PREALLOC_BYTES, Path, PathBuf, Read, TarballError,
-    allocate_tarball_buffer, clean_archive_entry_path, decompress_gzip, io,
-    is_eager_decode_limit_exceeded, oversized_manifest_error, post_download_semaphore,
-    tar_entry_payload, verify_tarball_integrity,
+    Cursor,
+    MAX_UNTRUSTED_PREALLOC_BYTES,
+    Path,
+    PathBuf,
+    Read,
+    TarEnd,
+    TarballError,
+    allocate_tarball_buffer,
+    clean_archive_entry_path,
+    decompress_gzip,
+    io,
+    is_eager_decode_limit_exceeded,
+    oversized_manifest_error,
+    post_download_semaphore,
+    tar_entry_payload,
+    verify_tarball_integrity,
 };
 use crate::extraction_task::spawn_extraction;
-use pnpm_package_manifest::{normalize_bundled_manifest, parse_manifest_bytes};
-use ssri::{Integrity, IntegrityChecker};
+use pnpm_package_manifest::{
+    normalize_bundled_manifest,
+    parse_manifest_bytes,
+};
+use ssri::{
+    Integrity,
+    IntegrityChecker,
+};
 use tar::Archive;
 
 #[cfg(not(target_os = "wasi"))]
@@ -27,7 +45,7 @@ pub(crate) async fn open_local_tarball(
         Err(source) => {
             if path.is_dir() {
                 return Err(read_local_tarball_error(
-                    path,
+                    path.to_path_buf(),
                     io::ErrorKind::InvalidInput,
                     "local tarball path is not a regular file",
                 ));
@@ -63,6 +81,13 @@ pub(crate) async fn open_local_tarball(
     })?
 }
 
+#[cfg_attr(
+    dylint_lib = "perfectionist",
+    expect(
+        perfectionist::needless_borrowed_parameters,
+        reason = "the path is copied only into the error for a non-file, and callers keep using their own"
+    )
+)]
 pub(crate) fn reject_non_file_local_tarball(
     path: &Path,
     metadata: &std::fs::Metadata,
@@ -71,7 +96,7 @@ pub(crate) fn reject_non_file_local_tarball(
         return Ok(());
     }
     Err(read_local_tarball_error(
-        path,
+        path.to_path_buf(),
         io::ErrorKind::InvalidInput,
         "local tarball path is not a regular file",
     ))
@@ -89,7 +114,7 @@ pub(crate) async fn read_local_tarball_buffer(
         .checked_add(1)
         .ok_or_else(|| {
             read_local_tarball_error(
-                path,
+                path.to_path_buf(),
                 io::ErrorKind::InvalidData,
                 format!("local tarball is too large to read into memory ({size} bytes)"),
             )
@@ -102,7 +127,7 @@ pub(crate) async fn read_local_tarball_buffer(
         .map_err(|source| TarballError::ReadLocalTarball { path: path.to_path_buf(), source })?;
     if u64::try_from(buffer.len()).unwrap_or(u64::MAX) > size {
         return Err(read_local_tarball_error(
-            path,
+            path.to_path_buf(),
             io::ErrorKind::InvalidData,
             format!("local tarball changed while reading; refused to read past {size} bytes"),
         ));
@@ -118,7 +143,7 @@ pub(crate) fn allocate_local_tarball_buffer(
     allocate_tarball_buffer(Some(size), package_url)
         .map_err(|error| match error {
             TarballError::TarballTooLarge { .. } => read_local_tarball_error(
-                path,
+                path.to_path_buf(),
                 io::ErrorKind::InvalidData,
                 format!("local tarball is too large to read into memory ({size} bytes)"),
             ),
@@ -127,14 +152,11 @@ pub(crate) fn allocate_local_tarball_buffer(
 }
 
 pub(crate) fn read_local_tarball_error(
-    path: &Path,
+    path: PathBuf,
     kind: io::ErrorKind,
     message: impl Into<String>,
 ) -> TarballError {
-    TarballError::ReadLocalTarball {
-        path: path.to_path_buf(),
-        source: io::Error::new(kind, message.into()),
-    }
+    TarballError::ReadLocalTarball { path, source: io::Error::new(kind, message.into()) }
 }
 
 /// Decode a local archive URL without probing the filesystem. Network paths are excluded.
@@ -162,54 +184,6 @@ pub(crate) fn is_unc_like_file_payload(path: &str) -> bool {
         || (path.starts_with("//") && !path.starts_with("///"))
 }
 
-/// Read `relative_path` out of extracted CAS paths and return the
-/// bundled-manifest subset. Missing or unparsable JSON is `None` so
-/// the caller can degrade rather than fail the resolve.
-pub async fn read_cas_package_json(
-    cas_paths: &pnpm_fs::CasPaths,
-    relative_path: &str,
-) -> Result<Option<serde_json::Value>, TarballError> {
-    let Some(cas_path) = cas_paths.get(relative_path) else { return Ok(None) };
-    let file_size = tokio::fs::metadata(cas_path).await
-        .map_err(|source| TarballError::ReadLocalTarball { path: cas_path.path.clone(), source })?
-        .len();
-    if file_size > MAX_UNTRUSTED_PREALLOC_BYTES as u64 {
-        return Err(oversized_manifest_error(file_size));
-    }
-    let bytes = tokio::fs::read(cas_path).await
-        .map_err(|source| TarballError::ReadLocalTarball { path: cas_path.path.clone(), source })?;
-    match parse_manifest_bytes(&bytes) {
-        Ok(parsed) => Ok(normalize_bundled_manifest(&parsed)),
-        Err(error) => {
-            tracing::debug!(
-                ?error,
-                relative_path,
-                "package.json in extracted archive failed to parse as JSON; bundled manifest cleared",
-            );
-            Ok(None)
-        }
-    }
-}
-
-/// Read `<subdir>/package.json` out of a freshly extracted archive.
-///
-/// Extraction only stashes the *root* `package.json` on the
-/// [`pnpm_store_dir::PackageFilesIndex`], so a package living in a subdirectory of the
-/// archive has to be read back from the CAS. Returns `None` when the
-/// subdirectory has no `package.json`, matching the root path's
-/// best-effort contract — the caller degrades rather than failing the
-/// resolve.
-pub async fn read_subdir_manifest(
-    cas_paths: &pnpm_fs::CasPaths,
-    subdir: &str,
-) -> Result<Option<serde_json::Value>, TarballError> {
-    // `cas_paths` is keyed by the archive-relative path left after the
-    // top-level prefix strip; the resolution's `path` keeps the leading
-    // slash it was written with (`#path:/packages/foo`).
-    let key = format!("{}/package.json", subdir.trim_matches('/'));
-    read_cas_package_json(cas_paths, &key).await
-}
-
 /// Outcome of [`read_local_tarball_metadata`]: the sha512 integrity
 /// computed from the tarball's bytes and the bundled manifest read from
 /// its root `package.json`.
@@ -218,7 +192,7 @@ pub struct LocalTarballMetadata {
     /// The hash the requested [`IntegrityKind`](crate::IntegrityKind) names:
     /// the file's, or that of the tar the file holds.
     pub integrity: Integrity,
-    /// `None` when the narrowing kept nothing — the archive has no root
+    /// `None` when the narrowing kept nothing, the archive has no root
     /// `package.json`, or one that is not a JSON object, or one whose
     /// every field was dropped.
     pub manifest: Option<serde_json::Value>,
@@ -237,7 +211,7 @@ pub struct LocalTarballMetadata {
 /// *resolution*.
 ///
 /// A `file:` tarball dependency carries no name, version, or integrity
-/// in its specifier — those live in the archive's own `package.json` —
+/// in its specifier (those live in the archive's own `package.json`)
 /// and pacquet builds the lockfile before the install pass runs, so the
 /// local resolver has to read them here.
 ///
@@ -251,7 +225,7 @@ pub async fn read_local_tarball_metadata(
     kind: crate::IntegrityKind,
 ) -> Result<LocalTarballMetadata, TarballError> {
     let package_url = format!("file:{}", path.display());
-    // pnpm names the plain filesystem path — not the `file:` URL — when
+    // pnpm names the plain filesystem path, not the `file:` URL, when
     // it reports a bad tarball, so the manifest error quotes the same.
     let tarball_path = path.display().to_string();
     let (file, size) = open_local_tarball(path).await?;
@@ -289,11 +263,18 @@ pub(crate) fn read_bundled_manifest_from_archive(
     gz_data: &[u8],
     tarball_path: &str,
 ) -> Result<(Option<serde_json::Value>, bool), TarballError> {
+    let streamed = || {
+        read_bundled_manifest_streaming(flate2::read::MultiGzDecoder::new(gz_data), tarball_path)
+    };
     match decompress_gzip(gz_data, None) {
-        Ok(tar_data) => read_bundled_manifest(&tar_data, tarball_path),
-        Err(error) if is_eager_decode_limit_exceeded(&error) => {
-            read_bundled_manifest_streaming(flate2::read::GzDecoder::new(gz_data), tarball_path)
-        }
+        // The eager decoder reads one gzip member. A tar that stops before
+        // its end-of-archive marker, or fails, may go on in the next member,
+        // which node-tar reads.
+        Ok(tar_data) => match read_bundled_manifest(&tar_data, tarball_path) {
+            Ok((manifest, TarEnd::Marker)) => Ok(manifest),
+            _ => streamed(),
+        },
+        Err(error) if is_eager_decode_limit_exceeded(&error) => streamed(),
         Err(error) => Err(error),
     }
 }
@@ -313,12 +294,15 @@ pub(crate) fn read_bundled_manifest_from_archive(
 /// The returned flag reports whether a root `package.json` existed,
 /// which `None` alone cannot: narrowing also yields `None` for a
 /// non-object manifest, or one whose every field was dropped.
-pub(crate) fn read_bundled_manifest(
+///
+/// Also returns where the tar ended.
+fn read_bundled_manifest(
     tar_data: &[u8],
     tarball_path: &str,
-) -> Result<(Option<serde_json::Value>, bool), TarballError> {
+) -> Result<((Option<serde_json::Value>, bool), TarEnd), TarballError> {
     let mut archive = Archive::new(Cursor::new(tar_data));
     archive.set_max_metadata_size(Some(crate::MAX_TARBALL_METADATA_BYTES));
+    archive.set_read_like_node_tar(true);
     let mut payload = None;
     for entry in archive.entries_with_seek().map_err(TarballError::ReadTarballEntries)? {
         let entry = entry.map_err(TarballError::ReadTarballEntries)?;
@@ -334,8 +318,9 @@ pub(crate) fn read_bundled_manifest(
         // that a later one supersedes can't fail the read.
         payload = Some(tar_entry_payload(tar_data, &entry)?);
     }
-    let Some(payload) = payload else { return Ok((None, false)) };
-    finish_bundled_manifest(payload, tarball_path)
+    let end = TarEnd::of(&archive);
+    let Some(payload) = payload else { return Ok(((None, false), end)) };
+    Ok((finish_bundled_manifest(payload, tarball_path)?, end))
 }
 
 /// [`read_bundled_manifest`] over a tar stream that is not held in
@@ -347,6 +332,7 @@ fn read_bundled_manifest_streaming(
 ) -> Result<(Option<serde_json::Value>, bool), TarballError> {
     let mut archive = Archive::new(reader);
     archive.set_max_metadata_size(Some(crate::MAX_TARBALL_METADATA_BYTES));
+    archive.set_read_like_node_tar(true);
     let mut payload: Option<Vec<u8>> = None;
     for entry in archive.entries().map_err(TarballError::ReadTarballEntries)? {
         let mut entry = entry.map_err(TarballError::ReadTarballEntries)?;
@@ -360,10 +346,7 @@ fn read_bundled_manifest_streaming(
         if !is_manifest {
             continue;
         }
-        let file_size = entry
-            .header()
-            .size()
-            .map_err(TarballError::ReadTarballEntries)?;
+        let file_size = entry.size();
         if file_size > MAX_UNTRUSTED_PREALLOC_BYTES as u64 {
             return Err(oversized_manifest_error(file_size));
         }
@@ -448,7 +431,7 @@ fn open_local_file_sync(path: &Path) -> Result<std::fs::File, TarballError> {
         Err(source) => {
             if path.is_dir() {
                 return Err(read_local_tarball_error(
-                    path,
+                    path.to_path_buf(),
                     io::ErrorKind::InvalidInput,
                     "local tarball path is not a regular file",
                 ));
@@ -463,7 +446,7 @@ fn open_local_file_sync(path: &Path) -> Result<std::fs::File, TarballError> {
     Ok(file)
 }
 
-fn stream_check_integrity(
+pub(crate) fn stream_check_integrity(
     path: &Path,
     file: &mut std::fs::File,
     integrity: &Integrity,

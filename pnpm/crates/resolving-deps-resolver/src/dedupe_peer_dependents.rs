@@ -10,7 +10,7 @@
 //! the larger one, and the orphaned variant drops out of the lockfile.
 //!
 //! The collapse target is chosen by a total order over `(dep count, dep
-//! path)` so it never depends on the order importers were resolved in —
+//! path)` so it never depends on the order importers were resolved in,
 //! the determinism fix from
 //! [pnpm/pnpm#12179](https://github.com/pnpm/pnpm/pull/12179). A variant
 //! that is a subset of two mutually incompatible larger variants of
@@ -20,7 +20,10 @@
 pub(crate) use survivor_names::PeerSuffixes;
 pub(crate) use unbound_optional_peers::collect_unbound_optional_peers;
 
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use rustc_hash::{
+    FxHashMap as HashMap,
+    FxHashSet as HashSet,
+};
 use std::collections::BTreeMap;
 
 use pnpm_deps_path::DepPath;
@@ -33,10 +36,20 @@ use cycles::collapse_cycles;
 
 use crate::{
     PeerDependentsDedupe,
-    dedupe_injected_deps::{DirectByImporter, prune_unreachable},
-    dep_path_compatibility::{is_compatible_and_has_more_deps, node_deps_count},
+    dedupe_injected_deps::{
+        DirectByImporter,
+        prune_unreachable,
+    },
+    dep_path_compatibility::{
+        is_compatible_and_has_more_deps,
+        node_deps_count,
+    },
     dependencies_graph::DependenciesGraph,
-    peer_dependents_dedupe::{CollapseGuard, OptionalPeerScope, UnboundOptionalPeers},
+    peer_dependents_dedupe::{
+        CollapseGuard,
+        OptionalPeerScope,
+        UnboundOptionalPeers,
+    },
 };
 
 /// Collapse peer-dependent duplicate variants in `graph` into their
@@ -52,22 +65,22 @@ pub(crate) fn dedupe_peer_dependents(
     peer_suffixes: &PeerSuffixes<'_>,
     dedupe: PeerDependentsDedupe,
     mut unbound_optional_peers: UnboundOptionalPeers,
-) {
+) -> HashMap<DepPath, DepPath> {
     if !dedupe.dedupes() {
-        return;
+        return HashMap::default();
     }
     let duplicates = collect_duplicates(graph);
     if duplicates.is_empty() {
-        return;
+        return HashMap::default();
     }
     let dep_paths_map = deduplicate_all(
         graph,
-        &duplicates,
+        duplicates,
         dedupe.optional_peer_scope(),
         &mut unbound_optional_peers,
     );
     if dep_paths_map.is_empty() {
-        return;
+        return HashMap::default();
     }
     for direct in direct_by_importer.values_mut() {
         for dep_path in direct.values_mut() {
@@ -80,7 +93,24 @@ pub(crate) fn dedupe_peer_dependents(
     // edge and importer direct dep was rewritten above). Drop them so they
     // don't surface in the lockfile as orphans.
     prune_unreachable(graph, direct_by_importer);
-    rename_survivors(graph, direct_by_importer, &dep_paths_map, peer_suffixes);
+    let renames: HashMap<_, _> =
+        rename_survivors(graph, direct_by_importer, &dep_paths_map, peer_suffixes)
+            .into_iter()
+            .collect();
+    merge_renames(dep_paths_map, renames)
+}
+
+fn merge_renames(
+    mut dep_paths_map: HashMap<DepPath, DepPath>,
+    renames: HashMap<DepPath, DepPath>,
+) -> HashMap<DepPath, DepPath> {
+    for target in dep_paths_map.values_mut() {
+        if let Some(renamed) = renames.get(target) {
+            *target = renamed.clone();
+        }
+    }
+    dep_paths_map.extend(renames);
+    dep_paths_map
 }
 
 /// Group the graph's depPaths by their `pkgIdWithPatchHash` and keep the
@@ -89,7 +119,7 @@ pub(crate) fn dedupe_peer_dependents(
 /// instead of threading a parallel map through the walk.
 ///
 /// Groups are keyed through a `BTreeMap` only to make the outer order
-/// stable for readers — group order does not affect the collapse, since
+/// stable for readers, group order does not affect the collapse, since
 /// each `pkgIdWithPatchHash` group is processed independently. The order
 /// *within* a group is left as the graph yields it; determinism comes
 /// from the total-order sorter in [`deduplicate_dep_paths`], the fix this
@@ -117,12 +147,12 @@ fn collect_duplicates(graph: &DependenciesGraph) -> Vec<Vec<DepPath>> {
 /// that resolves the listed peer.
 fn deduplicate_all(
     graph: &mut DependenciesGraph,
-    duplicates: &[Vec<DepPath>],
+    duplicates: Vec<Vec<DepPath>>,
     optional_peers: OptionalPeerScope,
     unbound_optional_peers: &mut UnboundOptionalPeers,
 ) -> HashMap<DepPath, DepPath> {
     let mut incoming = incoming_edges(graph);
-    let mut remaining = duplicates.to_vec();
+    let mut remaining = duplicates;
     let mut merged: HashMap<DepPath, DepPath> = HashMap::default();
     loop {
         let guard =

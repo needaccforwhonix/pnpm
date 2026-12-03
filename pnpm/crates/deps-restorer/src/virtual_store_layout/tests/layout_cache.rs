@@ -1,9 +1,27 @@
-use super::{DIGEST_A, DIGEST_B, depends_on, registry_metadata};
-use pnpm_lockfile::{PackageKey, PackageMetadata, SnapshotEntry};
-use pretty_assertions::{assert_eq, assert_ne};
+use super::{
+    DIGEST_A,
+    DIGEST_B,
+    depends_on,
+    registry_metadata,
+};
+use pnpm_lockfile::{
+    PackageKey,
+    PackageMetadata,
+    SnapshotEntry,
+};
+use pretty_assertions::{
+    assert_eq,
+    assert_ne,
+};
 use std::{
-    collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    collections::{
+        HashMap,
+        HashSet,
+    },
+    path::{
+        Path,
+        PathBuf,
+    },
 };
 
 /// The cached suffix map decides where every package in the store
@@ -32,9 +50,13 @@ fn layout_cache_fingerprint_tracks_every_derivation_input() {
             snapshots,
             Some(packages),
             engine,
-            policy,
+            super::super::BuildGating {
+                policy,
+                runs_builds: true,
+                cache_key: &crate::SideEffectsCacheKey::default(),
+            },
             dir,
-            &crate::platform_selection::VariantPlatforms::host(),
+            &crate::host_platform_selector(),
         )
         .fingerprint(snapshots)
     };
@@ -101,7 +123,7 @@ fn layout_cache_fingerprint_tracks_every_derivation_input() {
         "the allow-build policy decides which snapshots carry the engine",
     );
     // No policy turns the gating off, which puts the engine in every
-    // snapshot's hash — the opposite of what an empty policy does.
+    // snapshot's hash, the opposite of what an empty policy does.
     assert_ne!(
         baseline,
         fingerprint(&snapshots, &packages, Some("linux;x64;22"), None, Some(&dir)),
@@ -189,7 +211,8 @@ fn layout_cache_load_rejects_a_map_it_cannot_vouch_for() {
 
     let stored: Vec<_> = std::fs::read_dir(cache_dir.path().join("gvs-layout"))
         .expect("read the cache dir")
-        .map(|entry| entry.expect("cache entry").path())
+        .map(|entry| entry.expect("cache entry"))
+        .map(|value| value.path())
         .collect();
     assert_eq!(
         stored.len(),
@@ -203,4 +226,36 @@ fn layout_cache_load_rejects_a_map_it_cannot_vouch_for() {
         None,
         "bytes that are not a map must miss rather than parse as an empty one",
     );
+}
+
+/// A cached suffix map computed under one `sideEffectsCache.key.env` value
+/// must not be reused under another, or a built package would stay in the
+/// slot of the old target.
+#[test]
+fn layout_cache_fingerprint_tracks_the_env_hash() {
+    let key: PackageKey = "foo@1.0.0".parse().expect("parse key");
+    let snapshots = HashMap::from([(key.clone(), SnapshotEntry::default())]);
+    let packages = HashMap::from([(key, registry_metadata("a"))]);
+    let policy = crate::AllowBuildPolicy::default();
+    let fingerprint = |env_hash: Option<&str>| {
+        let cache_key = crate::SideEffectsCacheKey {
+            exclude_node_version: false,
+            env_hash: env_hash.map(str::to_owned),
+        };
+        super::super::GvsHasher::new(
+            &snapshots,
+            Some(&packages),
+            Some("linux;x64;node22"),
+            super::super::BuildGating {
+                policy: Some(&policy),
+                runs_builds: true,
+                cache_key: &cache_key,
+            },
+            None,
+            &crate::host_platform_selector(),
+        )
+        .fingerprint(&snapshots)
+    };
+    assert_ne!(fingerprint(None), fingerprint(Some("electron")));
+    assert_ne!(fingerprint(Some("electron")), fingerprint(Some("node")));
 }

@@ -1,12 +1,37 @@
 #[cfg(not(target_family = "wasm"))]
 use super::Addrs;
 use super::{
-    AppliedTls, Arc, Client, DEFAULT_USER_AGENT, Duration, ForInstallsError, HeaderMap,
-    HeaderValue, LazyLock, Name, NetworkSettings, NoProxyMatcher, NonZeroUsize, Proxy,
-    RedirectGuard, Resolve, Resolving, Semaphore, TlsConfig, TrustRoots, USER_AGENT, apply_tls,
-    bundled_root_certs, parse_proxy_url, strip_userinfo,
+    AppliedTls,
+    Arc,
+    Client,
+    DEFAULT_USER_AGENT,
+    Duration,
+    ForInstallsError,
+    HeaderMap,
+    HeaderValue,
+    LazyLock,
+    Name,
+    NetworkSettings,
+    NoProxyMatcher,
+    NonZeroUsize,
+    Proxy,
+    RedirectGuard,
+    Resolve,
+    Resolving,
+    Semaphore,
+    TlsConfig,
+    TlsError,
+    TrustRoots,
+    USER_AGENT,
+    apply_tls,
+    bundled_root_certs,
+    parse_proxy_url,
+    strip_userinfo,
 };
-use crate::redirect_guard::{BlockedRedirect, MAX_REDIRECT_HOPS};
+use crate::redirect_guard::{
+    BlockedRedirect,
+    MAX_REDIRECT_HOPS,
+};
 
 /// Everything a client build shares across the per-registry variants.
 ///
@@ -26,6 +51,7 @@ pub(super) struct ClientBuildInputs<'a> {
     pub(super) no_proxy: Arc<NoProxyMatcher>,
     pub(super) extra_ca_certs: Vec<reqwest::Certificate>,
     pub(super) redirect_guard: Option<&'a RedirectGuard>,
+    pub(super) redirect_tls: Option<RedirectGuard>,
     pub(super) dns_resolver: Arc<dyn Resolve>,
 }
 
@@ -45,7 +71,7 @@ pub(super) fn build_client_with_root_fallback(
     inputs: &ClientBuildInputs<'_>,
     effective_tls: &TlsConfig,
     variant: ClientVariant,
-) -> Result<Client, ForInstallsError> {
+) -> Result<Client, TlsError> {
     #[cfg(target_vendor = "apple")]
     let platform_supported = super::is_platform_verifier_available();
     #[cfg(not(target_vendor = "apple"))]
@@ -58,7 +84,7 @@ pub(super) fn build_client_with_root_fallback(
         };
         client_builder(inputs, effective_tls, TrustRoots::Bundled, variant)?
             .build()
-            .map_err(|bundled| ForInstallsError::ClientBuild { platform, bundled })
+            .map_err(|bundled| TlsError::ClientBuild { platform, bundled })
     } else {
         let bundled = client_builder(inputs, effective_tls, TrustRoots::Bundled, variant)?.build();
         match bundled {
@@ -74,7 +100,7 @@ pub(super) fn build_client_with_root_fallback(
                                 .build()
                                 .unwrap_err()
                         });
-                Err(ForInstallsError::ClientBuild { platform, bundled })
+                Err(TlsError::ClientBuild { platform, bundled })
             }
         }
     }
@@ -87,7 +113,7 @@ pub(super) fn build_platform_client(
     inputs: &ClientBuildInputs<'_>,
     effective_tls: &TlsConfig,
     variant: ClientVariant,
-) -> Result<reqwest::Result<Client>, ForInstallsError> {
+) -> Result<reqwest::Result<Client>, TlsError> {
     if !inputs.extra_ca_certs.is_empty() {
         let system_only = ClientBuildInputs { extra_ca_certs: Vec::new(), ..inputs.clone() };
         if let Err(error) =
@@ -106,7 +132,7 @@ fn client_builder(
     effective_tls: &TlsConfig,
     trust_roots: TrustRoots,
     variant: ClientVariant,
-) -> Result<reqwest::ClientBuilder, ForInstallsError> {
+) -> Result<reqwest::ClientBuilder, TlsError> {
     // `no_proxy` also stops reqwest from reading the proxy environment
     // variables itself. `ProxyConfig` has already resolved them, and a
     // resolved "no proxy", such as `proxy=false`, must stay that way.
@@ -139,7 +165,7 @@ fn client_builder(
         }
         EffectiveTrustRoots::Platform => {}
     }
-    Ok(apply_redirect_policy(builder, inputs.redirect_guard, variant.forbid_redirects))
+    Ok(apply_redirect_policy(builder, inputs, variant.forbid_redirects))
 }
 
 /// The trust roots selected for an HTTP client.
@@ -180,35 +206,59 @@ pub(super) fn configured_proxy(
         .transpose()?)
 }
 
-/// Apply the redirect policy: an allowlist guard when one is wired up, else
-/// either reqwest's default or no redirects at all.
+/// Automatic redirects reuse the same client and therefore require matching TLS settings.
 fn apply_redirect_policy(
     builder: reqwest::ClientBuilder,
-    redirect_guard: Option<&RedirectGuard>,
+    inputs: &ClientBuildInputs<'_>,
     forbid_redirects: bool,
 ) -> reqwest::ClientBuilder {
-    if let Some(guard) = redirect_guard {
-        return builder.redirect(allowlist_redirect_policy(Arc::clone(guard), !forbid_redirects));
+    let guard = inputs.redirect_guard.cloned();
+    let tls = inputs.redirect_tls
+        .as_ref()
+        .filter(|_| !forbid_redirects)
+        .cloned();
+    if guard.is_none() && tls.is_none() {
+        return if forbid_redirects {
+            builder.redirect(reqwest::redirect::Policy::none())
+        } else {
+            builder
+        };
     }
-    if forbid_redirects {
-        return builder.redirect(reqwest::redirect::Policy::none());
-    }
-    builder
+    builder.redirect(guarded_redirect_policy(guard, tls, forbid_redirects))
 }
 
-fn allowlist_redirect_policy(
-    guard: RedirectGuard,
-    follow_redirects: bool,
+fn guarded_redirect_policy(
+    guard: Option<RedirectGuard>,
+    tls: Option<RedirectGuard>,
+    forbid_redirects: bool,
 ) -> reqwest::redirect::Policy {
+    let default_policy = reqwest::redirect::Policy::default();
     reqwest::redirect::Policy::custom(move |attempt| {
-        let target = attempt.url().clone();
-        if attempt.previous().len() >= MAX_REDIRECT_HOPS || !guard(&target) {
-            attempt.error(BlockedRedirect(target))
-        } else if follow_redirects {
-            attempt.follow()
-        } else {
-            attempt.stop()
+        if guard
+            .as_ref()
+            .is_some_and(|guard| {
+                attempt.previous().len() >= MAX_REDIRECT_HOPS || !guard(attempt.url())
+            })
+        {
+            let target = attempt.url().clone();
+            return attempt.error(BlockedRedirect(target));
         }
+        if forbid_redirects {
+            return attempt.stop();
+        }
+        if tls
+            .as_ref()
+            .is_some_and(|allows| !allows(attempt.url()))
+        {
+            let origin = attempt
+                .url()
+                .origin()
+                .ascii_serialization();
+            return attempt.error(format!(
+                "Automatic redirect to {origin} requires different registry TLS settings",
+            ));
+        }
+        default_policy.redirect(attempt)
     })
 }
 
@@ -339,13 +389,13 @@ fn build_scheme_proxy(
 /// Concretely: 64 up to a 22-core machine, scaling with cores beyond
 /// that, capped at 96. The floor matters more than the scaling:
 /// downloads are I/O-bound, not CPU-bound, and a low-latency registry
-/// only saturates when enough requests are in flight — a CPU-derived
+/// only saturates when enough requests are in flight, a CPU-derived
 /// floor left 4-core CI runners draining 600-tarball installs 16 at a
 /// time, several times slower than the same network could serve.
 ///
 /// Uses [`std::thread::available_parallelism`] rather than
 /// `num_cpus::get()` so cgroup / CPU-quota limits in containers and
-/// CI runners are respected — `num_cpus` reports the host's logical
+/// CI runners are respected, `num_cpus` reports the host's logical
 /// CPU count, which on a quota-limited runner can over-report and
 /// push effective concurrency past what the kernel will actually
 /// schedule (matching the convention `crates/cli` already uses for

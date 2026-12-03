@@ -7,11 +7,11 @@
 //!
 //! Surfaces:
 //!
-//! - [`fetch_shasums_file`] — download and parse every row at once.
-//! - [`fetch_verified_node_shasums_file`] — download a Node.js release
+//! - [`fetch_shasums_file`], download and parse every row at once.
+//! - [`fetch_verified_node_shasums_file`], download a Node.js release
 //!   SHASUMS file, verify its detached `OpenPGP` signature against the
 //!   embedded Node.js release keys, then parse the trusted body.
-//! - [`pick_file_checksum_from_shasums_file`] — re-parse a previously
+//! - [`pick_file_checksum_from_shasums_file`], re-parse a previously
 //!   downloaded body to extract the integrity of a single file. The
 //!   verifier path uses it when only one variant's hash is needed.
 
@@ -19,21 +19,43 @@
 extern crate pnpm_http as reqwest;
 
 pub use disk_cache::RUNTIME_SHASUMS_CACHE_DIR;
-pub use errors::{FetchShasumsFileError, FetchVerifiedNodeShasumsError, PickFileChecksumError};
-pub use signatures::{ReleaseSignatureError, TrustedReleaseKey, is_signed_by_trusted_key};
+pub use errors::{
+    FetchShasumsFileError,
+    FetchVerifiedNodeShasumsError,
+    PickFileChecksumError,
+};
+pub use signatures::{
+    ReleaseSignatureError,
+    TrustedReleaseKey,
+    is_signed_by_trusted_key,
+};
 
 mod disk_cache;
 mod errors;
 mod node_release_keys;
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
-use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use base64::{
+    Engine,
+    engine::general_purpose::STANDARD as BASE64_STANDARD,
+};
 
-use pnpm_network::{AuthHeaders, RetryOpts, ThrottledClient};
+use pnpm_network::{
+    AuthHeaders,
+    RetryOpts,
+    ThrottledClient,
+};
 
 use disk_cache::{
-    MAX_CACHED_SHASUMS_LEN, ShasumsTrust, read_cached_bytes, read_cached_shasums,
+    MAX_CACHED_SHASUMS_LEN,
+    ShasumsTrust,
+    read_cached_bytes,
+    read_cached_shasums,
     write_cached_shasums,
 };
 mod signatures;
@@ -127,7 +149,7 @@ pub async fn fetch_verified_node_shasums_file(
 /// project-configurable, so a pre-seeded entry must prove it is a
 /// genuine release body before it is served. Any verification failure
 /// is a miss and the pair is refetched. `shasums_url` must be
-/// version-pinned — a mutable URL must never be handed to the cache.
+/// version-pinned, a mutable URL must never be handed to the cache.
 pub async fn fetch_verified_node_shasums_file_cached(
     http_client: &ThrottledClient,
     shasums_url: &str,
@@ -181,7 +203,7 @@ async fn fetch_verified_node_shasums_file_cached_inner(
 /// `cache_dir` is given. For mirrors whose SHASUMS files carry no
 /// verifiable signature the cached body is trusted exactly as far as
 /// the TLS fetch that produced it. `shasums_url` must be
-/// version-pinned — a mutable URL must never be handed to the cache.
+/// version-pinned, a mutable URL must never be handed to the cache.
 pub async fn fetch_shasums_file_cached(
     http_client: &ThrottledClient,
     shasums_url: &str,
@@ -367,6 +389,7 @@ async fn fetch_node_shasums_bytes(
         let response = http_client
             .acquire_for_url(url)
             .await
+            .map_err(|error| node_shasums_network_error(what, url, error))?
             .get(url)
             .send()
             .await
@@ -379,7 +402,7 @@ async fn fetch_node_shasums_bytes(
     if !status.is_success() {
         return Err(FetchVerifiedNodeShasumsError::StatusNotOk {
             what,
-            url: url.to_string(),
+            url: pnpm_network::redact_url_for_display(url),
             status: status.as_u16(),
         });
     }
@@ -391,10 +414,17 @@ fn node_shasums_network_error(
     url: &str,
     error: reqwest::Error,
 ) -> FetchVerifiedNodeShasumsError {
-    FetchVerifiedNodeShasumsError::Network { what, url: url.to_string(), error: Arc::new(error) }
+    FetchVerifiedNodeShasumsError::Network {
+        what,
+        url: pnpm_network::redact_url_for_display(url),
+        error: Arc::new(pnpm_network::redact_request_error(error)),
+    }
 }
 
 /// Parse a `SHASUMS256.txt` body into rows.
+///
+/// A row whose hash is not 64 hex digits is skipped, so no integrity is
+/// recorded for its file.
 #[must_use]
 pub fn parse_shasums_file(body: &str) -> Vec<ShasumsFileItem> {
     body.lines()
@@ -405,8 +435,9 @@ pub fn parse_shasums_file(body: &str) -> Vec<ShasumsFileItem> {
             let mut parts = line.split_whitespace();
             let sha256 = parts.next()?;
             let file_name = parts.next()?;
+            let digest = decode_hex(sha256).filter(|digest| digest.len() == SHA256_LEN)?;
             Some(ShasumsFileItem {
-                integrity: encode_sri(sha256),
+                integrity: sha256_sri(&digest),
                 file_name: file_name.to_string(),
             })
         })
@@ -415,7 +446,7 @@ pub fn parse_shasums_file(body: &str) -> Vec<ShasumsFileItem> {
 
 /// Pull the integrity of one file out of a body the caller already has.
 ///
-/// Matches on a row ending in `  <file_name>` (two spaces — the format
+/// Matches on a row ending in `  <file_name>` (two spaces, the format
 /// upstream's files actually use, *not* the `\s+` permissive split
 /// [`fetch_shasums_file`] tolerates).
 pub fn pick_file_checksum_from_shasums_file(
@@ -431,13 +462,11 @@ pub fn pick_file_checksum_from_shasums_file(
         .split_whitespace()
         .next()
         .unwrap_or("");
-    if !is_sha256_hex(sha256) {
-        return Err(PickFileChecksumError::Malformed {
+    sha256_hex_to_sri(sha256)
+        .ok_or_else(|| PickFileChecksumError::Malformed {
             file_name: file_name.to_string(),
             sha256: sha256.to_string(),
-        });
-    }
-    Ok(encode_sri(sha256))
+        })
 }
 
 /// Encode a sha256 hex digest as the `sha256-<base64>` integrity string
@@ -447,23 +476,22 @@ pub fn pick_file_checksum_from_shasums_file(
 /// than installed unverified.
 #[must_use]
 pub fn sha256_hex_to_sri(hex: &str) -> Option<String> {
-    is_sha256_hex(hex).then(|| encode_sri(hex))
+    if !is_sha256_hex(hex) {
+        return None;
+    }
+    decode_hex(hex).map(|digest| sha256_sri(&digest))
 }
 
-/// Decode a 64-character lower-case hex string into `sha256-<base64>`.
-///
-/// Pre-condition: `hex` is the value [`is_sha256_hex`] already
-/// validated *or* an upstream-trusted row that came straight out of a
-/// well-formed `SHASUMS256.txt`. The decode is infallible under that
-/// pre-condition; we still fall back to an empty string on a decode
-/// failure so a hex hash that slipped past validation does not panic.
-fn encode_sri(hex: &str) -> String {
-    let bytes = decode_hex(hex).unwrap_or_default();
-    format!("sha256-{}", BASE64_STANDARD.encode(bytes))
+/// The number of bytes in a SHA-256 digest.
+const SHA256_LEN: usize = 32;
+
+/// `sha256-<base64>` for a decoded digest.
+fn sha256_sri(digest: &[u8]) -> String {
+    format!("sha256-{}", BASE64_STANDARD.encode(digest))
 }
 
 fn is_sha256_hex(value: &str) -> bool {
-    // Upstream regex is `^[a-f0-9]{64}$` — lowercase only. Matching
+    // Upstream regex is `^[a-f0-9]{64}$`, lowercase only. Matching
     // that explicitly keeps a malformed mixed-case hex row from
     // sneaking through the validator that the upstream parser would
     // have rejected.
@@ -473,14 +501,26 @@ fn is_sha256_hex(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
+/// Decode hex digits two at a time. `None` on an odd length or on any byte
+/// that is not a hex digit, a leading `+` included, which
+/// `u8::from_str_radix` accepts.
 fn decode_hex(hex: &str) -> Option<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) {
+    let (pairs, []) = hex.as_bytes().as_chunks::<2>() else {
         return None;
-    }
-    (0..hex.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(hex.get(index..index + 2)?, 16).ok())
+    };
+    pairs
+        .iter()
+        .map(|&[high, low]| Some((hex_digit(high)? << 4) | hex_digit(low)?))
         .collect()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

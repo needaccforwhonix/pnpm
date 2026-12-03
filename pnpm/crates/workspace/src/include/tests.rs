@@ -1,9 +1,17 @@
 use super::{
-    Delegation, IncludeError, IncludeSource, SettingOwner, SettingSlot, WorkspaceManifestDocument,
+    Delegation,
+    IncludeError,
+    IncludeSource,
+    SettingOwner,
+    SettingSlot,
+    WorkspaceManifestDocument,
     read_workspace_manifest_document,
 };
 use pretty_assertions::assert_eq;
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::Path,
+};
 use tempfile::TempDir;
 
 fn workspace(files: &[(&str, &str)]) -> TempDir {
@@ -690,4 +698,122 @@ fn merging_at_a_revision_measures_paths_from_each_fragment() {
         yaml_serde::from_str("patchedDependencies:\n  foo: ./patches/foo.patch\n")
             .expect("expected settings parse");
     assert_eq!(merged, expected);
+}
+
+#[test]
+fn flow_placeholders_survive_root_and_fragment_include_discovery() {
+    let dir = workspace(&[
+        (
+            "pnpm-workspace.yaml",
+            "{include: {'./config/shared.yaml': [shamefullyHoist, modulesDir]}, userAgent: agent/${MISSING}}\n",
+        ),
+        ("config/shared.yaml", "{shamefullyHoist: true, modulesDir: ${NM}/node_modules}\n"),
+    ]);
+    let document = load(dir.path()).expect("load");
+    assert_eq!(
+        local_owner(&document, &setting("shamefullyHoist")).as_deref(),
+        Some("./config/shared.yaml"),
+    );
+    let expected: yaml_serde::Value = yaml_serde::from_str(
+        "userAgent: agent/${MISSING}\nshamefullyHoist: true\nmodulesDir: ${NM}/node_modules\n",
+    )
+    .expect("parse expected");
+    assert_eq!(merged(dir.path()), expected);
+}
+
+#[test]
+fn root_with_invalid_catalogs_and_flow_placeholder_still_reports_parse_root() {
+    let error = load_error(&[
+        (
+            "pnpm-workspace.yaml",
+            "{include: {'./a.yaml': '*'}, catalogs: [react], userAgent: agent/${MISSING}}\n",
+        ),
+        ("a.yaml", ""),
+    ]);
+    assert!(matches!(error, IncludeError::ParseRoot { .. }), "{error:?}");
+}
+
+#[test]
+fn duplicate_placeholder_keys_in_fragment_are_rejected() {
+    let error = load_error(&[
+        ("pnpm-workspace.yaml", "include:\n  ./a.yaml: '*'\n"),
+        ("a.yaml", "{https://example.com/${DUP}: 1, https://example.com/${DUP}: 2}\n"),
+    ]);
+    assert!(matches!(error, IncludeError::ParseFragment { .. }), "{error:?}");
+}
+
+#[test]
+fn nested_catalog_options_need_their_own_delegations() {
+    for (field, alias, value) in [
+        ("unused", "catalogPrune", "prune"),
+        ("mode", "catalogMode", "strict"),
+        ("defaultSaveTarget", "saveCatalogName", "tools"),
+    ] {
+        let fragment = format!("catalog: {{entries: {{example: '1'}}, {field}: {value}}}\n");
+        let dir = workspace(&[
+            ("pnpm-workspace.yaml", "include:\n  ./catalog.yaml: [catalog]\n"),
+            ("catalog.yaml", &fragment),
+        ]);
+        assert!(
+            matches!(load(dir.path()), Err(IncludeError::SettingNotDelegated {setting, ..}) if setting == alias),
+        );
+        fs::write(
+            dir.path().join("pnpm-workspace.yaml"),
+            format!("include:\n  ./catalog.yaml: [catalog, catalog.{field}]\n"),
+        )
+        .unwrap();
+        assert_eq!(merged(dir.path())["catalog"][field].as_str(), Some(value));
+    }
+}
+
+#[test]
+fn the_override_policy_is_named_by_its_nested_selector() {
+    let dir = workspace(&[
+        ("pnpm-workspace.yaml", "include:\n  ./policy.yaml: [overrides]\n"),
+        ("policy.yaml", "overrides: {rules: {example: '1'}, unused: ignore}\n"),
+    ]);
+    assert!(
+        matches!(load(dir.path()), Err(IncludeError::SettingNotDelegated {setting, ..}) if setting == "overrides.unused"),
+    );
+    for selector in ["overrides.unused", "warnUnusedOverrides"] {
+        fs::write(
+            dir.path().join("pnpm-workspace.yaml"),
+            format!("include:\n  ./policy.yaml: [overrides, {selector}]\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            merged(dir.path())["overrides"]["unused"].as_str(),
+            Some("ignore"),
+            "{selector}",
+        );
+    }
+}
+
+#[test]
+fn the_legacy_override_policy_spelling_shares_its_owner() {
+    let error = load_error(&[
+        (
+            "pnpm-workspace.yaml",
+            "include:\n  ./policy.yaml: [overrides.unused]\nwarnUnusedOverrides: false\n",
+        ),
+        ("policy.yaml", ""),
+    ]);
+    assert!(
+        matches!(&error, IncludeError::DuplicateSetting {setting, ..} if setting == "overrides.unused"),
+        "{error:?}",
+    );
+}
+
+#[test]
+fn relative_specifiers_in_nested_maps_are_relative_to_their_source() {
+    let dir = workspace(&[
+        ("pnpm-workspace.yaml", "include:\n  ./config/policy.yaml: '*'\n"),
+        (
+            "config/policy.yaml",
+            "catalog: {entries: {example: 'file:./pkg'}}\noverrides: {rules: {example: 'link:./pkg'}}\n",
+        ),
+    ]);
+    let settings = merged(dir.path());
+    assert_eq!(settings["catalog"]["entries"]["example"].as_str(), Some("file:config/pkg"));
+    assert_eq!(settings["overrides"]["rules"]["example"].as_str(), Some("link:config/pkg"));
 }

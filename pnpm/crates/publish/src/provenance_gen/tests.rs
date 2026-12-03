@@ -1,12 +1,34 @@
-use std::{cell::Cell, time::Duration};
+use std::{
+    cell::Cell,
+    time::Duration,
+};
 
 use super::{
-    ProvenanceGenError, SignProvenance, SignedProvenance, build_statement, fetch_sigstore_token,
-    generate_provenance, github_statement, gitlab_statement, npm_purl,
-    sign::{setup_signing_context, sign_with_retry, signing_services, with_sign_deadline},
+    ProvenanceGenError,
+    SignProvenance,
+    SignedProvenance,
+    build_statement,
+    fetch_sigstore_token,
+    generate_provenance,
+    github_statement,
+    gitlab_statement,
+    npm_purl,
+    sign::{
+        setup_signing_context,
+        sign_with_retry,
+        signing_services,
+        with_sign_deadline,
+    },
 };
 use crate::{
-    capabilities::{Clock, EnvVar, OidcFetch, OidcFetchError, OidcRequest, OidcResponse},
+    capabilities::{
+        Clock,
+        EnvVar,
+        OidcFetch,
+        OidcFetchError,
+        OidcRequest,
+        OidcResponse,
+    },
     oidc::OidcHttpOptions,
 };
 use pnpm_reporter::SilentReporter;
@@ -572,10 +594,10 @@ fn signing_services_keep_rekor_v1_when_the_config_lists_rekor_v2() {
         .expect("valid signing config");
     let unpinned = sigstore_sign::SigningServices::from_signing_config(&config)
         .expect("services from the config");
-    assert_eq!(unpinned.rekor_url(), "https://rekor-v2.example");
+    assert_eq!(unpinned.rekor_url(), Some("https://rekor-v2.example"));
 
     let services = signing_services(&config).expect("services from the config");
 
-    assert_eq!(services.rekor_url(), "https://rekor-v1.example");
-    assert_eq!(services.rekor_api_version(), sigstore_sign::rekor::RekorApiVersion::V1);
+    assert_eq!(services.rekor_url(), Some("https://rekor-v1.example"));
+    assert_eq!(services.rekor_api_version(), Some(sigstore_sign::rekor::RekorApiVersion::V1));
 }

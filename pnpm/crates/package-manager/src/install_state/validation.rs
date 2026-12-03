@@ -9,24 +9,54 @@
 //! others survive it unchanged.
 
 pub(crate) use bins::{
-    dedicated_bin_projects, links_workspace_commands, project_bins_digest, project_bins_match,
+    dedicated_bin_projects,
+    links_workspace_commands,
+    project_bins_digest,
+    project_bins_match,
     workspace_bins_digest,
 };
-pub(crate) use file_stat::{FileStat, trusts_every_file};
-pub(crate) use local_dependencies::{changed as local_dependency_changed, records_local_directory};
-pub(crate) use manifest_files::{ManifestStandIns, manifest_stand_ins, records_need_refresh};
+pub(crate) use file_stat::{
+    FileStat,
+    trusts_every_file,
+};
+pub(crate) use local_dependencies::{
+    changed as local_dependency_changed,
+    records_local_directory,
+};
+pub(crate) use manifest_files::{
+    ManifestStandIns,
+    manifest_stand_ins,
+    records_need_refresh,
+};
 
-use file_stat::{signature_trusted, stat_trusted};
+use file_stat::{
+    signature_trusted,
+    stat_trusted,
+};
 use pnpm_config::Config;
 use pnpm_lockfile::Lockfile;
 use pnpm_package_manifest::PackageManifest;
 use pnpm_workspace::importer_id_from_root_dir;
-use pnpm_workspace_state::{FileSignature, Validation, WorkspaceState};
-use sha2::{Digest as _, Sha256};
+use pnpm_workspace_state::{
+    FileSignature,
+    Validation,
+    WorkspaceState,
+};
+use sha2::{
+    Digest as _,
+    Sha256,
+};
 use std::{
-    collections::{BTreeMap, HashSet},
-    fs, io,
-    path::{Path, PathBuf},
+    collections::{
+        BTreeMap,
+        HashSet,
+    },
+    fs,
+    io,
+    path::{
+        Path,
+        PathBuf,
+    },
 };
 
 mod bins;
@@ -389,8 +419,8 @@ fn shared_inputs_match(
             .get(&*path.to_string_lossy())
             .map(|signature| signature.digest.clone())
     };
-    // Only a resolving install records `autoDedupe` and `registryRoutes`,
-    // and only a verifying one `registryPrefixes`; none shapes a tree. Empty
+    // Only a resolving install records `autoDedupe`, and only a verifying
+    // one `registryPrefixes`. Neither shapes a tree. Empty
     // maps and `enableGlobalVirtualStore: false` match their omitted
     // defaults.
     let settings = |state: &WorkspaceState| {
@@ -398,11 +428,13 @@ fn shared_inputs_match(
         settings.auto_dedupe = None;
         settings.registry_prefixes = None;
         settings.default_registry = None;
-        settings.registry_routes = None;
+        if let Some(routes) = settings.installed_registry_routes.take() {
+            settings.registry_routes = Some(routes);
+        }
         if settings.allow_builds.as_ref().is_some_and(BTreeMap::is_empty) {
             settings.allow_builds = None;
         }
-        if settings.enable_global_virtual_store == Some(false) {
+        if !settings.enable_global_virtual_store.unwrap_or(true) {
             settings.enable_global_virtual_store = None;
         }
         if settings.package_extensions

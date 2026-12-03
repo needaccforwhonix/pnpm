@@ -6,47 +6,17 @@ Guidance for AI coding agents working in `pnpm/`.
 
 ## What this project is
 
-`pacquet` is pnpm v12, implemented in Rust and the target for new feature
-development. The TypeScript CLI under `../pnpm11/` is pnpm v11, which is
-maintained for bug fixes. New features are developed only in pacquet.
+`pacquet` is the newest pnpm major, implemented in Rust.
 
-## Version policy
+## Working rules
 
-**Implement new features only in pnpm v12. Do not add them to pnpm v11.** A
-new command, flag, behavior, or format introduced in pacquet does not need a
-TypeScript implementation.
-
-Bug fixes follow the affected versions. If a bug is present in both pnpm v11
-and v12, fix and test it in both implementations. If it is present in only one
-version, fix only that version. The repo-wide policy lives in
-[`../AGENTS.md`](../AGENTS.md#pnpm-v12-and-v11-development-policy); this section
-is the pacquet-side detail.
-
-Working rules:
-
-1. **Classify the change before editing v11.** New features and v12-only bug
-   fixes stay in pacquet. Only edit `../pnpm11/` when fixing a bug that is also
-   present in v11 or when doing work explicitly requested for v11.
-2. **Fix shared bugs in both versions.** For a bug present in both releases,
-   find the counterpart under `../pnpm11/` and make both implementations agree
-   on logic, edge cases, config resolution, error messages, and file/lockfile
-   formats affected by the fix.
-3. **Match observable behavior, not structure.** Structural similarity (similar
-   function decomposition and names) is a convenience for cross-referencing, not
-   a requirement. What must match is what a user or a downstream tool can
-   observe for the shared bug fix.
-4. **Keep version-specific behavior deliberate.** A new v12 feature is an
-   intentional difference, not something to backport to v11. Do not introduce
-   unrelated differences while implementing a shared bug fix.
-5. **Log emissions are part of shared bug-fix behavior.** When a shared fix
-   changes a function that fires `pnpm:<channel>` events through the reporter,
-   keep the call site, payload, and ordering consistent in both stacks so
-   `@pnpm/cli.default-reporter` parses pacquet's NDJSON the same way it parses
-   the TypeScript CLI's. See
+1. **Log emissions are observable behavior.** When a change touches a
+   function that fires `pnpm:<channel>` events through the reporter, keep the
+   payload and ordering in the format `@pnpm/cli.default-reporter` parses. See
    [Reporter / log events](./CODE_STYLE_GUIDE.md#reporter--log-events)
    in the style guide for the convention (channel mapping, threading
    `R: Reporter`, emit-site placement, recording-fake tests).
-6. **Prefer real fixtures; reach for the dependency-injection seam
+2. **Prefer real fixtures; reach for the dependency-injection seam
    only when they can't cover the branch.** Most happy paths and
    error paths should be tested with a `tempfile::TempDir`, the
    mocked registry, or an integration test that spawns the actual
@@ -138,7 +108,7 @@ TypeScript side" below is its TypeScript counterpart):
 - `crates/` — library and binary crates that make up pacquet.
   - `cli`, `package-manager`, `package-manifest`, `lockfile`, `store-dir`,
     `tarball`, `registry`, `network`, `npmrc`, `fs`, `executor`,
-    `diagnostics`, `testing-utils`.
+    `diagnostics`, `testing-utils`, `testing-utils-registry`.
 - `tasks/` — developer tooling: `integrated-benchmark`, `micro-benchmark`,
   `registry-mock`.
 - `CONTRIBUTING.md` — commit-message format, writing style, setup, and the
@@ -169,17 +139,19 @@ one-off that no script covers.
   when a change reaches past the crates you can name (see
   [`CONTRIBUTING.md`](./CONTRIBUTING.md#automated-checks)).
 - `pnpm test:rust-affected` (`just test-affected`) — the tests of the crates
-  the working tree changes, plus the smoke profile when unselected crates
-  depend on them. The default way to test a change; `--help` lists its flags.
+  the working tree changes, the CLI end-to-end modules mapped to those crates,
+  and the smoke profile when unselected crates depend on them. The default way
+  to test a change; `--help` lists its flags.
 - `pnpm test:rust -p <crate>` (`node pnpm/scripts/run-rust-tests.mjs`) — one
   crate's tests, with the sanitized environment `just test` uses.
   `-E '<filterset>'` narrows further: `test(<substring>)` for one test. Prefer
   `-p` over a `package()` filterset when picking crates by hand: `-p`
   restricts what cargo builds, a filterset only selects among what was built.
   Reach for `rdeps()` only at the edge of the dependency graph — for a core
-  crate it selects most of the workspace. The
-  [`testing-changes`](../.agents/skills/testing-changes/SKILL.md) skill has the
-  measured fan-out and how to pick a selection.
+  crate it selects most of the workspace. The crate-to-module map in
+  `pnpm/scripts/test-affected.mjs` is the narrower default for end-to-end
+  coverage. The [`testing-changes`](../.agents/skills/testing-changes/SKILL.md)
+  skill covers extending that map.
 - `pnpm test:rust-smoke` (`just smoke`) — one end-to-end test per area of CLI
   behavior, listed in the `smoke` profile in `.config/nextest.toml`.
   `test:rust-affected` runs it automatically when unselected crates depend on
@@ -220,12 +192,8 @@ Warnings are errors (`--deny warnings` in lint). Do not silence them with
   review the diff carefully, then accept with `cargo insta review`. Never
   accept snapshot changes blindly.
 - Tests that need the mocked registry start `pnpr` through
-  `pnpm-testing-utils`; `cargo test` / `cargo nextest run` should not
+  `pnpm-testing-utils-registry`; `cargo test` / `cargo nextest run` should not
   require a separate `just registry-mock launch` step.
-- When a bug fix spans both versions, keep their tests in sync — give
-  pacquet a Rust test for the same scenario the TypeScript stack covers (and
-  vice versa) whenever it translates. Matching test coverage is the easiest
-  way to prove the shared bug is fixed consistently.
 - The active test-porting plan lives in
   [`plans/TEST_PORTING.md`](./plans/TEST_PORTING.md). It enumerates the
   upstream TypeScript tests scheduled to be ported (with file paths and line
@@ -430,8 +398,8 @@ crates / keep deps at the right level" rules from
 [`../AGENTS.md`](../AGENTS.md#code-reuse-and-avoiding-duplication) apply.
 Pacquet-specific notes:
 
-- Shared helpers tend to live in `crates/fs`, `crates/testing-utils`, and
-  `crates/diagnostics` — check there first.
+- Shared helpers tend to live in `crates/fs`, `crates/testing-utils`,
+  `crates/testing-utils-registry`, and `crates/diagnostics` — check there first.
 - Check whether the workspace already depends on something suitable (see
   `[workspace.dependencies]` in the root `Cargo.toml`) before adding a new
   dependency.
@@ -450,9 +418,6 @@ are part of the public contract, not implementation detail. See
 
 - Keep commits focused. A bug fix commit should not also refactor or
   reformat unrelated code.
-- When a bug fix also applies to pnpm v11, land both implementations together;
-  if they must be split, cross-reference the matching PR so a reviewer can
-  confirm both versions are fixed.
 - Before pushing, run `typos`, the formatter, `pnpm check:rust`,
   `pnpm lint:rust`, and the tests for the crates you touched. Keep `check` and
   `lint` workspace-wide; scope the tests. Reach for the full `pnpm ready:rust`
@@ -460,12 +425,11 @@ are part of the public contract, not implementation detail. See
   whole suite on three platforms anyway. See
   [`CONTRIBUTING.md`](./CONTRIBUTING.md#automated-checks) and the
   [`testing-changes`](../.agents/skills/testing-changes/SKILL.md) skill.
-- The repo-wide husky `pre-push` hook runs `pnpm run pre-push:rust`
+- The repo-wide `pre-push` git hook (`.config/githooks/pre-push`) runs `pnpm run pre-push:rust`
   (`pnpm/scripts/pre-push-rust.sh`), which checks `rustfmt`, `taplo`, `cargo clippy` (with `--all-targets -D
   warnings`), `cargo doc` (with `RUSTDOCFLAGS=-D warnings`), and `cargo
   dylint`. Make sure your environment
-  can run cargo (the hook needs it) before pushing; `cargo-dylint` is
-  detected at runtime and skipped with a warning if not installed.
+  can run cargo (the hook needs it) before pushing. With `cargo-dylint` missing, the hook fails: `just init` installs it.
 
 ### Commit messages
 
@@ -487,18 +451,18 @@ perf(store-dir): share one read-only StoreIndex across cache lookups
 
 ## Things not to do
 
-- Do not implement new features, flags, or behaviors in pnpm v11. New features
-  belong only in pnpm v12.
-- Do not fix a bug in only one implementation when the same bug is present in
-  both pnpm v11 and v12.
 - A dependency that is already declared in `[workspace.dependencies]` in the
   root `Cargo.toml` may be added to any crate that needs it.
 - Do not add a dependency that is not already declared in the workspace
   without an explicit human request. If there is a clear benefit and
   justification for pulling in a new third-party crate, ask the human to
   approve it and to add it to `[workspace.dependencies]` rather than adding
-  it yourself. Consult `deny.toml` when evaluating candidates.
-- Do not introduce `unsafe` without a clear justification and review.
+  it yourself. Consult `.config/deny.toml` when evaluating candidates.
+- Do not introduce `unsafe` outside the crates
+  [`UNSAFE_POLICY.md`](../UNSAFE_POLICY.md) names. A foreign call goes into the
+  `pnpm-ffi-*` crate that owns its surface; every other crate takes the
+  workspace's `unsafe_code` lint, and `cargo test -p pnpm-unsafe-audit`
+  says so.
 - Do not disable lints, tests, or CI checks to make a PR green.
 - Do not change what happens to the processes a command leaves running without
   changing [`PROCESS_LIFETIME.md`](./crates/executor/PROCESS_LIFETIME.md)

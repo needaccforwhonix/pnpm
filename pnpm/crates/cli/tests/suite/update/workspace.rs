@@ -1,16 +1,36 @@
 use super::{
-    BAR, DEP, FOO, add_workspace_package, append_workspace_yaml_key, assert_eq,
-    assert_update_fails, dep_spec, fs, list_virtual_store, lockfile_package_keys, pacquet,
-    read_workspace_yaml, set_ignore_dependencies, set_named_catalog, set_overrides,
-    set_strict_catalog, setup, setup_with_own_registry, virtual_store_has, write_manifest,
+    BAR,
+    DEP,
+    FOO,
+    add_workspace_package,
+    append_workspace_yaml_key,
+    assert_eq,
+    assert_update_fails,
+    dep_spec,
+    fs,
+    list_virtual_store,
+    lockfile_package_keys,
+    pacquet,
+    read_workspace_yaml,
+    set_ignore_dependencies,
+    set_named_catalog,
+    set_overrides,
+    set_strict_catalog,
+    setup,
+    setup_with_own_registry,
+    virtual_store_has,
+    write_manifest,
 };
 use assert_cmd::assert::OutputAssertExt;
-use std::fmt::Write as _;
+use std::{
+    fmt::Write as _,
+    path::Path,
+};
 
 /// `--latest` must not rewrite a `workspace:` dependency that points at a
 /// local path. Resolving it against the registry would either fail (the
-/// package is workspace-only, not published) or replace the path — which can
-/// target a publish directory — with a version range. Regression test for
+/// package is workspace-only, not published) or replace the path (which can
+/// target a publish directory) with a version range. Regression test for
 /// <https://github.com/pnpm/pnpm/issues/3902>.
 #[test]
 fn update_latest_preserves_workspace_local_path_specifier() {
@@ -57,7 +77,7 @@ fn update_patches_preserves_an_implicit_workspace_dependency() {
 /// `--workspace` re-points a dependency that a workspace project
 /// publishes at the local copy. Under the default `rolling`
 /// `saveWorkspaceProtocol`, an exactly-pinned dependency becomes
-/// `workspace:*` — a specifier the sibling's next release does not
+/// `workspace:*`, a specifier the sibling's next release does not
 /// invalidate.
 #[test]
 fn update_workspace_links_to_the_local_package() {
@@ -89,7 +109,7 @@ fn update_workspace_keeps_the_declared_range_operator() {
 }
 
 /// With `saveWorkspaceProtocol: false` the linked version is written out
-/// in full — the protocol itself is kept regardless, since dropping it
+/// in full, the protocol itself is kept regardless, since dropping it
 /// would send the dependency back to the registry.
 #[test]
 fn update_workspace_writes_the_version_when_not_rolling() {
@@ -169,7 +189,7 @@ fn update_workspace_rejects_a_dependency_outside_the_workspace() {
 }
 
 /// A `--workspace` selector that matches no direct dependency links
-/// nothing — the run falls back to an ordinary update of that selector,
+/// nothing, the run falls back to an ordinary update of that selector,
 /// rather than linking every workspace dependency the user never named.
 #[test]
 fn update_workspace_with_an_unmatched_selector_links_nothing() {
@@ -238,7 +258,7 @@ fn update_latest_unmatched_selector_does_not_read_catalogs() {
 
 /// `pacquet update --latest` on a `catalog:` dependency keeps the
 /// `catalog:` reference in `package.json` and bumps the catalog entry to
-/// the latest version, preserving the entry's own range operator — even
+/// the latest version, preserving the entry's own range operator, even
 /// under the default `manual` catalogMode (which does not auto-catalog).
 #[test]
 fn update_latest_catalog_preserves_reference_and_operator() {
@@ -450,6 +470,59 @@ fn update_strict_catalog_range_mismatch_errors() {
     drop((root, anchor));
 }
 
+#[test]
+fn update_version_moves_a_named_catalog_alias() {
+    let (root, workspace, anchor) = setup();
+    set_named_catalog(&workspace, "shared", &[("dep-alias", &format!("npm:{DEP}@100.0.0"))]);
+    write_manifest(&workspace, r#"{ "dep-alias": "catalog:shared" }"#);
+    pacquet(&workspace, ["install", "--lockfile-only"]).assert().success();
+
+    for (requested, expected) in
+        [("101.0.0", "101.0.0"), ("100.0.0", "100.0.0"), ("^100.0.0", "100.1.0")]
+    {
+        pacquet(&workspace, ["update", "--lockfile-only", &format!("dep-alias@{requested}")])
+            .assert()
+            .success();
+        assert_eq!(dep_spec(&workspace, "dep-alias").as_deref(), Some("catalog:shared"));
+        let packages = lockfile_package_keys(&workspace);
+        assert!(packages.contains(&format!("{DEP}@{expected}")), "{packages:?}");
+        let yaml = read_workspace_yaml(&workspace);
+        assert!(
+            yaml.contains(&format!("npm:{DEP}@{requested}")),
+            "expected the updated catalog entry: {yaml}",
+        );
+        pacquet(&workspace, ["install", "--frozen-lockfile", "--lockfile-only"]).assert().success();
+    }
+    let before = read_workspace_yaml(&workspace);
+    for selection in ["--recursive", "--lockfile-only"] {
+        assert_update_fails(
+            &workspace,
+            &["update", selection, "dep-alias@999.0.0"],
+            "ERR_PNPM_NO_MATCHING_VERSION",
+        );
+        assert_eq!(read_workspace_yaml(&workspace), before);
+    }
+    drop((root, anchor));
+}
+
+#[test]
+fn update_version_rejects_a_catalog_entry_that_points_to_a_directory() {
+    let (root, workspace, anchor) = setup();
+    set_named_catalog(&workspace, "local", &[(DEP, "link:./local")]);
+    write_manifest(&workspace, &format!(r#"{{ "{DEP}": "catalog:local" }}"#));
+    let before = read_workspace_yaml(&workspace);
+
+    assert_update_fails(
+        &workspace,
+        &["update", "--lockfile-only", &format!("{DEP}@101.0.0")],
+        "ERR_PNPM_CATALOG_VERSION_MISMATCH",
+    );
+
+    assert_eq!(dep_spec(&workspace, DEP).as_deref(), Some("catalog:local"));
+    assert_eq!(read_workspace_yaml(&workspace), before);
+    drop((root, anchor));
+}
+
 /// A wanted version the catalog range already covers is taken from the
 /// catalog instead of being rejected, so the dependency keeps its
 /// `catalog:` reference. This is the `Renovate` scenario from
@@ -480,8 +553,19 @@ fn update_strict_catalog_range_covering_the_wanted_version_succeeds() {
 
 #[test]
 fn update_recursive_strict_catalog_range_covering_the_wanted_version_moves_the_entry() {
+    assert_recursive_catalog_update(set_strict_catalog);
+}
+
+#[test]
+fn update_recursive_manual_catalog_range_moves_the_entry() {
+    assert_recursive_catalog_update(|workspace, entries| {
+        set_named_catalog(workspace, "default", entries);
+    });
+}
+
+fn assert_recursive_catalog_update(set_catalog: impl FnOnce(&Path, &[(&str, &str)])) {
     let (root, workspace, anchor) = setup();
-    set_strict_catalog(&workspace, &[(DEP, "^100.0.0")]);
+    set_catalog(&workspace, &[(DEP, "^100.0.0")]);
     let yaml_path = workspace.join("pnpm-workspace.yaml");
     let mut yaml = read_workspace_yaml(&workspace);
     yaml.push_str("packages:\n  - 'packages/*'\n");
@@ -529,7 +613,7 @@ fn update_recursive_strict_catalog_range_covering_the_wanted_version_moves_the_e
 
 /// A root `update --no-save` in a workspace pre-hooks only the root manifest,
 /// so the install layer must still run `readPackage` over the workspace
-/// projects it discovers itself — exactly once each. Regression test for the
+/// projects it discovers itself, exactly once each. Regression test for the
 /// review finding on <https://github.com/pnpm/pnpm/pull/13812>.
 #[test]
 fn update_no_save_applies_read_package_to_workspace_projects() {

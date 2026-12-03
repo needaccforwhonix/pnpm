@@ -2,7 +2,7 @@ use crate::address_guard::BlockedAddress;
 
 /// Reqwest's own [`std::fmt::Display`] stops at the outermost stage:
 /// `error sending request for url (URL)` or `error decoding response
-/// body`, dropping the reason underneath — including `operation timed
+/// body`, dropping the reason underneath, including `operation timed
 /// out` when `fetchTimeout` fired, which leaves the user unable to tell a
 /// stalled registry from any other failure.
 ///
@@ -17,7 +17,7 @@ pub fn walk_reqwest_chain(error: &reqwest::Error) -> String {
     let mut error: &dyn std::error::Error = error;
     while let Some(src) = error.source() {
         let frame = src.to_string();
-        // Skip empty or duplicate frames — hyper occasionally repeats
+        // Skip empty or duplicate frames, hyper occasionally repeats
         // the same message across two layers, and reqwest sometimes
         // already includes the inner string in its top-level Display.
         if !frame.is_empty() && !out.ends_with(&frame) {
@@ -29,12 +29,28 @@ pub fn walk_reqwest_chain(error: &reqwest::Error) -> String {
     out
 }
 
-/// Whether retrying `error` cannot change its outcome, so the retry loops
-/// fail the request at once: the server's TLS certificate failed
-/// verification (<https://github.com/pnpm/pnpm/issues/9134>), or a
+/// Keep the display-safe URL of a client configuration failure and remove request URLs.
+#[must_use]
+pub fn redact_request_error(mut error: reqwest::Error) -> reqwest::Error {
+    if error.is_builder()
+        && let Some(url) = error.url_mut()
+        && let Some(safe_url) = crate::auth::url_without_secrets(url.clone())
+    {
+        *url = safe_url;
+        return error;
+    }
+    error.without_url()
+}
+
+/// Whether retrying `error` cannot change its outcome: the client or request
+/// could not be built, the server's TLS certificate failed verification
+/// (<https://github.com/pnpm/pnpm/issues/9134>), or a
 /// [`GuardedDnsResolver`](crate::GuardedDnsResolver) refused the address.
 #[must_use]
 pub fn is_permanent_error(error: &reqwest::Error) -> bool {
+    if error.is_builder() {
+        return true;
+    }
     error_sources(error)
         .any(|error| {
             matches!(

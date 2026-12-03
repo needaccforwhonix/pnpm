@@ -1,16 +1,33 @@
 //! Downloading a release's archives and unpacking them into one toolchain
 //! directory.
 
-use crate::{Channel, RustToolchainError, ToolchainRequest, manifest::Archive};
+use crate::{
+    Channel,
+    RustToolchainError,
+    ToolchainRequest,
+    manifest::Archive,
+};
 use pnpm_config::Config;
 use pnpm_network::ThrottledClient;
-use pnpm_reporter::{GlobalLog, LogEvent, LogLevel, Reporter};
+use pnpm_reporter::{
+    GlobalLog,
+    LogEvent,
+    LogLevel,
+    Reporter,
+};
 use pnpm_tarball::BoundedReader;
-use sha2::{Digest, Sha256};
+use sha2::{
+    Digest,
+    Sha256,
+};
 use std::{
     fmt::Write as _,
-    fs, io,
-    path::{Path, PathBuf},
+    fs,
+    io,
+    path::{
+        Path,
+        PathBuf,
+    },
     sync::Arc,
     time::Duration,
 };
@@ -226,6 +243,7 @@ pub(crate) async fn install<Reporter: self::Reporter>(
     host: &str,
     archives: &[Archive],
     dir: &Path,
+    download_deadline: crate::DownloadDeadline,
 ) -> Result<(), RustToolchainError> {
     Reporter::emit(&LogEvent::Global(GlobalLog {
         level: LogLevel::Info,
@@ -239,7 +257,12 @@ pub(crate) async fn install<Reporter: self::Reporter>(
     fs::create_dir_all(parent).map_err(install_error)?;
     let mut staged = tempfile::TempDir::new_in(parent).map_err(install_error)?;
     for archive in archives {
-        let body = crate::manifest::get(config, client, &archive.url, MAX_ARCHIVE_BYTES).await?;
+        let body = crate::with_download_deadline(
+            &archive.url,
+            download_deadline,
+            crate::manifest::get(config, client, &archive.url, MAX_ARCHIVE_BYTES),
+        )
+        .await?;
         let archive = archive.clone();
         // The worker owns the staging directory while it writes into it, so
         // an install cancelled meanwhile removes it only after the worker is
@@ -248,7 +271,8 @@ pub(crate) async fn install<Reporter: self::Reporter>(
             verify_and_unpack(&archive, &body, staged.path()).map(|()| staged)
         })
         .await
-        .map_err(|error| install_error(io::Error::other(error)))??;
+        .map_err(io::Error::other)
+        .map_err(install_error)??;
     }
     publish(staged, dir).map_err(install_error)
 }

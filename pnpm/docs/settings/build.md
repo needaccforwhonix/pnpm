@@ -62,6 +62,7 @@ sideEffectsCache:
 * `write`: save a package's build output to the cache. Default **true**.
 * `remote`: reuse builds across machines; see below.
 * `exclude`: packages whose builds never go through the cache; see below.
+* `key`: what the cache key of a build depends on; see below.
 
 `sideEffectsCache: true` is the shorthand for reading and writing, and is what
 the setting meant before it grew a remote tier. Writing without reading
@@ -71,7 +72,12 @@ what a job that warms one for others wants.
 Since v12.2.0, the `--side-effects-cache` and `--no-side-effects-cache` flags, and
 `PNPM_CONFIG_SIDE_EFFECTS_CACHE`, toggle the **local** cache only. A remote tier
 declared under `sideEffectsCache.remote` is left in place, so a run can turn the
-local cache off without losing the shared one.
+local cache off without losing the shared one. Since v12.26.0, they also leave a
+`key` that an `updateConfig` hook returns in place.
+
+An object in `PNPM_CONFIG_SIDE_EFFECTS_CACHE` or in the result of an
+`updateConfig` hook that leaves out `read` or `write` keeps its current value.
+In `pnpm-workspace.yaml`, an omitted `read` or `write` is `true`.
 
 ### sideEffectsCacheReadonly
 
@@ -184,13 +190,121 @@ Declaring only `exclude` leaves `read` and `write` at their defaults, so the
 cache keeps working for every other package.
 
 Entries use the same patterns as
-[`minimumReleaseAgeExclude`](./dependency-resolution.md#minimumreleaseageexclude):
-a package name, a `@scope/*` wildcard, or `name@version` with one or more exact
-versions. A bare name covers every resolution of the package, git and tarball
+[`minimumReleaseAgeExclude`](./dependency-resolution.md#minimumreleaseageexclude),
+including scoped patterns with exact versions. A bare name covers every resolution of the package, git and tarball
 URLs included. A `name@version` entry covers registry versions only.
 
 A package that depends on a listed package gets a project-specific copy under
 the global virtual store as well, since its copy links to the listed package's.
+
+### sideEffectsCache.key
+
+Added in: v12.26.0
+
+* Default: **undefined**
+* Type: **Object**
+
+pnpm saves a build under a key that names the platform, the CPU architecture
+and the Node.js major that run the install, for example
+`linux;x64;node22`. A build script can target something else, such as
+Electron, or depend on a toolchain pnpm cannot see. `key` tells pnpm what the
+builds of the project depend on, so builds made for different targets get their
+own cache entries in one store.
+
+```yaml title="pnpm-workspace.yaml"
+sideEffectsCache:
+  key:
+    env:
+      - npm_config_runtime
+      - npm_config_target
+      - npm_config_arch
+      - npm_config_disturl
+    excludeNodeVersion: true
+```
+
+With neither field set, no cache key changes.
+
+Changing either field makes the next `pnpm install` replace the linked builds
+of packages that run a build. pnpm restores each build from the cache under the
+new key, or runs its build script.
+
+### sideEffectsCache.key.env
+
+* Type: **String[]**
+
+Environment variables whose values the builds depend on. pnpm hashes their
+names and values into the key of every build. Under the
+[global virtual store](../global-virtual-store.md), packages that build and
+the packages that depend on them get their own copies as well.
+
+- pnpm reads each variable from its own environment, with the `extraEnv` of an
+  `updateConfig` hook applied over it. That is the value an install script
+  receives.
+- An unset variable keys differently from an empty one. The order of the list
+  does not change the key.
+- pnpm stores only the hash, never the values.
+- On Windows, a name matches in any case.
+- A variable pnpm sets, extends or removes for install scripts fails with an
+  error, such as `NODE`, `NODE_OPTIONS`, `NODE_PATH`, `TMPDIR`, `INIT_CWD`, an
+  `npm_package_*` variable or a registry credential. `PATH` and
+  `npm_config_node_gyp` can be listed.
+
+A variable that misses a build input leaves builds that differ in it under one
+key, so pnpm can restore the wrong one. A variable the builds do not use costs
+extra builds.
+
+Some inputs have no variable of their own, or hold paths that differ between
+two checkouts of one project, such as a compiler path inside the workspace.
+Compute one value from them in an `updateConfig` hook, put it in a variable of
+your own, and list that variable:
+
+```js title=".pnpmfile.mjs"
+import { createHash } from 'node:crypto'
+
+export const hooks = {
+  updateConfig: (config) => {
+    const env = { ...process.env, ...config.extraEnv }
+    const digest = createHash('sha256')
+      .update(JSON.stringify([env.CC, env.CFLAGS]))
+      .digest('hex')
+    return { ...config, extraEnv: { ...config.extraEnv, NATIVE_BUILD_INPUTS: digest } }
+  },
+}
+```
+
+```yaml title="pnpm-workspace.yaml"
+sideEffectsCache:
+  key:
+    env:
+      - NATIVE_BUILD_INPUTS
+```
+
+### sideEffectsCache.key.excludeNodeVersion
+
+* Default: **false**
+* Type: **Boolean**
+
+`true` leaves the Node.js major out of the key, for a project whose builds
+target a runtime other than the Node.js that runs pnpm. The platform and the
+architecture stay in the key.
+
+:::warning
+
+With `excludeNodeVersion: true`, builds made under two Node.js majors share one
+cache entry. List the variables that name the runtime your builds target in
+`key.env`, as in the example above. Without them, sharing is right only when
+every native module of the project is built against an interface that every
+Node.js version you install under provides. Node-API counts only up to a
+version: a module built for Node-API 10 needs Node.js 22.14 or 23.6, and does
+not load in Node.js 18 or 23.0.
+
+:::
+
+A [remote tier](#sideeffectscacheremote) matches builds by platform tags without
+the Node.js major for such a project. Such a build never matches a project that
+keeps the Node.js major in its key.
+
+`pnpm dlx` and the installation of pnpm itself ignore `sideEffectsCache.key`.
 
 ### remoteCache
 
@@ -226,7 +340,7 @@ remoteCache:
 | --- | --- | --- |
 | `url` | Global config or environment | The API base URL of a Turborepo Remote Cache server, such as `https://vercel.com/api`. |
 | `team` | Global config or environment | A Vercel team ID (`team_...`) or team slug. |
-| `org` | Anywhere | The organization that owns the artifacts. On a pnpr server, one of the organizations it declares under [`artifacts.orgs`](/pnpr/configuration#registry-resolver-and-artifact-surfaces). It also names the organization `pnpm pipeline --report` records a run under. |
+| `org` | Anywhere | The organization that owns the artifacts. On a pnpr server, one of the owners it declares under [`artifacts.owners`](/pnpr/configuration#registry-resolver-and-artifact-surfaces). It also names the organization `pnpm pipeline --report` records a run under. |
 | `trustedKeys` | Global config or environment | The public keys an artifact must be signed by, keyed by key id. |
 | `publish` | Global config or environment | `true` publishes what this machine builds: dependency builds and `pnpm pipeline` task results. A task result includes the task's output files and its captured terminal output. Defaults to `false`. Set under `sideEffectsCache.remote`, it publishes dependency builds only. |
 | `privateKey`, `keyId`, `builderId` | Global config or environment | The key that signs published artifacts, the id consumers trust it under, and a label for the builder. Required with `publish`. |
@@ -308,7 +422,13 @@ This setting allows the checking of the state of dependencies before running scr
 - `error` - Throws an error if `node_modules` is not up to date.
 - `false` - Disables dependency checks.
 
+A missing lockfile also counts as not up to date. `pnpm install` restores it from the installed dependencies.
+
+Changing [`trustLockfile`](./dependency-resolution.md#trustlockfile) alone does not trigger a dependency reinstall before a script runs. An explicit `pnpm install` verifies the lockfile when that setting is off.
+
 When the command is filtered, for example `pnpm --filter foo run build`, the check covers the selected projects and the workspace projects they depend on, and the install it runs is filtered the same way.
+
+After a scope changes registries, a frozen install keeps the locked packages. A filtered command that would resolve dependencies checks whether its selected projects have already been resolved against the new registry. Run an unfiltered `pnpm install --no-frozen-lockfile` to update every project.
 
 ### strictDepBuilds
 
@@ -331,6 +451,8 @@ allowBuilds:
   nx@21.6.0: false
 ```
 
+Exact versions in package matchers ignore SemVer build metadata. A denial also covers a package from a [named registry](../package-sources.md#named-registries), so `nx@21.6.0: false` blocks `nx@work:21.6.0` too. An approval by name or version covers the default registry only. Approve a named-registry package by its exact key, such as `nx@work:21.6.5: true`.
+
 **Git-hosted packages:** a package name on its own never approves builds for a git or tarball dependency, because the name alone does not identify the artifact. Approve one either by its exact resolved path (including the commit) or by its repository URL:
 
 ```yaml title="pnpm-workspace.yaml"
@@ -340,6 +462,8 @@ allowBuilds:
   # Approves only this exact commit
   'bar@git+https://github.com/org/bar.git#abc123': true
 ```
+
+If the build approval error shows a quoted key, copy it into `allowBuilds`. For an SSH remote, keep the `git@` username in the key.
 
 The repository form lets a trusted git dependency keep running its build scripts across branch updates without re-approving each new commit. The key is the package name, followed by `@` and the git URL, with no `#<ref>` suffix. Matching is exact, so `git+ssh://` and `git+https://` URLs for the same repository are separate keys.
 
@@ -351,7 +475,7 @@ Denials by package name are not restricted this way: `foo: false` blocks `foo` w
 
 During install, dependencies with ignored builds that are not yet listed in `allowBuilds` are automatically added to `pnpm-workspace.yaml` with a placeholder value, so you can manually set them to `true` or `false`. The [`--allow-build`](../cli/add.md#--allow-build) flag on `pnpm add` and `pnpm approve-builds` writes its entries here as well.
 
-**Patched packages:** since v12.4.0, a [patch](../cli/patch.md) that adds an install script or a `binding.gyp` makes the package buildable, and the build goes through the same approval. Until the package is allowed, it is listed under "Ignored build scripts".
+**Patched packages:** since v12.4.0, a [patch](../cli/patch.md) that adds an install script or a `binding.gyp` makes the package buildable, and the build goes through the same approval. When `strictDepBuilds` is `false`, an unapproved package appears under "Packages awaiting approval". When `strictDepBuilds` is `true`, the install fails with `ERR_PNPM_IGNORED_BUILDS`.
 
 :::info Migrating from older settings
 
@@ -409,19 +533,42 @@ A `skills` list names the only skills of the package that pnpm links, and a skil
 
 A build decision is written to `permissions` only when the file already has a `permissions` setting. Otherwise it is written to `allowBuilds`, which older pnpm versions read too.
 
+#### permissions.rules and permissions.unused
+
+To choose how pnpm handles unmatched rules, put the package selectors under `permissions.rules` and set `permissions.unused` alongside it.
+
+```yaml title="pnpm-workspace.yaml"
+permissions:
+  unused: warn
+  rules:
+    example-tool:
+      skills: true
+```
+
+`warn` (the default) reports selectors in `permissions` or `allowBuilds` that match no dependency during a full workspace resolution. Both `warn` and `ignore` keep the permissions for future installs. The warning covers the workspace and locally included files. It skips rules supplied by config dependencies or added by an `updateConfig` hook.
+
+
 ### skills.dirs
 
 Added in: v12.11.0
 
-* Default: **the agent skill directories that exist in the workspace root, plus the one of the agent running pnpm**
+* Default: **the agent skill directories detected under the workspace root for projects or the home directory for global packages, plus the directory of the agent running pnpm**
 * Type: **String[]**
 
-The directories, relative to the workspace root, that pnpm links approved [agent skills](../agent-skills.md) into. When set, it replaces the detected directories, and pnpm creates the ones that are missing. The first time a project approves a skill, `pnpm approve` lists the detected directories and asks which ones to link into, recording the answer here.
+The directories that pnpm links approved [agent skills](../agent-skills.md) into. In a project, paths are relative to the workspace root. In `globalPackagesConfig` in the global `config.yaml`, paths are relative to the home directory and must stay inside it. When set, it replaces the detected directories, and pnpm creates the ones that are missing. The first time skills are approved, `pnpm approve` or `pnpm approve -g` lists the detected directories and asks which ones to link into, recording the selected directories here. If you select no directories, pnpm keeps using the detected directories.
 
 ```yaml title="pnpm-workspace.yaml"
 skills:
   dirs:
     - .claude/skills
+```
+
+```yaml title="config.yaml"
+globalPackagesConfig:
+  skills:
+    dirs:
+      - .agents/skills
+      - .claude/skills
 ```
 
 An empty list turns agent skills off. pnpm stops offering them for approval and removes the ones it linked.

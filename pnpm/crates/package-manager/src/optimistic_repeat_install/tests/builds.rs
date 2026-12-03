@@ -1,15 +1,33 @@
 use super::{
-    super::{Decision, deps_status::RunDepsStatus, first_setting_drift},
-    MTIME_STEP_MS, backdate_validated_files, check, isolated_included, recorded_timestamp,
-    single_project_deps_status, workspace_deps_status, write_empty_lockfile, write_state,
+    super::{
+        Decision,
+        deps_status::RunDepsStatus,
+        first_setting_drift,
+    },
+    MTIME_STEP_MS,
+    backdate_validated_files,
+    check,
+    isolated_included,
+    recorded_timestamp,
+    single_project_deps_status,
+    workspace_deps_status,
+    write_empty_lockfile,
+    write_state,
 };
 use crate::install_state::settings::current_settings;
 use pnpm_config::Config;
 use pnpm_lockfile::Lockfile;
 use pnpm_package_manifest::PackageManifest;
-use pnpm_testing_utils::fs::set_mtime_ms;
-use pnpm_workspace_state::{ProjectEntry, WorkspaceState, WorkspaceStateSettings};
-use std::{collections::BTreeMap, fs};
+use pnpm_testing_utils_registry::fs::set_mtime_ms;
+use pnpm_workspace_state::{
+    ProjectEntry,
+    WorkspaceState,
+    WorkspaceStateSettings,
+};
+use std::{
+    collections::BTreeMap,
+    fs,
+};
 use tempfile::tempdir;
 
 /// Drift in `patchedDependencies` invalidates the cached state.
@@ -192,9 +210,12 @@ fn a_patch_file_recorded_by_its_absolute_path_matches_its_configured_path() {
         first_setting_drift(
             &state,
             config,
-            pnpm_config::NodeLinker::Isolated,
-            isolated_included(),
-            None,
+            &|| None,
+            crate::RepeatInstallLayout {
+                node_linker: pnpm_config::NodeLinker::Isolated,
+                included: isolated_included(),
+                supported_architectures: None,
+            },
             &[],
         )
     };
@@ -231,9 +252,12 @@ fn a_patch_file_recorded_by_its_absolute_path_matches_its_configured_path() {
         first_setting_drift(
             &empty,
             &Config::new(),
-            pnpm_config::NodeLinker::Isolated,
-            isolated_included(),
-            None,
+            &|| None,
+            crate::RepeatInstallLayout {
+                node_linker: pnpm_config::NodeLinker::Isolated,
+                included: isolated_included(),
+                supported_architectures: None
+            },
             &[]
         ),
         None,
@@ -377,7 +401,7 @@ fn returns_skipped_when_allow_builds_drift() {
 /// `allowBuilds` is the one field where pnpm and pacquet round-trip
 /// an empty configured value differently: pnpm writes `Some({})` for
 /// an empty allow-list, while pacquet's [`current_settings`] writes
-/// `None`. The comparison must treat the two as equivalent —
+/// `None`. The comparison must treat the two as equivalent;
 /// otherwise the cross-package-manager scenario rejects the fast path
 /// on every iteration where pnpm wrote the state. The read side
 /// coerces an absent value to an empty map to match.

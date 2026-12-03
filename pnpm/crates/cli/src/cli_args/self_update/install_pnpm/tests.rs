@@ -1,20 +1,37 @@
 #[cfg(unix)]
-use super::{InstallPnpmResult, reuse_global_engine};
 use super::{
-    PNPM_EXE_PACKAGE_NAME, PNPM_PACKAGE_NAME, PnpmPackageToInstall, assert_release_is_installable,
-    exe_platform_pkg_dir_name, exe_platform_pkg_dir_name_next, finalize_engine_install,
-    link_exe_platform_binary, package_dir, pnpm_package_to_install, pnpm_package_to_install_on,
-    reuse_cached_engine, run_install,
+    InstallPnpmResult,
+    reuse_global_engine,
+};
+use super::{
+    PNPM_EXE_PACKAGE_NAME,
+    PNPM_PACKAGE_NAME,
+    PnpmPackageToInstall,
+    assert_release_is_installable,
+    engine_config::build_engine_install_config,
+    exe_platform_pkg_dir_name,
+    exe_platform_pkg_dir_name_next,
+    finalize_engine_install,
+    link_exe_platform_binary,
+    package_dir,
+    pnpm_package_to_install,
+    pnpm_package_to_install_on,
+    reuse_cached_engine,
+    run_install,
 };
 use pnpm_config::Config;
-use pnpm_graph_hasher::{host_arch, host_libc, host_platform};
+use pnpm_graph_hasher::{
+    host_arch,
+    host_libc,
+    host_platform,
+};
 use pnpm_reporter::SilentReporter;
 use pnpm_store_dir::StoreDir;
-use pnpm_testing_utils::registry::TestRegistry;
+use pnpm_testing_utils_registry::registry::TestRegistry;
 use std::fs;
 
 /// The engine install must stay anchored to its install dir even when an
-/// ancestor carries a `pnpm-workspace.yaml` — the global packages dir
+/// ancestor carries a `pnpm-workspace.yaml`, the global packages dir
 /// legitimately holds one of global settings once a global `allowBuilds`
 /// decision has been persisted. Left unanchored, the install pipeline
 /// walked up, adopted that file as the workspace root, and the wrapper
@@ -33,8 +50,8 @@ async fn run_install_ignores_an_ambient_workspace_manifest_above_the_install_dir
     // The leftovers an unanchored install strands in the global packages
     // dir: a stray `node_modules` and a lockfile at the adopted workspace
     // root. A later self-update must succeed with them in place (each
-    // update installs into a fresh slot) and must not touch that lockfile
-    // — it is the env lockfile's home.
+    // update installs into a fresh slot) and must not touch that lockfile;
+    // it is the env lockfile's home.
     fs::create_dir_all(global_pkg_dir.join("node_modules").join(".pnpm"))
         .expect("create leftover node_modules");
     let leftover_lockfile = "lockfileVersion: '9.0'\n";
@@ -95,6 +112,32 @@ async fn run_install_leaves_the_caller_workspace_alone_without_a_target() {
     let install_manifest = fs::read_to_string(temp.path().join("engine-slot/pnpm-workspace.yaml"))
         .expect("read the install dir's workspace yaml");
     assert!(install_manifest.contains("@pnpm.e2e/hello-world-js-bin@1.0.0"), "{install_manifest}");
+}
+
+#[test]
+fn build_engine_install_config_preserves_resolved_minimum_release_age_strict() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let install_dir = temp.path().join("engine-slot");
+
+    let mut implicit_strict = Config {
+        minimum_release_age: Some(42),
+        minimum_release_age_strict: None,
+        ..Config::default()
+    };
+    implicit_strict.explicit_settings.insert(
+        "minimumReleaseAge".to_string(),
+        serde_json::Value::from(42),
+    );
+    let built = build_engine_install_config(&implicit_strict, &install_dir, None, Some(&["pnpm"]));
+    assert_eq!(built.minimum_release_age_strict, Some(true));
+    assert!(built.resolved_minimum_release_age_strict());
+
+    let mut explicit_false = implicit_strict;
+    explicit_false.minimum_release_age_strict = Some(false);
+    let built_loose =
+        build_engine_install_config(&explicit_false, &install_dir, None, Some(&["pnpm"]));
+    assert_eq!(built_loose.minimum_release_age_strict, Some(false));
+    assert!(!built_loose.resolved_minimum_release_age_strict());
 }
 
 /// Install an immature engine package, with `minimumReleaseAgeStrict` off,
@@ -389,8 +432,8 @@ fn fake_gvs_native_slot(links_dir: &std::path::Path) -> std::path::PathBuf {
 
 /// `packageManager` delegation installs the engine into the global virtual
 /// store, where the unscoped `pnpm` wrapper sits under the `@` placeholder
-/// scope and its platform package legitimately resolves into a sibling slot
-/// — the trust root must widen to `links` instead of the wrapper's own slot.
+/// scope and its platform package legitimately resolves into a sibling slot,
+/// the trust root must widen to `links` instead of the wrapper's own slot.
 #[cfg(unix)]
 #[test]
 fn links_native_binary_from_a_sibling_global_virtual_store_slot() {
@@ -540,7 +583,7 @@ fn rejects_native_binary_scope_symlink_that_escapes_the_install_dir() {
 #[test]
 fn link_errors_when_the_native_binary_is_missing() {
     let temp = tempfile::tempdir().expect("tempdir");
-    // Wrapper present, but no `@pnpm/<platform>` native binary — linking must
+    // Wrapper present, but no `@pnpm/<platform>` native binary, linking must
     // fail loudly rather than leave a broken "successful" self-update.
     fake_engine_install(temp.path(), false);
 
@@ -567,7 +610,7 @@ fn reuse_cached_engine_accepts_a_healthy_slot() {
     assert!(package_dir(temp.path(), PNPM_EXE_PACKAGE_NAME).join("pnpm").exists());
 }
 
-/// `pnpm_package_to_install` resolves v12 to `pnpm`, but the standalone
+/// pnpm resolves v12 to the `pnpm` package, but the standalone
 /// install script installs the engine as `@pnpm/exe` (pnpm/pnpm#14823).
 #[cfg(unix)]
 #[test]
@@ -700,7 +743,7 @@ fn assert_release_is_installable_allows_every_other_release() {
 }
 
 /// A slot left by an older layout whose wrapper symlink escapes the slot
-/// (e.g. into a shared global virtual store) must not be reused — the
+/// (e.g. into a shared global virtual store) must not be reused, the
 /// caller falls through to a fresh install instead of aborting the whole
 /// self-update on the wrapper-containment guard.
 #[cfg(unix)]

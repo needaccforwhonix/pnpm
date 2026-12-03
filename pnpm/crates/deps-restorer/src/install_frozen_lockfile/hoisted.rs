@@ -1,8 +1,13 @@
 //! The hoisted node-linker: a flat `node_modules` instead of a virtual store.
 
 pub use hoist_plan::{
-    HoistPlan, HoistedWorkspacePackages, collect_public_hoist_targets, compute_hoist_plan,
-    find_own_runtime_node_major, find_runtime_node_major, parse_major_from_version,
+    HoistPlan,
+    HoistedWorkspacePackages,
+    collect_public_hoist_targets,
+    compute_hoist_plan,
+    find_own_runtime_node_major,
+    find_runtime_node_major,
+    parse_major_from_version,
     workspace_packages_for_hoist,
 };
 
@@ -14,18 +19,46 @@ mod replaced_locations;
 mod stale_links;
 mod workspace_links;
 
-use crate::create_virtual_store::linked_archives;
 use direct_links::link_selected_hoisted_direct_dependencies;
-use linker_options::{hoisted_dir_clone_cache, hoisted_walker_options, previous_package_dirs};
+use linker_options::{
+    hoisted_dir_clone_cache,
+    hoisted_walker_options,
+    previous_package_dirs,
+};
 use replaced_locations::forget_replaced_hoisted_locations;
-use stale_links::{unlink_prior_workspace_hoists, unlink_stale_direct_links};
-use workspace_links::{link_hoisted_workspace_dependencies, prune_importer_hoisted_bins};
+use stale_links::{
+    unlink_prior_workspace_hoists,
+    unlink_stale_direct_links,
+};
+use workspace_links::{
+    link_hoisted_workspace_dependencies,
+    prune_importer_hoisted_bins,
+};
 
 use super::{
-    AtomicU8, BTreeMap, BTreeSet, Config, DependencyGroup, Diagnostic, Display, Error, HashMap,
-    HoistedDepGraphError, LinkHoistedModulesError, LinkHoistedModulesOpts, Lockfile,
-    LockfileToHoistedDepGraphOptions, NodeLinker, PackageKey, Path, PathBuf, Reporter,
-    SkippedSnapshots, SymlinkDirectDependenciesError, SymlinkPackageError, create_matcher,
+    AtomicU8,
+    BTreeMap,
+    BTreeSet,
+    Config,
+    DependencyGroup,
+    Diagnostic,
+    Display,
+    Error,
+    HashMap,
+    HoistedDepGraphError,
+    LinkHoistedModulesError,
+    LinkHoistedModulesOpts,
+    Lockfile,
+    LockfileToHoistedDepGraphOptions,
+    NodeLinker,
+    PackageKey,
+    Path,
+    PathBuf,
+    Reporter,
+    SkippedSnapshots,
+    SymlinkDirectDependenciesError,
+    SymlinkPackageError,
+    create_matcher,
     lockfile_to_hoisted_dep_graph,
 };
 
@@ -41,7 +74,7 @@ pub struct HoistedLinkerOutput {
     /// 4 walker. Persisted into `.modules.yaml.hoisted_locations`
     /// when non-empty.
     pub hoisted_locations: BTreeMap<String, Vec<String>>,
-    /// Per-snapshot `pkgRoot` override for the build phase — snapshot
+    /// Per-snapshot `pkgRoot` override for the build phase, snapshot
     /// key → every directory the hoisted graph placed it in, in walker
     /// order. `None` for the isolated linker (the layout-based lookup in
     /// `BuildModules` is used instead). See
@@ -50,7 +83,7 @@ pub struct HoistedLinkerOutput {
     pub hoisted_pkg_roots_by_key: Option<HashMap<PackageKey, Vec<std::path::PathBuf>>>,
     /// The snapshots the build phase should consider: those the linker
     /// imported this install, plus every present one when
-    /// [`crate::PriorHoistedState::build_present_packages`] is set. Replaces
+    /// [`crate::PriorHoistedState::present_builds`] says so. Replaces
     /// `CreateVirtualStore`'s materialized list for the hoisted linker,
     /// whose snapshots all survive its skip filter.
     pub hoisted_build_snapshots: Option<Vec<PackageKey>>,
@@ -72,8 +105,9 @@ pub struct HoistedLinkerInputs<'a> {
     pub graph: crate::HoistedLinkGraph<'a>,
     pub prior: crate::PriorHoistedState<'a>,
     pub projects: crate::HoistedProjects<'a>,
-    pub config: &'static Config,
-    /// `(node_detected, node_version)` from the installability host
+    pub config: &'a Config,
+    pub allow_build_policy: &'a crate::AllowBuildPolicy,
+    /// The Node.js version and whether it is real, from the installability host
     /// probe. `None` when no installability check ran (the fresh
     /// path, and constraint-free frozen lockfiles).
     pub host_node: Option<&'a crate::materialization_plan::HostNode>,
@@ -131,13 +165,13 @@ pub enum HoistedLinkerError {
 /// walker's newly-discovered installability skips into `skipped`.
 ///
 /// Shared by both install paths so the hoisted layout, skip-set
-/// accounting, and `pkg_roots_by_key` derivation stay identical.
+/// accounting, and package-root derivation stay identical.
 pub fn run_hoisted_linker<Reporter: self::Reporter>(
     inputs: &HoistedLinkerInputs<'_>,
     skipped: &mut SkippedSnapshots,
 ) -> Result<HoistedLinkerOutput, HoistedLinkerError> {
     let lockfile = inputs.graph.lockfile;
-    let build_present = inputs.prior.build_present_packages;
+    let build_present = inputs.prior.present_builds.reach_the_build_phase();
     let unbuilt = inputs.prior.unbuilt_builds;
     let walked = walk_hoisted_graph(inputs, lockfile, skipped)?;
     forget_replaced_hoisted_locations(inputs, &walked)?;
@@ -145,7 +179,6 @@ pub fn run_hoisted_linker<Reporter: self::Reporter>(
     unlink_stale_direct_links::<Reporter>(inputs, skipped)?;
     let (mut bins, hoisted_dependencies) =
         link_hoisted::<Reporter>(inputs, lockfile, &walked, skipped)?;
-    record_hoisted_archives(inputs, &walked.graph);
     let changed_dirs = package_root_links::link_hoisted_package_root_links(
         lockfile,
         walked.graph.values(),
@@ -190,13 +223,13 @@ pub fn run_hoisted_linker<Reporter: self::Reporter>(
 /// so the host triple values pass through as defaults the walker won't
 /// actually consult.
 ///
-/// Augments the live skip set with the walker's *new* skips only —
+/// Augments the live skip set with the walker's *new* skips only,
 /// entries already in the input `SkippedSnapshots` each live in their
 /// proper subset (installability / fetch-failed / optional-excluded).
 /// Re-inserting them as installability would promote transient
 /// `fetch_failed` / `optional_excluded` entries into the
 /// persisted-on-disk `.modules.yaml.skipped` set, which would survive
-/// into the next install — exactly the contract those subsets exist to
+/// into the next install, exactly the contract those subsets exist to
 /// prevent. Diffing against the input set keeps the persistence
 /// boundary intact: only walker-discovered installability skips
 /// (optional + unsupported platform) flow into
@@ -214,26 +247,46 @@ fn walk_hoisted_graph(
     let mut walked =
         lockfile_to_hoisted_dep_graph(lockfile, inputs.prior.current_lockfile, &walker_opts)
             .map_err(HoistedLinkerError::HoistedDepGraph)?;
-    if let Some(files_by_pkg_id) = &inputs.graph.cas_paths_by_pkg_id {
-        for node in walked.graph.values_mut() {
-            if files_by_pkg_id
-                .get(&node.package.pkg_id_with_patch_hash)
-                .is_some_and(crate::HoistedPackageFiles::refreshes_installed_copy)
-            {
-                node.present = false;
-            }
-        }
-    }
-    linked_archives::import_other_hoisted_archives(
-        &mut walked.graph,
-        inputs.supported_architectures,
-    );
+    mark_refreshed_copies_absent(inputs, &mut walked);
     for skipped_dep_path in walked.skipped.difference(&walker_skipped) {
         if let Ok(key) = skipped_dep_path.parse::<PackageKey>() {
             skipped.insert_installability(key);
         }
     }
     Ok(walked)
+}
+
+/// Marks a present package absent when its source is mutable, so the
+/// linker imports it again. A selected rebuild refreshes only the
+/// packages it selects and leaves the build output of the others alone.
+fn mark_refreshed_copies_absent(
+    inputs: &HoistedLinkerInputs<'_>,
+    walked: &mut crate::hoisted_dep_graph::LockfileToDepGraphResult,
+) {
+    let Some(files_by_pkg_id) = &inputs.graph.cas_paths_by_pkg_id else {
+        return;
+    };
+    for node in walked.graph.values_mut() {
+        let selected = inputs.prior.rebuild.is_none_or(|rebuild| {
+            rebuild.settles_dependency(node.package.dep_path.as_str())
+        });
+        let refreshed = files_by_pkg_id
+            .get(&node.package.pkg_id_with_patch_hash)
+            .is_some_and(crate::HoistedPackageFiles::refreshes_installed_copy);
+        if selected && (refreshed || built_for_another_target(inputs, node)) {
+            node.present = false;
+        }
+    }
+}
+
+/// Whether the present copy of `node` holds a build made under another
+/// `sideEffectsCache.key`. See [`crate::PresentBuilds::Replaced`].
+fn built_for_another_target(
+    inputs: &HoistedLinkerInputs<'_>,
+    node: &crate::hoisted_dep_graph::DependenciesGraphNode,
+) -> bool {
+    inputs.prior.present_builds == crate::PresentBuilds::Replaced
+        && inputs.allow_build_policy.check(node.package.dep_path.as_str()).unwrap_or(false)
 }
 
 fn link_hoisted<Reporter: self::Reporter>(
@@ -353,7 +406,8 @@ fn link_hoisted_workspace_packages(
         walked.direct_dependencies_by_importer_id
             .get(".")
             .into_iter()
-            .flat_map(|root_deps| root_deps.keys().map(String::as_str))
+            .map(BTreeMap::keys)
+            .flat_map(|keys| keys.map(String::as_str))
             .chain(root_links.iter().map(String::as_str)),
         &create_matcher(
             config.hoist_pattern
@@ -413,14 +467,14 @@ fn link_workspace_hoists(
         .map(|(_, _, project_dir)| project_dir)
         .collect();
     let root_claimed = claimed_commands.commands_mut(modules_dir);
-    let linked = crate::link_bins_from_locations_excluding(
+    let linked = crate::link_bins_dir(
         modules_dir,
-        &project_dirs,
-        root_claimed,
-        link_options,
+        crate::BinCandidates::Locations(&project_dirs),
+        crate::BinsDirPass::new(link_options)
+            .skipping(crate::SkippedCommands::Listed(root_claimed)),
     )
     .map_err(HoistedLinkerError::HoistLinkBins)?;
-    root_claimed.extend(linked);
+    root_claimed.extend(linked.linked_commands);
     Ok(())
 }
 
@@ -468,9 +522,4 @@ fn pkg_roots_by_key<'n>(
         }
     }
     roots
-}
-
-fn record_hoisted_archives(inputs: &HoistedLinkerInputs<'_>, graph: &crate::DependenciesGraph) {
-    let fetched = inputs.graph.cas_paths_by_pkg_id.as_ref();
-    linked_archives::record_hoisted_archives(graph, fetched, inputs.supported_architectures);
 }

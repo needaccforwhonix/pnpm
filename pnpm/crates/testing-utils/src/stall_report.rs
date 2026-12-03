@@ -1,3 +1,7 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test helper starts processes the executor does not run"
+)]
 //! Run a command whose stall should be diagnosable from a CI log.
 
 use std::{
@@ -7,16 +11,39 @@ use std::{
     fmt::Write as _,
     io::Read,
     mem,
-    process::{Child, Command, ExitStatus, Output, Stdio},
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicUsize, Ordering},
+    process::{
+        Child,
+        Command,
+        ExitStatus,
+        Output,
+        Stdio,
     },
-    thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    sync::{
+        Arc,
+        Mutex,
+        PoisonError,
+        atomic::{
+            AtomicUsize,
+            Ordering,
+        },
+    },
+    thread::{
+        self,
+        JoinHandle,
+    },
+    time::{
+        Duration,
+        Instant,
+    },
 };
 use sysinfo::{
-    Pid, Process, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind,
+    Pid,
+    Process,
+    ProcessRefreshKind,
+    ProcessStatus,
+    ProcessesToUpdate,
+    System,
+    UpdateKind,
 };
 
 /// Below nextest's `terminate-after`, so the report is printed before

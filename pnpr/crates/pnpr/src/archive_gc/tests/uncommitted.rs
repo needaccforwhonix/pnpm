@@ -1,16 +1,28 @@
 //! Collecting incarnations no commit made live: what a refused, stopped, or
 //! late publish or upload stored.
 
-use super::{blob, collect, name, setup};
+use super::{
+    blob,
+    collect,
+    name,
+    setup,
+};
 use crate::RegistryError;
 use pnpr_oci::Digest;
 use pnpr_package_name::Ecosystem;
 use pnpr_storage::{
-    BlobId, Storage,
+    BlobId,
+    Storage,
+    database::{
+        ArtifactBlob,
+        BlobRef,
+    },
     layout::local_archive_path,
-    metadata::{ArtifactBlob, BlobRef},
 };
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    time::Duration,
+};
 
 const DAY: Duration = Duration::from_hours(24);
 
@@ -18,7 +30,7 @@ const DAY: Duration = Duration::from_hours(24);
 /// as a publish does before its commit.
 fn store(root: &Path, bytes: &[u8], incarnation: u64) -> BlobRef {
     let blob = BlobRef { id: BlobId::of_bytes(Ecosystem::Oci, bytes), incarnation };
-    let path = local_archive_path(root, "", Ecosystem::Oci, &blob.key());
+    let path = local_archive_path(root.to_path_buf(), "", Ecosystem::Oci, &blob.key());
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, bytes).unwrap();
     blob

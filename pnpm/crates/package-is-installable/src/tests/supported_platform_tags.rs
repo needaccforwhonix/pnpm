@@ -1,10 +1,18 @@
-//! `supportedArchitectures` entries written as platform tags, the
-//! vocabulary pnpr and package variants share: the floors and ABI they
-//! state, the systems beyond Linux, macOS, and Windows they name, and the
-//! spellings pnpm read before tags, which still name the same platform.
+//! `supportedArchitectures` entries written as platform tags: the floors
+//! and ABI they state, the systems beyond Linux, macOS, and Windows they
+//! name, and the spellings pnpm read before tags, which still name the same
+//! platform.
 
-use crate::{NamedPlatform, SupportedPlatform};
-use pnpm_platform_variants::{Floor, Libc, NodeAbi, Platform};
+use crate::{
+    NamedPlatform,
+    SupportedPlatform,
+};
+use pnpm_platform_tags::{
+    Floor,
+    Libc,
+    NodeAbi,
+    Platform,
+};
 use pretty_assertions::assert_eq;
 
 fn named(entry: &str) -> NamedPlatform {
@@ -75,7 +83,7 @@ fn an_older_spelling_names_the_platform_its_tag_names() {
 #[test]
 fn a_system_without_python_wheels_has_no_machine() {
     assert_eq!(named("freebsd-x64").machine(), None);
-    assert_eq!(named("linux-loong64").machine(), None);
+    assert_eq!(named("linux-mips64el").machine(), None);
     assert!(named("linux-x64").machine().is_some());
 }
 

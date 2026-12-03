@@ -3,35 +3,92 @@
 //! Owns the retry policy, integrity verification, and the progress
 //! events the reporter renders during a fetch.
 
-pub(crate) use body::{BodyProgress, slow_download_warning};
-pub(crate) use buffered::{BufferedArchive, ExtractedFiles, extract_tarball_buffer};
-pub(crate) use fetch::{AttemptedFetch, ExtractedArchive, fetch_and_extract_once};
+pub(crate) use body::{
+    BodyProgress,
+    slow_download_warning,
+};
+pub(crate) use buffered::{
+    BufferedArchive,
+    ExtractedFiles,
+    extract_local_tarball_buffer_with_sha1,
+    extract_tarball_buffer,
+    extract_tarball_buffer_with_permit,
+};
+pub(crate) use fetch::{
+    AttemptedFetch,
+    ExtractedArchive,
+    fetch_and_extract_once,
+    fetch_local_tarball_with_sha1,
+};
 pub use progress::download_priority;
-pub(crate) use progress::{emit_progress_fetched, emit_progress_found_in_store};
+pub(crate) use progress::{
+    emit_progress_fetched,
+    emit_progress_found_in_store,
+};
 
 use super::{
-    Arc, Duration, IgnoreEntryFilter, Instant, MAX_UNTRUSTED_PREALLOC_BYTES, NetworkError, Path,
-    STREAM_EXTRACT_COMPRESSED_THRESHOLD, STREAM_EXTRACT_DURING_DOWNLOAD_THRESHOLD,
-    SharedReportedProgressKeys, TarLimits, TarballError, VerifyChecksumError,
-    allocate_tarball_buffer, body_chunk_channel,
+    Arc,
+    Duration,
+    IgnoreEntryFilter,
+    Instant,
+    MAX_UNTRUSTED_PREALLOC_BYTES,
+    NetworkError,
+    Path,
+    STREAM_EXTRACT_COMPRESSED_THRESHOLD,
+    STREAM_EXTRACT_DURING_DOWNLOAD_THRESHOLD,
+    SharedReportedProgressKeys,
+    TarLimits,
+    TarballError,
+    VerifyChecksumError,
+    allocate_tarball_buffer,
+    body_chunk_channel,
     content_coding::ContentCoding,
-    extract::{BodyChunkSender, ExtractedResource, StreamedResource},
-    extract_archive_bytes, extract_resource_stream,
+    extract::{
+        BodyChunkSender,
+        ExtractedResource,
+        StreamedResource,
+    },
+    extract_archive_bytes,
+    extract_resource_stream,
     extraction_task::spawn_extraction,
-    local_file_tarball_path, open_local_tarball, post_download_semaphore,
-    read_local_tarball_buffer, streaming_extract_semaphore,
+    local_file_tarball_path,
+    open_local_tarball,
+    post_download_semaphore,
+    read_local_tarball_buffer,
+    streaming_extract_semaphore,
 };
 use crate::archive_integrity::ArchiveVerification;
-use futures_util::{Stream, StreamExt};
+use futures_util::{
+    Stream,
+    StreamExt,
+};
+use pnpm_lockfile::BinaryArchive;
 use pnpm_network::{
-    AuthHeaders, MAX_THROUGHPUT_PRIORITY, RetryOpts, ThrottledClient, redact_url_for_display,
+    AuthHeaders,
+    MAX_THROUGHPUT_PRIORITY,
+    RetryOpts,
+    ThrottledClient,
+    redact_url_for_display,
 };
 use pnpm_reporter::{
-    FetchingProgressLog, FetchingProgressMessage, LogEvent, LogLevel, ProgressLog, ProgressMessage,
+    FetchingProgressLog,
+    FetchingProgressMessage,
+    LogEvent,
+    LogLevel,
+    ProgressLog,
+    ProgressMessage,
     Reporter,
 };
-use pnpm_store_dir::{PackageFilesIndex, StoreDir, store_index_key};
-use ssri::{Algorithm, Integrity, IntegrityOpts};
+use pnpm_store_dir::{
+    PackageFilesIndex,
+    StoreDir,
+    store_index_key,
+};
+use ssri::{
+    Algorithm,
+    Integrity,
+    IntegrityOpts,
+};
 use tokio::sync::SemaphorePermit;
 
 /// Controls how archive files are projected into pnpm's content-addressable store.
@@ -44,23 +101,54 @@ pub enum ArchiveStoreProjection<'a> {
     /// Project the archive as an npm-compatible package. The archive receives
     /// pnpm's completion marker when it has no `package.json`; runtime archives
     /// may additionally supply the manifest that should be synthesized.
-    Package { append_manifest: Option<&'a [u8]> },
+    Package { append_manifest: Option<SynthesizedManifest<'a>> },
     /// Preserve the archive's regular files without adding npm package files.
     /// The ecosystem adapter owns all post-ingestion metadata and layout.
     RawArchive,
 }
 
+/// The `package.json` pnpm writes into the row of a download that ships
+/// none, and how the download is unpacked.
+///
+/// Both are part of the row's identity. One download unpacked two ways gives
+/// two file sets, and a download stored as it is succeeds whatever its bytes
+/// hold, so its row must not be served for the same bytes locked as an
+/// archive.
+#[derive(Debug, Clone, Copy)]
+pub struct SynthesizedManifest<'a> {
+    pub bytes: &'a [u8],
+    pub archive: BinaryArchive,
+}
+
+impl SynthesizedManifest<'_> {
+    /// What names the layout in a key. A key is tab-separated, and no name
+    /// holds a tab.
+    fn layout_name(self) -> &'static str {
+        match self.archive {
+            BinaryArchive::Tarball => "tarball",
+            BinaryArchive::Zip => "zip",
+            BinaryArchive::File => "file",
+            BinaryArchive::Gz => "gz",
+            BinaryArchive::TarXz => "tar.xz",
+        }
+    }
+}
+
 impl<'a> ArchiveStoreProjection<'a> {
     /// Ordinary package keys stay byte-for-byte compatible with pnpm's existing
     /// store. Projections that change the archive's file set use separate
-    /// namespaces so they cannot reuse an incompatible row.
+    /// namespaces so they cannot reuse an incompatible row. The key ends with
+    /// the package id, which [`pnpm_store_dir::pkg_content_mismatch`] reads
+    /// from there.
     #[must_use]
     pub fn store_index_key(self, integrity: &str, package_id: &str) -> String {
         let base_key = store_index_key(integrity, package_id);
         match self {
             Self::Package { append_manifest: None } => base_key,
             Self::Package { append_manifest: Some(manifest) } => {
-                format!("package-manifest\t{}\t{base_key}", manifest_integrity(manifest))
+                let (layout, manifest) =
+                    (manifest.layout_name(), manifest_integrity(manifest.bytes));
+                format!("package-manifest\t{layout}\t{manifest}\t{base_key}")
             }
             Self::RawArchive => format!("raw-archive\t{base_key}"),
         }
@@ -78,7 +166,8 @@ impl<'a> ArchiveStoreProjection<'a> {
         let projection = match self {
             Self::Package { append_manifest: None } => "package".to_string(),
             Self::Package { append_manifest: Some(manifest) } => {
-                format!("package-manifest:{}", manifest_integrity(manifest))
+                let layout = manifest.layout_name();
+                format!("package-manifest:{layout}:{}", manifest_integrity(manifest.bytes))
             }
             Self::RawArchive => "raw-archive".to_string(),
         };
@@ -99,7 +188,7 @@ impl<'a> ArchiveStoreProjection<'a> {
         self,
         integrity: &str,
         package_id: &str,
-    ) -> Option<(String, &'a [u8])> {
+    ) -> Option<(String, SynthesizedManifest<'a>)> {
         match self {
             Self::Package { append_manifest: Some(manifest) } => {
                 Some((store_index_key(integrity, package_id), manifest))
@@ -138,6 +227,50 @@ pub fn package_mem_cache_key(
     )
 }
 
+/// The key pnpm filed the row of a download with the synthesized `manifest`
+/// under, before the download's layout was part of the key.
+///
+/// Rows of every layout are under it, so its reader has to check what it
+/// finds with [`row_fits_layout`].
+#[must_use]
+pub fn store_index_key_without_layout(
+    manifest: &[u8],
+    integrity: &str,
+    package_id: &str,
+) -> String {
+    let base_key = store_index_key(integrity, package_id);
+    format!("package-manifest\t{}\t{base_key}", manifest_integrity(manifest))
+}
+
+/// Whether the files of a row whose key names no layout can be those of a
+/// download unpacked as `archive`.
+///
+/// A download stored as it is leaves one file beside `package.json`, whose
+/// bytes are the download. No archive unpacks to that, so the test tells
+/// such a row from every other.
+#[must_use]
+pub fn row_fits_layout(
+    files: &pnpm_fs::CasPaths,
+    integrity: &Integrity,
+    archive: BinaryArchive,
+) -> bool {
+    is_the_download(files, integrity) == (archive == BinaryArchive::File)
+}
+
+fn is_the_download(files: &pnpm_fs::CasPaths, integrity: &Integrity) -> bool {
+    let mut others = files
+        .iter()
+        .filter(|(name, _)| name.as_str() != "package.json");
+    let (2, Some((_, file)), None) = (files.len(), others.next(), others.next()) else {
+        return false;
+    };
+    std::fs::File::open(&file.path)
+        .is_ok_and(|mut program| {
+            crate::local_tarball::stream_check_integrity(&file.path, &mut program, integrity)
+                .is_ok()
+        })
+}
+
 fn manifest_integrity(manifest: &[u8]) -> Integrity {
     let mut opts = IntegrityOpts::new().algorithm(Algorithm::Sha256);
     opts.input(manifest);
@@ -151,8 +284,8 @@ pub(crate) enum PackageContentCheck {
     Skip,
 }
 
-/// `Clone` is cheap — every field is a reference, a `Copy` scalar, or an
-/// `Arc` — so a caller can keep a copy to retry through a different entry
+/// `Clone` is cheap (every field is a reference, a `Copy` scalar, or an
+/// `Arc`) so a caller can keep a copy to retry through a different entry
 /// point (e.g. fall back to [`Self::run_without_mem_cache`] after a
 /// best-effort [`Self::run_with_mem_cache`] reports a sibling failure).
 #[derive(Clone)]
@@ -173,8 +306,8 @@ pub struct IngestTarballToStore<'a> {
     /// uses to strip Node's bundled `npm` / `corepack` from the CAS.
     ///
     /// Stored as `Arc` so the install dispatcher (Slice D) can
-    /// construct one filter per fetch from runtime config — e.g.
-    /// `archiveFilters` keyed by `pkg.name` — without leaking
+    /// construct one filter per fetch from runtime config (e.g.
+    /// `archiveFilters` keyed by `pkg.name`) without leaking
     /// memory or pinning the filter to `'static`. Cloning the
     /// Arc per retry attempt is cheap; the inner trait object
     /// is shared.
@@ -276,7 +409,7 @@ impl<'a> BodyProgress<'a> {
 /// part-way through extraction stay on disk. That's safe: the CAFS is
 /// content-addressed, so re-extracting the same bytes produces
 /// identical paths and `write_cas_file` is idempotent.
-// 13 arguments — over the default clippy threshold but each is
+// 13 arguments, over the default clippy threshold but each is
 // distinct: client + URL + integrity describe the request, ID +
 // requester are the reporter dimensions, progress_key dedups the
 // package-status emit, unpacked-size is allocation hinting,
@@ -298,7 +431,7 @@ pub(crate) async fn fetch_and_extract_archive_with_retry<Reporter: self::Reporte
     download_priority: u64,
     package_id: &str,
     requester: &str,
-    store_dir: &'static StoreDir,
+    store_dir: &StoreDir,
     retry_opts: RetryOpts,
     auth_headers: &AuthHeaders,
     ignore_file_pattern: Option<Arc<IgnoreEntryFilter>>,
@@ -353,7 +486,7 @@ pub(crate) async fn fetch_and_extract_conditional<Reporter: self::Reporter>(
     download_priority: u64,
     package_id: &str,
     requester: &str,
-    store_dir: &'static StoreDir,
+    store_dir: &StoreDir,
     retry_opts: RetryOpts,
     auth_headers: &AuthHeaders,
     ignore_file_pattern: Option<Arc<IgnoreEntryFilter>>,
@@ -405,7 +538,11 @@ pub(crate) fn store_index_cache_key(
 
 mod body;
 use body::{
-    BodyVerification, BufferBody, Buffered, buffer_body, extract_body_while_downloading,
+    BodyVerification,
+    BufferBody,
+    Buffered,
+    buffer_body,
+    extract_body_while_downloading,
     streams_while_downloading,
 };
 

@@ -1,25 +1,57 @@
 //! Free functions backing the local-filesystem resolver. They all
-//! funnel into [`resolve_spec`], which reads the package's manifest —
-//! out of the archive for a tarball, off disk for a directory — once a
+//! funnel into [`resolve_spec`], which reads the package's manifest
+//! (out of the archive for a tarball, off disk for a directory) once a
 //! [`LocalPackageSpec`] has been chosen.
 
-use std::{path::PathBuf, sync::Arc};
+pub use filesystem_policy::LocalFilesystemPolicy;
 
-use derive_more::{Display, Error};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+};
+
+use derive_more::{
+    Display,
+    Error,
+};
+use filesystem_policy::{
+    check_scheme_spec_allowed,
+    workspace_root,
+};
 use miette::Diagnostic;
-use pnpm_lockfile::{DirectoryResolution, IntegrityTarget, LockfileResolution, TarballResolution};
-use pnpm_package_manifest::{
-    PackageManifestError, find_parent_publish_manifest, safe_read_package_json_from_dir,
+use pnpm_lockfile::{
+    DirectoryResolution,
+    IntegrityTarget,
+    LockfileResolution,
 };
-use pnpm_package_name::is_valid_old_npm_package_name;
+use pnpm_package_manifest::PackageManifestError;
 use pnpm_resolving_resolver_base::{
-    LatestInfo, LatestQuery, PkgResolutionId, ResolveResult, UnsupportedProtocolError,
+    LatestInfo,
+    LatestQuery,
+    PkgResolutionId,
+    ResolveResult,
+    UnsupportedProtocolError,
 };
-use pnpm_tarball::{LocalTarballMetadata, TarballError, read_local_tarball_metadata};
+use pnpm_tarball::TarballError;
+use tarball::resolve_file_spec;
 
-use crate::parse_bare_specifier::{
-    LocalPackageSpec, LocalSpecKind, ParseOptions, PathProtocolNotSupportedError,
-    WantedLocalDependency, parse_local_path, parse_local_scheme,
+use crate::{
+    directory_manifest::{
+        LocalDirectory,
+        LocalDirectoryUse,
+        WorkspaceProjectManifests,
+        directory_name_manifest,
+        local_directory_manifest,
+    },
+    parse_bare_specifier::{
+        LocalPackageSpec,
+        LocalSpecKind,
+        ParseOptions,
+        PathProtocolNotSupportedError,
+        WantedLocalDependency,
+        parse_local_path,
+        parse_local_scheme,
+    },
 };
 
 /// Per-install knobs the dispatcher threads into every resolver call.
@@ -32,6 +64,18 @@ pub struct LocalResolverContext {
     pub preserve_absolute_paths: bool,
     /// Which hash a `file:` tarball's integrity names.
     pub integrity_target: IntegrityTarget,
+    /// Which local paths the resolver may read.
+    pub filesystem_policy: LocalFilesystemPolicy,
+}
+
+/// Whether `file:` tarball resolution reads the archive on disk.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LocalTarballResolution {
+    /// Read the archive's integrity and bundled `package.json` during resolution.
+    #[default]
+    ReadMetadata,
+    /// Claim the `file:` specifier without reading the archive, leaving extraction to the caller.
+    DeferToFetcher,
 }
 
 /// Per-call options.
@@ -40,6 +84,9 @@ pub struct LocalResolverOptions {
     pub project_dir: PathBuf,
     /// Lockfile root. Defaults to `project_dir` when `None`.
     pub lockfile_dir: Option<PathBuf>,
+    /// The workspace root, which bounds the search for a `file:` directory's
+    /// publishing project. Defaults to the lockfile root when `None`.
+    pub workspace_dir: Option<PathBuf>,
     /// Previously resolved entry from the lockfile, threaded so the
     /// resolver can short-circuit directory resolution when the
     /// install isn't asking for an update.
@@ -53,6 +100,9 @@ pub struct LocalResolverOptions {
     /// When set, a `workspace:` directory dep resolves to `file:` the same
     /// way a per-dep `injected` flag does.
     pub inject_workspace_packages: bool,
+    /// The workspace projects whose in-memory manifest describes them in
+    /// place of their manifest file. `None` reads every manifest from disk.
+    pub workspace_projects: Option<Arc<WorkspaceProjectManifests>>,
 }
 
 /// Lockfile-pinned slice the local resolver short-circuits on for
@@ -101,7 +151,7 @@ impl From<LocalResolveResult> for ResolveResult {
             alias: None,
             policy_violation: None,
             package: pnpm_resolving_resolver_base::ResolvedPackageInfo {
-                // Local resolutions don't have a `name@version` shape —
+                // Local resolutions don't have a `name@version` shape,
                 // the canonical name lives in the fetched manifest, not
                 // the resolver-time signal. Leave `name_ver` empty so
                 // downstream consumers fall back to reading
@@ -153,8 +203,8 @@ pub enum ResolveLocalError {
     #[diagnostic(transparent)]
     UnsupportedProtocol(#[error(source)] UnsupportedProtocolError),
 
-    /// Reading a `file:` tarball — its bytes, its sha512 integrity, or
-    /// the `package.json` bundled inside it — failed.
+    /// Reading a `file:` tarball (its bytes, its sha512 integrity, or
+    /// the `package.json` bundled inside it) failed.
     ReadTarball(#[error(source)] TarballError),
 
     /// A `file:` tarball bundles a `package.json` that names no package.
@@ -184,6 +234,15 @@ pub enum ResolveLocalError {
     /// resolver doesn't have a specific code for (malformed JSON,
     /// permission denied, ...).
     ReadManifest(#[error(source)] PackageManifestError),
+
+    /// A `file:` or `link:` specifier (or an escaping `workspace:` path)
+    /// reached a resolver configured for [`LocalFilesystemPolicy::WorkspaceOnly`].
+    #[display("Local filesystem dependency {specifier:?} cannot be resolved on the server")]
+    #[diagnostic(code(ERR_PNPM_LOCAL_SPEC_NOT_ALLOWED))]
+    LocalSpecNotAllowed {
+        #[error(not(source))]
+        specifier: String,
+    },
 }
 
 /// Resolve a wanted dep declared with an explicit local scheme.
@@ -204,15 +263,27 @@ pub async fn resolve_from_local_scheme(
             return Err(ResolveLocalError::Spec(LocalSpecError::PathProtocolNotSupported(err)));
         }
     };
+    if let Some(spec) = spec.as_ref() {
+        check_scheme_spec_allowed(
+            ctx.filesystem_policy,
+            spec,
+            &wanted_dependency.bare_specifier,
+            opts,
+        )?;
+    }
     resolve_spec(ctx, spec, opts, None).await
 }
 
-/// Resolve a wanted dep by path shape alone — no scheme prefix.
+/// Resolve a wanted dep by path shape alone, no scheme prefix.
 pub async fn resolve_from_local_path(
     ctx: &LocalResolverContext,
     wanted_dependency: &WantedLocalDependency,
     opts: &LocalResolverOptions,
 ) -> Result<Option<LocalResolveResult>, ResolveLocalError> {
+    match ctx.filesystem_policy {
+        LocalFilesystemPolicy::HostFilesystem(_) => {}
+        LocalFilesystemPolicy::WorkspaceOnly => return Ok(None),
+    }
     let project_dir = opts.project_dir.as_path();
     let lockfile_dir = opts.lockfile_dir.as_deref().unwrap_or(project_dir);
     let parse_opts =
@@ -247,7 +318,7 @@ async fn resolve_spec(
     };
 
     if matches!(spec.kind, LocalSpecKind::File) {
-        return resolve_file_spec(&spec, opts, ctx.integrity_target).await.map(Some);
+        return resolve_file_spec(&spec, opts, *ctx).await.map(Some);
     }
 
     // Directory branch.
@@ -263,11 +334,7 @@ async fn resolve_spec(
         }));
     }
 
-    let manifest = match safe_read_package_json_from_dir(&spec.fetch_spec) {
-        Ok(Some(manifest)) => manifest,
-        Ok(None) => synthesize_fallback_manifest(&spec, opts, path_shaped_specifier)?,
-        Err(err) => return Err(handle_manifest_read_failure(err, &spec)),
-    };
+    let manifest = directory_manifest(ctx.filesystem_policy, &spec, opts, path_shaped_specifier)?;
 
     Ok(Some(LocalResolveResult {
         id: spec.id.clone(),
@@ -280,195 +347,106 @@ async fn resolve_spec(
     }))
 }
 
-async fn resolve_file_spec(
-    spec: &LocalPackageSpec,
-    opts: &LocalResolverOptions,
-    integrity_target: IntegrityTarget,
-) -> Result<LocalResolveResult, ResolveLocalError> {
-    match resolve_local_tarball(spec, integrity_target).await {
-        Ok(result) => Ok(result),
-        Err(ResolveLocalError::LinkedPkgDirNotFound { .. })
-            if opts.update == LocalResolverUpdate::Off
-                && opts.current_pkg
-                    .as_ref()
-                    .is_some_and(|current| {
-                        matches!(
-                            &current.resolution,
-                            LockfileResolution::Tarball(tarball)
-                                if tarball.integrity.is_some()
-                                    && (tarball.tarball == spec.id.as_str()
-                                        || current.id.as_str() == spec.id.as_str()),
-                        )
-                    }) =>
-        {
-            let current = opts.current_pkg.as_ref().unwrap();
-            Ok(LocalResolveResult {
-                id: spec.id.clone(),
-                manifest: current.manifest.as_ref().map(Arc::clone),
-                normalized_bare_specifier: Some(spec.normalized_bare_specifier.clone()),
-                resolution: current.resolution.clone(),
-                resolved_via: spec.resolved_via,
-            })
-        }
-        Err(err) => Err(err),
-    }
-}
-
-/// Resolve a `file:` specifier that names a tarball.
-async fn resolve_local_tarball(
-    spec: &LocalPackageSpec,
-    integrity_target: IntegrityTarget,
-) -> Result<LocalResolveResult, ResolveLocalError> {
-    // A missing tarball file raises the same `ERR_PNPM_LINKED_PKG_DIR_NOT_FOUND`
-    // code the directory branch uses for a missing `file:` target, so both
-    // kinds of missing `file:` target share one error code.
-    let LocalTarballMetadata {
-        integrity,
-        manifest,
-        has_manifest_entry,
-    } = match read_local_tarball_metadata(&spec.fetch_spec, integrity_target.into()).await {
-        Ok(metadata) => metadata,
-        Err(err) if is_missing_tarball(&err) => {
-            return Err(ResolveLocalError::LinkedPkgDirNotFound {
-                path: spec.fetch_spec.display().to_string(),
-            });
-        }
-        Err(err) => return Err(ResolveLocalError::ReadTarball(err)),
-    };
-    if has_manifest_entry {
-        check_bundled_package_name(manifest.as_ref(), &spec.normalized_bare_specifier)?;
-    }
-    Ok(LocalResolveResult {
-        id: spec.id.clone(),
-        manifest: manifest.map(std::sync::Arc::new),
-        normalized_bare_specifier: Some(spec.normalized_bare_specifier.clone()),
-        resolution: LockfileResolution::Tarball(TarballResolution {
-            tarball: spec.id.as_str().to_string(),
-            integrity: Some(integrity),
-            revision: None,
-            git_hosted: None,
-            path: None,
-        }),
-        resolved_via: spec.resolved_via,
-    })
-}
-
-/// The bundled name prefixes the dep path and names the package's
-/// `node_modules` directory, so it has to be present and valid before it
-/// reaches either. An archive that ships no manifest at all is a different
-/// shape and stays tolerated by the caller.
-fn check_bundled_package_name(
-    manifest: Option<&serde_json::Value>,
-    specifier: &str,
-) -> Result<(), ResolveLocalError> {
-    let Some(name) = bundled_package_name(manifest) else {
-        return Err(ResolveLocalError::MissingPackageName { specifier: specifier.to_string() });
-    };
-    if is_valid_old_npm_package_name(name) {
-        return Ok(());
-    }
-    Err(ResolveLocalError::InvalidPackageName {
-        specifier: specifier.to_string(),
-        name: name.to_string(),
-    })
-}
-
-/// Decide the fall-back when `package.json` is missing. For `file:`
-/// specs (copy-shaped) this throws `ERR_PNPM_LINKED_PKG_DIR_NOT_FOUND` when the
-/// directory itself doesn't exist; for `link:` with a missing
-/// `package.json` it warns and substitutes a manifest with the
-/// directory basename and no version: the version is unknown, so ranged
-/// `packageExtensions` and overrides selectors must not match it
-/// (<https://github.com/pnpm/pnpm/issues/15007>). The dependency resolver
-/// stamps the `0.0.0` identity default after the manifest hooks have run.
-/// A missing directory whose `path_shaped_specifier` opens with a protocol
-/// fails with `ERR_PNPM_UNSUPPORTED_PROTOCOL` instead, so the protocol is
-/// checked only after resolution has already failed.
-fn synthesize_fallback_manifest(
+/// The manifest [`local_directory_manifest`] describes the directory of `spec`
+/// with, else its name alone, once [`ensure_directory`] accepts the directory.
+fn directory_manifest(
+    filesystem_policy: LocalFilesystemPolicy,
     spec: &LocalPackageSpec,
     opts: &LocalResolverOptions,
     path_shaped_specifier: Option<&str>,
 ) -> Result<serde_json::Value, ResolveLocalError> {
-    let metadata = std::fs::metadata(&spec.fetch_spec);
-    if matches!(&metadata, Err(err) if pnpm_fs::is_not_found(err)) {
-        if let Some(err) = path_shaped_specifier.and_then(UnsupportedProtocolError::detect) {
-            return Err(ResolveLocalError::UnsupportedProtocol(err));
-        }
-        if spec.id.as_str().starts_with("file:") {
-            return Err(ResolveLocalError::LinkedPkgDirNotFound {
-                path: spec.fetch_spec.display().to_string(),
-            });
-        }
-        // Warn via `tracing::warn!` until pacquet's reporter grows a
-        // generic `pnpm:logger` channel.
-        let prefix = opts.project_dir.display();
-        let fetch_spec = spec.fetch_spec.display();
-        tracing::warn!(
-            target: "pacquet::resolving-local-resolver",
-            prefix = %prefix,
-            "Installing a dependency from a non-existent directory: {fetch_spec}",
-        );
-    } else if let Ok(metadata) = metadata
-        && !metadata.is_dir()
-    {
-        // The path exists but isn't a directory (e.g. a `.tgz` that
-        // slipped past tarball-shape detection because the spec used
-        // the `link:` scheme). On Windows `read(<file>/package.json)`
-        // returns `NotFound` rather than `NotADirectory`, so this
-        // explicit check surfaces `ERR_PNPM_NOT_PACKAGE_DIRECTORY` on every
-        // platform.
-        return Err(ResolveLocalError::NotPackageDirectory {
-            path: spec.fetch_spec.display().to_string(),
-        });
+    let usage = if spec.id.as_str().starts_with("file:") {
+        LocalDirectoryUse::Copied
+    } else {
+        LocalDirectoryUse::Linked
+    };
+    ensure_directory(spec, usage, opts, path_shaped_specifier)?;
+    let directory = LocalDirectory {
+        dir: &spec.fetch_spec,
+        usage,
+        workspace_root: workspace_root(opts),
+        project_manifest: &|dir| opts.workspace_projects.as_deref()?.manifest_at(dir),
+        publishing_project_search: filesystem_policy.publishing_project_search(),
+    };
+    match local_directory_manifest(&directory) {
+        Ok(Some(manifest)) => Ok(manifest),
+        Ok(None) => Ok(directory_name_manifest(&spec.fetch_spec)),
+        Err(err) => Err(handle_manifest_read_failure(err, spec)),
     }
-    if let Some(manifest) =
-        find_parent_publish_manifest(&spec.fetch_spec).map_err(ResolveLocalError::ReadManifest)?
-    {
-        return Ok(manifest);
-    }
-    let name = spec.fetch_spec
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    Ok(serde_json::json!({ "name": name }))
 }
 
-/// Map a [`PackageManifestError`] from
-/// [`safe_read_package_json_from_dir`] into the resolver's error
-/// surface.
+/// A path that is not a directory fails with
+/// `ERR_PNPM_NOT_PACKAGE_DIRECTORY`. [`missing_directory`] decides a path that
+/// does not exist.
+fn ensure_directory(
+    spec: &LocalPackageSpec,
+    usage: LocalDirectoryUse,
+    opts: &LocalResolverOptions,
+    path_shaped_specifier: Option<&str>,
+) -> Result<(), ResolveLocalError> {
+    match std::fs::metadata(&spec.fetch_spec) {
+        Err(err) if pnpm_fs::is_not_found(&err) => {
+            missing_directory(spec, usage, opts, path_shaped_specifier)
+        }
+        // On Windows `read(<file>/package.json)` returns `NotFound` rather
+        // than `NotADirectory`, so a path that is a file (a `.tgz` behind
+        // the `link:` scheme, say) is rejected here on every platform.
+        Ok(metadata) if !metadata.is_dir() => Err(ResolveLocalError::NotPackageDirectory {
+            path: spec.fetch_spec.display().to_string(),
+        }),
+        Ok(_) | Err(_) => Ok(()),
+    }
+}
+
+/// A missing directory fails a `file:` spec with
+/// `ERR_PNPM_LINKED_PKG_DIR_NOT_FOUND`, even when its publishing project could
+/// describe it, and only warns for a `link:` one. A missing directory whose
+/// `path_shaped_specifier` opens with a protocol fails with
+/// `ERR_PNPM_UNSUPPORTED_PROTOCOL` instead, so the protocol is checked only
+/// after resolution has already failed.
+fn missing_directory(
+    spec: &LocalPackageSpec,
+    usage: LocalDirectoryUse,
+    opts: &LocalResolverOptions,
+    path_shaped_specifier: Option<&str>,
+) -> Result<(), ResolveLocalError> {
+    if let Some(err) = path_shaped_specifier.and_then(UnsupportedProtocolError::detect) {
+        return Err(ResolveLocalError::UnsupportedProtocol(err));
+    }
+    match usage {
+        LocalDirectoryUse::Copied => Err(ResolveLocalError::LinkedPkgDirNotFound {
+            path: spec.fetch_spec.display().to_string(),
+        }),
+        LocalDirectoryUse::Linked => {
+            // Warn via `tracing::warn!` until pacquet's reporter grows a
+            // generic `pnpm:logger` channel.
+            let prefix = opts.project_dir.display();
+            let fetch_spec = spec.fetch_spec.display();
+            tracing::warn!(
+                target: "pacquet::resolving-local-resolver",
+                prefix = %prefix,
+                "Installing a dependency from a non-existent directory: {fetch_spec}",
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Map a [`PackageManifestError`] from [`local_directory_manifest`] into the
+/// resolver's error surface.
 fn handle_manifest_read_failure(
     err: PackageManifestError,
     spec: &LocalPackageSpec,
 ) -> ResolveLocalError {
-    if let PackageManifestError::Read { source: io_err, .. } = &err {
-        match io_err.kind() {
-            std::io::ErrorKind::NotADirectory => {
-                return ResolveLocalError::NotPackageDirectory {
-                    path: spec.fetch_spec.display().to_string(),
-                };
-            }
-            std::io::ErrorKind::NotFound => {
-                // ENOENT normally synthesizes the placeholder manifest,
-                // but that path is reached via `Ok(None)` from
-                // `safe_read_package_json_from_dir` hitting
-                // `synthesize_fallback_manifest` first. Reaching this
-                // arm therefore means a directory was renamed mid-read;
-                // treat it as a hard failure rather than racing back
-                // into the fall-back path.
-            }
-            _ => {}
-        }
+    if let PackageManifestError::Read { source, .. } = &err
+        && source.kind() == std::io::ErrorKind::NotADirectory
+    {
+        return ResolveLocalError::NotPackageDirectory {
+            path: spec.fetch_spec.display().to_string(),
+        };
     }
     ResolveLocalError::ReadManifest(err)
 }
 
-fn bundled_package_name(manifest: Option<&serde_json::Value>) -> Option<&str> {
-    manifest?
-        .get("name")?
-        .as_str()
-        .filter(|name| !name.is_empty())
-}
-
-fn is_missing_tarball(err: &TarballError) -> bool {
-    matches!(err, TarballError::ReadLocalTarball { source, .. } if source.kind() == std::io::ErrorKind::NotFound)
-}
+mod filesystem_policy;
+mod tarball;

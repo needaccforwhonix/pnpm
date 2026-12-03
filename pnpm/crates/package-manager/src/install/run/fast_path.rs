@@ -1,7 +1,14 @@
 use super::super::{
-    Host, InstallError, LogEvent, LogLevel, OptimisticRepeatInstallCheck,
-    OptimisticRepeatInstallDecision, PnpmLog, Reporter, SummaryLog, UpdateSeedPolicy,
-    gvs_build_marker_present, gvs_build_markers_may_require_recovery,
+    Host,
+    InstallError,
+    LogEvent,
+    LogLevel,
+    OptimisticRepeatInstallCheck,
+    OptimisticRepeatInstallDecision,
+    PnpmLog,
+    Reporter,
+    SummaryLog,
+    UpdateSeedPolicy,
     unapproved_recorded_ignored_builds,
 };
 use crate::install_state::RepeatInstallCheck;
@@ -14,12 +21,7 @@ use std::path::Path;
 /// wait nothing else reports.
 pub(super) fn lock_store(config: &Config) -> Result<StoreOperationLock, InstallError> {
     let _span = tracing::debug_span!(target: "pacquet::install", "lock_store").entered();
-    if config.frozen_store {
-        config.store_dir.lock_for_frozen_use()
-    } else {
-        config.store_dir.lock_for_use()
-    }
-    .map_err(InstallError::StoreLock)
+    config.lock_store_for_use().map_err(InstallError::StoreLock)
 }
 
 /// Everything the optimistic repeat-install short-circuit consults.
@@ -34,7 +36,6 @@ pub(super) struct UpToDateCheck<'a> {
     /// not registered in the store.
     pub(super) resolve_only: bool,
     pub(super) disable_optimistic_repeat_install: bool,
-    pub(super) effective_node_version: Option<&'a str>,
 }
 /// Whether nothing has changed since the previous successful install
 /// (settings, workspace structure, manifest mtimes), so the whole pipeline can
@@ -44,7 +45,7 @@ pub(super) struct UpToDateCheck<'a> {
 ///
 /// Only a full `pacquet install` may short-circuit. `add` and `remove` mutate
 /// the manifest in memory and persist it after this run returns, so the
-/// on-disk mtimes the check reads still describe the pre-mutation project —
+/// on-disk mtimes the check reads still describe the pre-mutation project,
 /// without this gate a fresh workspace state would read as "nothing changed →
 /// already up to date" and the mutation would never be resolved or
 /// materialized. `pacquet update` is excluded through its seed policy: a
@@ -110,8 +111,7 @@ pub(super) enum RepeatInstallVerdict {
 }
 /// Whether the recorded build state lets the fast path stand.
 ///
-/// A build marker lives in the shared slot, outside every project-state input
-/// the repeat check reads. And `strictDepBuilds` stays enforced across reruns:
+/// `strictDepBuilds` stays enforced across reruns:
 /// an install that already recorded unapproved ignored builds must keep
 /// failing until they are approved, not exit 0 via the fast path. An
 /// `allowBuilds` change that newly permits one is already caught by
@@ -124,49 +124,25 @@ pub(super) enum RepeatInstallVerdict {
 pub(super) fn build_state_allows_short_circuit(
     check: &UpToDateCheck<'_>,
 ) -> Result<bool, InstallError> {
-    if gvs_build_markers_complete(
-        check.workspace.config,
-        check.workspace.lockfile,
-        check.workspace.workspace_root,
-        check.effective_node_version,
-    )
-    .is_err()
-    {
-        return Ok(false);
-    }
     check_strict_dep_builds_for_fast_path(check.workspace.config)
 }
 
-/// `Err` names what stops the fast path: a build marker the full install has
-/// to recover, or a wanted lockfile it cannot read to look for one.
-pub(crate) fn gvs_build_markers_complete(
-    config: &Config,
-    lockfile: pnpm_lockfile::MaybeLazyLockfile<'_>,
-    lockfile_root: &Path,
-    effective_node_version: Option<&str>,
-) -> Result<(), &'static str> {
-    if !gvs_build_markers_may_require_recovery(config) {
-        return Ok(());
-    }
-    let wanted = lockfile
-        .get()
-        .ok()
-        .flatten()
-        .ok_or(
-            "the wanted lockfile cannot be read to look for global virtual store build markers",
-        )?;
-    if gvs_build_marker_present(wanted, config, lockfile_root, effective_node_version) {
-        return Err("a global virtual store build marker needs recovery");
-    }
-    Ok(())
-}
-
-/// Whether `strictDepBuilds` allows the fast path to stand.
+/// Whether the builds `.modules.yaml` records allow the fast path to stand:
+/// `strictDepBuilds` finds no unapproved build, and no build an
+/// `--ignore-scripts` install withheld is waiting in a global virtual store.
+/// A global virtual store keeps a withheld build's package in the slot of
+/// the unbuilt package, so only the full install moves the project to the
+/// slot of the built one.
 pub(crate) fn check_strict_dep_builds_for_fast_path(config: &Config) -> Result<bool, InstallError> {
-    if !config.strict_dep_builds {
+    let runs_withheld_builds = config.enable_global_virtual_store && !config.ignore_scripts;
+    if !config.strict_dep_builds && !runs_withheld_builds {
         return Ok(true);
     }
     match pnpm_modules_yaml::read_modules_layout::<Host>(&config.modules_dir) {
+        Ok(Some(modules)) if runs_withheld_builds && !modules.pending_builds.is_empty() => {
+            Ok(false)
+        }
+        Ok(Some(_)) if !config.strict_dep_builds => Ok(true),
         Ok(Some(modules)) => match unapproved_recorded_ignored_builds(&modules, config) {
             Ok(Some(package_names)) => Err(InstallError::IgnoredBuilds { package_names }),
             Ok(None) => Ok(true),
@@ -214,7 +190,12 @@ pub(super) fn report_already_up_to_date<Reporter: self::Reporter>(
         message: "Already up to date".to_string(),
         prefix: prefix.clone(),
     }));
-    Reporter::emit(&LogEvent::Summary(SummaryLog { level: LogLevel::Debug, prefix }));
+    Reporter::emit(&LogEvent::Summary(SummaryLog {
+        level: LogLevel::Debug,
+        prefix,
+        new_projects: None,
+        project_names: None,
+    }));
     super::InstallRunOutcome::AlreadyUpToDate
 }
 
@@ -223,34 +204,29 @@ pub(super) fn report_already_up_to_date<Reporter: self::Reporter>(
 /// fast paths call it before they short-circuit, so a project installed
 /// unregistered still gets an entry. Store prune walks the workspace's
 /// `node_modules` to find every installed package, so one entry per
-/// workspace is enough. A frozen store is read-only, but a global virtual
-/// store install still registers, best-effort, because prune removes the
-/// slots of an unregistered project.
+/// workspace is enough.
 ///
-/// Best-effort: a registry write failure shouldn't fail the install, so it is
-/// surfaced as `tracing::warn!` instead. Loaded installs register the
-/// directory holding their store manifest, which prune reads, and require
-/// durable registration because their blobs have no project hardlinks to
-/// protect them.
-/// A frozen store is externally managed and must not receive registry writes.
+/// Store prune removes every global virtual store slot that no registered
+/// project links to, so a global virtual store install fails when it cannot
+/// register, see [`register_global_virtual_store_user`]. A hoisted install
+/// writes no slots, so it registers like one without the global virtual store. Into a frozen store,
+/// which is externally managed and may be read-only, it only logs the
+/// failure. Other installs register best-effort and log a failure, because
+/// hard links keep their store files. Loaded installs register the directory
+/// holding their store manifest, which prune reads, and require durable
+/// registration because their blobs have no project hardlinks to protect them.
 pub(crate) fn register_workspace_in_store(
     config: &Config,
     workspace_root: &Path,
 ) -> Result<(), InstallError> {
-    if config.frozen_store && config.node_linker == pnpm_config::NodeLinker::Loaded {
-        return Ok(());
-    }
     if config.node_linker == pnpm_config::NodeLinker::Loaded {
-        let loader_dir = config.store_loader_dir(workspace_root);
-        std::fs::create_dir_all(&loader_dir)
-            .map_err(|error| InstallError::CreateStoreLoaderDir {
-                dir: loader_dir.clone(),
-                error,
-            })?;
-        return pnpm_store_dir::register_loaded_project(&config.store_dir, &loader_dir)
-            .map_err(InstallError::RegisterLoadedProject);
+        return register_loaded_install(config, workspace_root);
     }
-    if config.frozen_store && !config.enable_global_virtual_store {
+    if config.enable_global_virtual_store && config.node_linker != pnpm_config::NodeLinker::Hoisted
+    {
+        return register_global_virtual_store_install(config, workspace_root);
+    }
+    if config.frozen_store {
         return Ok(());
     }
     // Create the store root before calling `register_project` so its
@@ -274,6 +250,57 @@ pub(crate) fn register_workspace_in_store(
         );
     }
     Ok(())
+}
+
+fn register_loaded_install(config: &Config, workspace_root: &Path) -> Result<(), InstallError> {
+    if config.frozen_store {
+        return Ok(());
+    }
+    let loader_dir = config.store_loader_dir(workspace_root);
+    std::fs::create_dir_all(&loader_dir)
+        .map_err(|error| InstallError::CreateStoreLoaderDir { dir: loader_dir.clone(), error })?;
+    pnpm_store_dir::register_loaded_project(&config.store_dir, &loader_dir)
+        .map_err(InstallError::RegisterProject)
+}
+
+fn register_global_virtual_store_install(
+    config: &Config,
+    workspace_root: &Path,
+) -> Result<(), InstallError> {
+    let registered = register_global_virtual_store_user(config, workspace_root);
+    if !config.frozen_store {
+        return registered;
+    }
+    if let Err(error) = registered {
+        tracing::warn!(
+            target: "pacquet::install",
+            ?error,
+            "Failed to register workspace root in the frozen store's project registry; install continues",
+        );
+    }
+    Ok(())
+}
+
+/// Register `workspace_root`, even when the store is inside it, which prune's
+/// walk skips. Register a modules directory other than
+/// `<workspace_root>/node_modules` too: prune's walk of the workspace misses
+/// one outside it or under a hidden directory, and no setting may record it.
+fn register_global_virtual_store_user(
+    config: &Config,
+    workspace_root: &Path,
+) -> Result<(), InstallError> {
+    pnpm_store_dir::register_loaded_project(&config.store_dir, workspace_root)
+        .map_err(InstallError::RegisterProject)?;
+    if config.modules_dir == workspace_root.join("node_modules") {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&config.modules_dir)
+        .map_err(|error| InstallError::CreateModulesDirForRegistry {
+            dir: config.modules_dir.clone(),
+            error,
+        })?;
+    pnpm_store_dir::register_loaded_project(&config.store_dir, &config.modules_dir)
+        .map_err(InstallError::RegisterProject)
 }
 
 impl super::RunExecution<'_> {

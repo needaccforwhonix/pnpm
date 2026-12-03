@@ -1,10 +1,26 @@
-use crate::{ParsePkgNameSuffixError, ParsePkgVerPeerError, PkgName, PkgNameVerPeer, PkgVerPeer};
-use derive_more::{Display, Error};
-use serde::{Deserialize, Serialize};
+use crate::{
+    ParsePkgNameSuffixError,
+    ParsePkgVerPeerError,
+    PkgName,
+    PkgNameVerPeer,
+    PkgVerPeer,
+    VersionPart,
+};
+use derive_more::{
+    Display,
+    Error,
+};
+use serde::{
+    Deserialize,
+    Serialize,
+};
 use std::{
     borrow::Cow,
     collections::HashMap,
-    fmt::{self, Display},
+    fmt::{
+        self,
+        Display,
+    },
     str::FromStr,
 };
 
@@ -35,7 +51,7 @@ pub struct ResolvedDependencySpec {
 ///   shape when a `catalog:` (or other) specifier resolves to an alias.
 /// - A `link:<path>` value, meaning the dependency is a workspace
 ///   sibling at `<path>` relative to the importer's `rootDir`. The
-///   workspace project is not duplicated in the virtual store — pnpm
+///   workspace project is not duplicated in the virtual store, pnpm
 ///   creates a direct symlink to the sibling's directory.
 /// - A `file:<path>` value (with an optional `(peer@suffix)` tail),
 ///   meaning the dependency is an injected workspace package (or
@@ -67,7 +83,7 @@ pub enum ImporterDepVersion {
 
     /// `link:<path>` value; resolves to a workspace sibling. The path
     /// is stored verbatim from the lockfile (relative to the
-    /// importer's `rootDir`, or absolute) — interpreting it is the
+    /// importer's `rootDir`, or absolute), interpreting it is the
     /// installer's job, not this layer's.
     Link(String),
 
@@ -81,13 +97,33 @@ pub enum ImporterDepVersion {
 }
 
 impl ImporterDepVersion {
+    /// Whether this dependency is recorded as a local path, including an aliased
+    /// `<name>@file:` reference. The recorded reference decides it: a specifier
+    /// such as `repo.tgz` can also be a dist-tag.
+    #[must_use]
+    pub fn is_local_to_importer(&self) -> bool {
+        self.is_file() || self.as_link_target().is_some() || self.as_alias().is_some_and(|alias| {
+            matches!(alias.suffix.version(), VersionPart::NonSemver(reference) if reference.starts_with("link:"))
+        })
+    }
+
+    /// Version stored in a catalog snapshot, independent of importer-relative
+    /// link paths and peer suffixes.
+    #[must_use]
+    pub fn catalog_version(&self, specifier: &str) -> String {
+        self.ver_peer()
+            .map(PkgVerPeer::version)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| specifier.to_string())
+    }
+
     /// `Some(ver)` when this dependency resolves through the virtual
     /// store under the importer-map key (no alias rename); `None`
     /// otherwise. Mirrors upstream's `if (depPath.startsWith('link:'))`
     /// checks at the install layer.
     ///
     /// Use [`Self::resolved_key`] when you need a snapshot key that's
-    /// also correct for [`Self::Alias`] entries — `as_regular` returns
+    /// also correct for [`Self::Alias`] entries, `as_regular` returns
     /// `None` for aliases, so callers that only handle the regular
     /// branch would silently drop aliased deps.
     #[must_use]
@@ -124,6 +160,16 @@ impl ImporterDepVersion {
             | ImporterDepVersion::Alias(_)
             | ImporterDepVersion::File(_) => None,
             ImporterDepVersion::Link(target) => Some(target.as_str()),
+        }
+    }
+
+    /// Whether this version resolves to a `file:` package, including through an alias.
+    #[must_use]
+    pub fn is_file(&self) -> bool {
+        match self {
+            Self::File(_) => true,
+            Self::Alias(key) => matches!(key.suffix.version(), VersionPart::File(_)),
+            Self::Regular(_) | Self::Link(_) => false,
         }
     }
 
@@ -164,6 +210,25 @@ impl ImporterDepVersion {
         }
     }
 
+    /// The registry package this dependency resolves to: the alias's
+    /// target for [`Self::Alias`], `importer_key` for [`Self::Regular`].
+    /// `None` for `link:` / `file:` siblings, and for a version that is no
+    /// registry version, such as a tarball or Git URL.
+    #[must_use]
+    pub fn registry_package<'a>(&'a self, importer_key: &'a PkgName) -> Option<&'a PkgName> {
+        match self {
+            ImporterDepVersion::Regular(ver) => ver
+                .version()
+                .is_registry()
+                .then_some(importer_key),
+            ImporterDepVersion::Alias(alias) => alias.suffix
+                .version()
+                .is_registry()
+                .then_some(&alias.name),
+            ImporterDepVersion::Link(_) | ImporterDepVersion::File(_) => None,
+        }
+    }
+
     /// The version-with-peer portion of this dependency, or `None` for
     /// `link:` / `file:` siblings. For [`Self::Alias`] this returns the
     /// alias's suffix, matching the version present in the snapshot
@@ -200,7 +265,7 @@ pub enum ParseImporterDepVersionError {
 /// rather than a bare semver-with-peer. Mirrors upstream's
 /// `refToRelative` (`deps/path/src/index.ts` at
 /// `pnpm/pnpm@8a80235c7b`, lines 96-110): an `@` before any `(` or `:`
-/// — or a leading `@` — means the reference is a full dep-path with
+/// (or a leading `@`) means the reference is a full dep-path with
 /// the name encoded in front. The shared helper inside
 /// [`crate::SnapshotDepRef`] does the same check; the duplicated copy
 /// here keeps the two parsers self-contained.
@@ -224,7 +289,7 @@ impl FromStr for ImporterDepVersion {
     type Err = ParseImporterDepVersionError;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         // The `link:` discriminator is upstream's
-        // own — pnpm itself looks for the literal `link:` prefix at
+        // own, pnpm itself looks for the literal `link:` prefix at
         // install time (see `installDepsResolve` / `lockfileToDepGraph`).
         if let Some(target) = value.strip_prefix("link:") {
             return Ok(ImporterDepVersion::Link(target.to_string()));

@@ -7,31 +7,66 @@
 //! that replaces the git source. Cargo then resolves the pinned revision
 //! without a fetch of its own.
 
-use super::{add_cargo_checksum, slot_is_complete};
+use super::{
+    CreatedSlots,
+    add_cargo_checksum,
+    slot_is_complete,
+};
 use cargo_lock::package::GitReference;
-use futures_util::{StreamExt, stream};
-use manifest::{Checkout, CheckoutPackage, entry_file_type, read_directory};
-use miette::{IntoDiagnostic, Result, WrapErr};
+use futures_util::{
+    StreamExt,
+    stream,
+};
+use manifest::{
+    Checkout,
+    CheckoutPackage,
+    entry_file_type,
+    read_directory,
+};
+use miette::{
+    IntoDiagnostic,
+    Result,
+    WrapErr,
+};
+#[cfg(unix)]
+use pipe_trait::Pipe as _;
 use pnpm_config::PackageImportMethod;
-use pnpm_deps_restorer::{ImportIndexedDirOpts, import_indexed_dir};
+use pnpm_deps_restorer::{
+    ImportIndexedDirOpts,
+    import_indexed_dir,
+};
 use pnpm_git_fetcher::{
-    CheckoutOptions, SUPPORTED_GIT_PROTOCOLS, checkout_commit, checkout_submodules,
+    CheckoutOptions,
+    SUPPORTED_GIT_PROTOCOLS,
+    checkout_commit,
+    checkout_submodules,
 };
 use pnpm_network::redact_and_sanitize;
 use pnpm_reporter::Reporter;
 use pnpm_store_dir::StoreDir;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    fs, io,
-    path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicU8},
+    collections::{
+        BTreeMap,
+        BTreeSet,
+        HashMap,
+    },
+    fs,
+    io,
+    path::{
+        Path,
+        PathBuf,
+    },
+    sync::{
+        Arc,
+        atomic::AtomicU8,
+    },
 };
 
 /// Directory the vendored git packages are linked into, relative to the
 /// Cargo workspace root. Registry crates keep their own directory: a git
 /// package and a registry crate of the same name and version are distinct
 /// packages, and one directory source cannot hold both.
-pub(crate) const GIT_SOURCE_DIRECTORY: [&str; 3] = [".pnpm", "crates", "git"];
+pub(crate) const GIT_SOURCE_DIRECTORY: [&str; 3] = pnpm_store_dir::CARGO_GIT_LINK_DIR;
 /// Name of the Cargo directory source every replaced git source points at.
 pub(crate) const GIT_SOURCE_NAME: &str = "pnpm-git";
 /// The dependency kinds a manifest can declare, each of them inheritable.
@@ -41,7 +76,7 @@ const EXCLUDED_DIRECTORIES: [&str; 2] = [".git", "target"];
 /// A git repository at one revision, as `Cargo.lock` spells it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct GitSource {
-    /// The source identifier without the commit fragment — `git+<url>`
+    /// The source identifier without the commit fragment, `git+<url>`
     /// followed by the `rev`, `tag` or `branch` query the manifest asked
     /// for. Cargo reads it back as a source-replacement key.
     id: String,
@@ -69,6 +104,7 @@ pub(crate) struct VendorOptions {
     pub(crate) logged_methods: Arc<AtomicU8>,
     pub(crate) concurrency: usize,
     pub(crate) offline: bool,
+    pub(crate) created_slots: CreatedSlots,
 }
 
 impl GitSource {
@@ -137,9 +173,9 @@ impl GitPackage {
     /// The commit identifies the source tree the package was vendored from,
     /// so it takes the place the registry checksum holds in
     /// [`super::LockedCrate::store_slot`].
-    fn store_slot(&self, store_root: &Path) -> PathBuf {
-        store_root
-            .join("crates")
+    fn store_slot(&self, store_dir: &StoreDir) -> PathBuf {
+        store_dir
+            .crates()
             .join(&self.name)
             .join(&self.version)
             .join(format!("git-submodules-v1-{}", self.source.commit))
@@ -159,6 +195,7 @@ pub(crate) async fn vendor<Reporter: self::Reporter + 'static>(
         logged_methods,
         concurrency,
         offline,
+        created_slots,
     } = options;
     let sources = group_git_packages(packages);
     let mut vendored = stream::iter(sources)
@@ -177,6 +214,7 @@ pub(crate) async fn vendor<Reporter: self::Reporter + 'static>(
                         package_import_method,
                         logged_methods: &logged_methods,
                         offline,
+                        created_slots,
                     })
                 })
                 .await
@@ -202,6 +240,7 @@ struct VendorSourceOptions<'a> {
     package_import_method: PackageImportMethod,
     logged_methods: &'a AtomicU8,
     offline: bool,
+    created_slots: CreatedSlots,
 }
 
 fn vendor_source<Reporter: self::Reporter>(
@@ -210,7 +249,7 @@ fn vendor_source<Reporter: self::Reporter>(
     let mut linked = Vec::with_capacity(options.packages.len());
     let mut missing = Vec::new();
     for package in options.packages {
-        let slot = package.store_slot(options.store_dir.root());
+        let slot = package.store_slot(options.store_dir);
         if slot_is_complete(&slot, None) {
             linked.push((package.link_name(), slot));
         } else {
@@ -220,6 +259,7 @@ fn vendor_source<Reporter: self::Reporter>(
     if missing.is_empty() {
         return Ok(linked);
     }
+    options.created_slots.record_missing(missing.iter().map(|(_, slot)| slot.clone()));
     let repository = redact_and_sanitize(&options.source.url);
     let checkout = checkout_source(options)?;
     let checked_out = Checkout::read(checkout.path())?;
@@ -275,7 +315,8 @@ fn import_package(
         nested: package_dirs
             .iter()
             .copied()
-            .filter(|dir| *dir != package.dir && dir.starts_with(&package.dir))
+            .filter(|dir| *dir != package.dir)
+            .filter(|dir| dir.starts_with(&package.dir))
             .collect(),
         manifest: &package.manifest,
     };
@@ -396,9 +437,10 @@ fn entry_kind(root: &Path, entry: &fs::DirEntry) -> Result<Option<EntryKind>> {
 
 #[cfg(unix)]
 fn is_executable(metadata: &fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    pnpm_fs::file_mode::is_executable(metadata.permissions().mode())
+    metadata
+        .permissions()
+        .pipe_ref(pnpm_fs::FileMode::from_permissions)
+        .pipe(pnpm_fs::file_mode::is_executable)
 }
 
 #[cfg(not(unix))]

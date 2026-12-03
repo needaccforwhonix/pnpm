@@ -1,9 +1,19 @@
 use reqwest::StatusCode;
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Map, Value};
+use serde::{
+    Deserialize,
+    de::DeserializeOwned,
+};
+use serde_json::{
+    Map,
+    Value,
+};
 
 use super::{
-    FetchOutcome, RegistryError, Result, UNPRIORITIZED, UPSTREAM_DISCOVERY_BODY_LIMIT, Upstream,
+    FetchOutcome,
+    RegistryError,
+    Result,
+    UPSTREAM_DISCOVERY_BODY_LIMIT,
+    Upstream,
     read_limited_body,
 };
 
@@ -35,9 +45,7 @@ impl Upstream {
     ) -> Result<FetchOutcome<Payload>> {
         self.ensure_available()?;
         let url = format!("{}{path_and_query}", self.base.trim_end_matches('/'));
-        let client =
-            self.http.client.acquire_for_url_without_redirects_with_priority(&url, UNPRIORITIZED)
-                .await;
+        let client = self.acquire_without_redirects(&url).await?;
         let request = client
             .get(&url)
             .timeout(self.http.timeout)

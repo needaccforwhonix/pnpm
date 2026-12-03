@@ -3,9 +3,15 @@
 //! exercises the full request/response shape upstream callers depend
 //! on (`manifest`, `requires_build`, `files_map` keys).
 
-use pnpm_directory_fetcher::{CopyFiles, DirectoryFetcher};
+use pnpm_directory_fetcher::{
+    CopyFiles,
+    DirectoryFetcher,
+};
 use pretty_assertions::assert_eq;
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::Path,
+};
 use tempfile::tempdir;
 
 fn touch(root: &Path, rel: &str, body: &str) {
@@ -97,7 +103,7 @@ fn run_flags_requires_build_when_binding_gyp_present() {
 fn run_returns_none_manifest_for_bit_workspace_directory_without_package_json() {
     // `safe_read_package_json_from_dir` returns `Ok(None)` when no
     // manifest variant exists (the `ENOENT` case). The fetcher must
-    // surface that as `manifest: None` rather than erroring — the
+    // surface that as `manifest: None` rather than erroring, the
     // Bit-workspace shape, where a directory has no `package.json`.
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -151,6 +157,36 @@ fn run_in_package_files_mode_honors_files_field() {
 }
 
 #[test]
+fn run_reads_the_files_field_and_scripts_of_a_yaml_or_json5_manifest() {
+    let manifests = [
+        (
+            "package.json5",
+            "{name: 'x', version: '0.0.0', files: ['dist'], scripts: {postinstall: 'node x.js'}}",
+        ),
+        (
+            "package.yaml",
+            "name: x\nversion: 0.0.0\nfiles:\n  - dist\nscripts:\n  postinstall: node x.js\n",
+        ),
+    ];
+    for (basename, contents) in manifests {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        touch(root, basename, contents);
+        touch(root, "dist/index.js", "");
+        touch(root, "src/index.ts", "");
+
+        let out = fetcher_for(root).run().unwrap();
+
+        let mut rels: Vec<_> = out.files_map.keys().cloned().collect();
+        rels.sort();
+        assert_eq!(rels, vec!["dist/index.js".to_string(), basename.into()]);
+        let manifest = out.manifest.expect("manifest read");
+        assert_eq!(manifest.get("name").and_then(|name| name.as_str()), Some("x"));
+        assert!(out.requires_build, "{basename} declares an install script");
+    }
+}
+
+#[test]
 fn copy_files_follows_deploy_all_files() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -159,7 +195,7 @@ fn copy_files_follows_deploy_all_files() {
     touch(root, "tsconfig.json", "");
     let listed = |deploy_all_files| {
         let mut rels: Vec<_> = CopyFiles::from_deploy_all_files(deploy_all_files)
-            .fetcher(root)
+            .fetcher(root.to_path_buf())
             .run()
             .unwrap()
             .files_map

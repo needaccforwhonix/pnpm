@@ -6,31 +6,60 @@
 //! preinstall, which is skipped because the engine is installed with scripts
 //! disabled), and the caller links the bins + hash symlink.
 
+pub(crate) use engine_config::{
+    build_engine_base_config,
+    shared_engine_slot_config,
+};
 pub(crate) use native_binary::link_exe_platform_binary;
 pub(super) use native_binary::{
-    exe_platform_pkg_dir_name, exe_platform_pkg_dir_name_next, native_target_name,
+    exe_platform_pkg_dir_name,
+    exe_platform_pkg_dir_name_next,
+    native_target_name,
 };
 
 use super::SelfUpdateError;
 use crate::{
-    State, cli_args::add::add_package, executable_link::replace_executable, process::Command,
+    State,
+    cli_args::add::add_package,
+    process::Command,
 };
-use miette::{Context, IntoDiagnostic};
+use miette::{
+    Context,
+    IntoDiagnostic,
+};
 
-use pnpm_cmd_shim::{Host as CmdShimHost, get_bins_from_package_manifest};
-use pnpm_config::{Config, NodeLinker, PackageManagerBootstrap};
-use pnpm_global::{
-    GlobalPackageInfo, clean_orphaned_install_dirs, create_install_dir, scan_global_packages,
+use pnpm_cmd_shim::{
+    Host as CmdShimHost,
+    get_bins_from_package_manifest,
+    replace_executable,
 };
-use pnpm_graph_hasher::{format_global_virtual_store_path, host_arch, host_libc, host_platform};
+use pnpm_config::Config;
+use pnpm_global::{
+    GlobalPackageInfo,
+    clean_orphaned_install_dirs,
+    create_install_dir,
+    scan_global_packages,
+};
+use pnpm_graph_hasher::{
+    format_global_virtual_store_path,
+    host_arch,
+    host_libc,
+    host_platform,
+};
 use pnpm_package_is_installable::SupportedArchitectures;
-use pnpm_package_manifest::{DependencyGroup, parse_manifest};
+use pnpm_package_manifest::{
+    DependencyGroup,
+    parse_manifest,
+};
 use pnpm_registry::RangeSpecStyle;
 use pnpm_reporter::Reporter;
 use serde_json::Value;
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::{
+        Path,
+        PathBuf,
+    },
 };
 
 /// From v12 the unscoped `pnpm` package is itself the native engine
@@ -93,7 +122,7 @@ pub(super) async fn install_pnpm<Reporter: self::Reporter + 'static>(
     Ok(InstallPnpmResult { install_dir, package_name, already_existed: false })
 }
 
-/// Fail unless the engine installed at `install_dir` can execute — a release can
+/// Fail unless the engine installed at `install_dir` can execute, a release can
 /// install cleanly and still not run, when its wrapper kept the placeholder bin
 /// of a platform package that shipped without a native.
 pub(super) fn assert_pnpm_runs(
@@ -161,7 +190,8 @@ fn engine_failure(
     let stderr = stderr.trim();
     let code = output.status
         .code()
-        .map_or_else(|| "a signal".to_string(), |code| format!("code {code}"));
+        .map(|code| format!("code {code}"))
+        .unwrap_or_else(|| "a signal".to_string());
     Ok(Some(if stderr.is_empty() {
         format!("it exited with {code}")
     } else {
@@ -169,6 +199,13 @@ fn engine_failure(
     }))
 }
 
+#[cfg_attr(
+    dylint_lib = "perfectionist",
+    expect(
+        perfectionist::needless_borrowed_parameters,
+        reason = "The version is copied only for a broken install, and the callers hold a borrowed version on the passing path."
+    )
+)]
 fn reject_broken_install(
     reason: Option<String>,
     executable: &Path,
@@ -266,7 +303,7 @@ fn reuse_global_engine(
 /// install does, since Node.js may be gone or the slot damaged since it was
 /// installed.
 ///
-/// The relink is best-effort *on the reuse decision only* — it does not
+/// The relink is best-effort *on the reuse decision only*; it does not
 /// weaken any check. [`link_exe_platform_binary`]'s wrapper-containment
 /// guard still runs and still refuses to link when the wrapper resolves
 /// outside `install_dir`; on refusal it links nothing. This helper
@@ -296,7 +333,7 @@ fn reuse_cached_engine(install_dir: &Path, package: PnpmPackageToInstall, versio
 /// Whether `version` can be installed at all. False for versions whose
 /// `@pnpm/exe` shipped platform packages with no binary, so it cannot run.
 /// Matched by version, not package: the pin is shared but the wrapper is not,
-/// so a developer on the JS `pnpm` — which does run at these versions — would
+/// so a developer on the JS `pnpm` (which does run at these versions) would
 /// otherwise pin one and break every teammate on `@pnpm/exe`.
 ///
 /// For callers that pick a version rather than being handed one, and so can
@@ -379,8 +416,8 @@ fn version_gte(version: &node_semver::Version, minimum: (u64, u64, u64)) -> bool
 /// prompt.
 ///
 /// `shared_engine_packages` selects the layout. `Some(packages)` installs
-/// into the shared global virtual store (`<store>/links/...`) — the layout
-/// engine provisioning reuses across invocations — with those packages
+/// into the shared global virtual store (`<store>/links/...`) (the layout
+/// engine provisioning reuses across invocations) with those packages
 /// marked buildable so the `ENGINE_NAME` is folded into their GVS hash and
 /// each platform resolves to its own slot instead of colliding. `None`
 /// keeps the engine self-contained inside `install_dir` (the `self-update`
@@ -395,7 +432,7 @@ pub(crate) async fn run_install<Reporter: self::Reporter + 'static>(
     supported_architectures: Option<SupportedArchitectures>,
     shared_engine_packages: Option<&[&str]>,
 ) -> miette::Result<()> {
-    let cfg = build_engine_install_config(
+    let cfg = engine_config::build_engine_install_config(
         base_config,
         install_dir,
         supported_architectures,
@@ -419,52 +456,6 @@ pub(crate) async fn run_install<Reporter: self::Reporter + 'static>(
 
 #[cfg(test)]
 mod tests;
-
-fn build_engine_install_config(
-    base_config: &Config,
-    install_dir: &Path,
-    supported_architectures: Option<SupportedArchitectures>,
-    shared_engine_packages: Option<&[&str]>,
-) -> Config {
-    let mut cfg = base_config.clone();
-    apply_package_manager_bootstrap(&mut cfg, &base_config.package_manager_bootstrap);
-    cfg.modules_dir = install_dir.join("node_modules");
-    cfg.install_state_dir = install_dir.join("node_modules").join(".pnpm");
-    cfg.enable_global_virtual_store = shared_engine_packages.is_some();
-    cfg.lockfile = true;
-    cfg.workspace_dir = Some(install_dir.to_path_buf());
-    cfg.supported_architectures = supported_architectures;
-    cfg.ignore_scripts = true;
-    cfg.dangerously_allow_all_builds = false;
-    cfg.strict_dep_builds = false;
-    cfg.allow_builds.clear();
-    cfg.disable_agent_skills();
-    if let Some(packages) = shared_engine_packages {
-        cfg.global_virtual_store_dir = base_config.store_dir.links();
-        for name in packages {
-            cfg.allow_builds.insert((*name).to_string(), true);
-        }
-    }
-    cfg.overrides = None;
-    cfg.package_extensions = None;
-    cfg.catalogs = None;
-    cfg.patched_dependencies = None;
-    cfg.node_linker = NodeLinker::Isolated;
-    cfg
-}
-
-/// Apply the trusted package-manager bootstrap registry/network/auth onto
-/// `cfg`, so the engine install can't be redirected by repo-controlled
-/// project settings. Mirrors the routing in
-/// [`crate::config_deps`]'s `for_package_manager` context.
-fn apply_package_manager_bootstrap(cfg: &mut Config, bootstrap: &PackageManagerBootstrap) {
-    cfg.registry.clone_from(&bootstrap.registry);
-    cfg.registries_by_scope.clone_from(&bootstrap.registries);
-    cfg.proxy.clone_from(&bootstrap.proxy);
-    cfg.tls.clone_from(&bootstrap.tls);
-    cfg.tls_by_uri.clone_from(&bootstrap.tls_by_uri);
-    cfg.auth_headers = std::sync::Arc::clone(&bootstrap.auth_headers);
-}
 
 pub(crate) fn package_dir(install_dir: &Path, package_name: &str) -> PathBuf {
     let mut package_dir = install_dir.join("node_modules");
@@ -491,4 +482,5 @@ fn finalize_engine_install(
     }
 }
 
+mod engine_config;
 mod native_binary;

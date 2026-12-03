@@ -1,18 +1,27 @@
 use crate::_utils::{
-    append_workspace_yaml_key, bravo_dep_mature_up_to_1_0_1_minimum_release_age,
-    set_ignore_dependencies, set_minimum_release_age,
+    append_workspace_yaml_key,
+    bravo_dep_mature_up_to_1_0_1_minimum_release_age,
+    set_ignore_dependencies,
+    set_minimum_release_age,
 };
 use assert_cmd::prelude::*;
 use command_extra::CommandExtra;
-use pnpm_testing_utils::{
-    bin::{AddMockedRegistry, CommandTempCwd},
+use pnpm_testing_utils_registry::{
+    bin::{
+        AddMockedRegistry,
+        CommandTempCwd,
+    },
     command_env::CommandTestExt,
 };
 use std::{
     ffi::OsStr,
-    fs, io,
+    fs,
+    io,
     path::Path,
-    process::{Command, Stdio},
+    process::{
+        Command,
+        Stdio,
+    },
 };
 use tempfile::TempDir;
 
@@ -20,10 +29,17 @@ const DEP: &str = "@pnpm.e2e/dep-of-pkg-with-1-dep";
 const FOO: &str = "@pnpm.e2e/foo";
 const DEPRECATED: &str = "@pnpm.e2e/deprecated";
 const BRAVO_DEP: &str = "@pnpm.e2e/bravo-dep";
+const HAS_PRERELEASE: &str = "@pnpm.e2e/has-prerelease";
 
 fn setup() -> (TempDir, std::path::PathBuf, AddMockedRegistry) {
     let CommandTempCwd { root, workspace, npmrc_info, .. } =
         CommandTempCwd::init().add_mocked_registry();
+    (root, workspace, npmrc_info)
+}
+
+fn setup_with_own_registry_storage() -> (TempDir, std::path::PathBuf, AddMockedRegistry) {
+    let CommandTempCwd { root, workspace, npmrc_info, .. } =
+        CommandTempCwd::init().add_mocked_registry_with_own_storage();
     (root, workspace, npmrc_info)
 }
 
@@ -163,6 +179,29 @@ fn outdated_json_format() {
     assert_eq!(entry["current"], "100.1.0");
     assert_eq!(entry["latest"], "101.0.0");
     assert_eq!(entry["dependencyType"], "dependencies");
+
+    drop((root, anchor));
+}
+
+#[test]
+fn outdated_follows_the_dist_tag_on_the_installed_prerelease_channel() {
+    let (root, workspace, anchor) = setup_with_own_registry_storage();
+
+    write_manifest(&workspace, &format!(r#"{{ "{HAS_PRERELEASE}": "3.0.0-rc.0" }}"#));
+    pacquet(&workspace, ["install"]).assert().success();
+    anchor.set_dist_tag(HAS_PRERELEASE, "2.0.0", "latest");
+    anchor.set_dist_tag(HAS_PRERELEASE, "3.0.0-rc.1", "next");
+
+    let output = pacquet(&workspace, ["outdated", "--format", "json"])
+        .output()
+        .expect("run pacquet outdated");
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let value: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("outdated --format json should emit valid JSON");
+    let entry = &value[HAS_PRERELEASE];
+    assert_eq!(entry["current"], "3.0.0-rc.0");
+    assert_eq!(entry["latest"], "3.0.0-rc.1");
 
     drop((root, anchor));
 }
@@ -508,14 +547,16 @@ fn outdated_recursive_aggregates_workspace_dependents() {
     assert!(
         dependents[0]["location"]
             .as_str()
-            .is_some_and(|path| Path::new(path).ends_with(Path::new("packages").join("app-a"))),
+            .map(Path::new)
+            .is_some_and(|value| value.ends_with(Path::new("packages").join("app-a"))),
         "unexpected app-a location: {}",
         dependents[0]["location"],
     );
     assert!(
         dependents[1]["location"]
             .as_str()
-            .is_some_and(|path| Path::new(path).ends_with(Path::new("packages").join("app-b"))),
+            .map(Path::new)
+            .is_some_and(|value| value.ends_with(Path::new("packages").join("app-b"))),
         "unexpected app-b location: {}",
         dependents[1]["location"],
     );
@@ -624,7 +665,7 @@ fn outdated_recursive_reads_dedicated_project_lockfiles() {
 }
 
 /// A dependency-free manifest is reported as up to date (exit 0) even
-/// when there is no lockfile — the no-lockfile error only fires for a
+/// when there is no lockfile, the no-lockfile error only fires for a
 /// manifest that actually declares dependencies. Ports pnpm's "should
 /// return empty when there is no lockfile and no dependencies".
 #[test]

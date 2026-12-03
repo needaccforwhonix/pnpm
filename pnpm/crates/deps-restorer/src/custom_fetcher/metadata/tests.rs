@@ -1,14 +1,25 @@
-use super::{CustomFetchOutcome, CustomFetcherSession, LockfileResolution};
+use super::{
+    CustomFetchOutcome,
+    CustomFetcherSession,
+    LockfileResolution,
+};
 use pnpm_tarball::{
-    ArchiveFetchOptions, ArchiveStoreContext, ArchiveStoreProjection, IngestTarballToStore,
-    RetryOpts, TarballPackage,
+    ArchiveFetchOptions,
+    ArchiveStoreContext,
+    ArchiveStoreProjection,
+    IngestTarballToStore,
+    RetryOpts,
+    TarballPackage,
 };
 use serde_json::Value;
 use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{
+            AtomicUsize,
+            Ordering,
+        },
     },
 };
 
@@ -76,7 +87,7 @@ fn ingest<'a>(
             id,
         },
         store: ArchiveStoreContext {
-            dir: &config.store_dir,
+            dir: std::borrow::Cow::Borrowed(&config.store_dir),
             index: None,
             index_writer: None,
             verify_integrity: config.verify_store_integrity,
@@ -101,7 +112,7 @@ fn ingest<'a>(
 #[tokio::test]
 async fn resolve_time_custom_fetch_is_reused_by_the_install_pass() {
     let dir = tempfile::tempdir().unwrap();
-    let body = pnpm_testing_utils::fixtures::minimal_tarball("foo", "1.0.0");
+    let body = pnpm_testing_utils_registry::fixtures::minimal_tarball("foo", "1.0.0");
     let tarball_path = dir.path().join("foo.tgz");
     std::fs::write(&tarball_path, &body).unwrap();
     let integrity = ssri::Integrity::from(&body).to_string();

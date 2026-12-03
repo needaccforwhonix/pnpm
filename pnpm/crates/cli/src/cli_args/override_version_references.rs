@@ -1,11 +1,14 @@
-//! The `$dep-name` self-reference syntax in `overrides` — a value that
-//! copies the specifier the root manifest declares for that dependency —
+//! The `$dep-name` self-reference syntax in `overrides` (a value that
+//! copies the specifier the root manifest declares for that dependency)
 //! is deprecated in favor of catalogs. pnpm still honors it, and warns
 //! once per command about every selector still using it.
 
 use pnpm_config::Config;
-use pnpm_reporter::{GlobalLog, LogEvent, LogLevel};
-use serde_json::Value;
+use pnpm_reporter::{
+    GlobalLog,
+    LogEvent,
+    LogLevel,
+};
 
 /// Warn about the `overrides` selectors whose configured value is a
 /// `$dep-name` reference.
@@ -14,7 +17,9 @@ use serde_json::Value;
 /// the raw ones are read back from [`Config::explicit_settings`], the
 /// record of what each config source set.
 pub(crate) fn warn_deprecated_override_version_references(config: &Config, emit: fn(&LogEvent)) {
-    let Some(overrides) = config.explicit_settings.get("overrides").and_then(Value::as_object)
+    let Some(overrides) = config.explicit_settings
+        .get("overrides")
+        .and_then(|value| pnpm_workspace::map_settings::package_map(value, "rules"))
     else {
         return;
     };

@@ -1,4 +1,12 @@
-use super::{Config, HostNoHome, LoadWorkspaceYamlError, TrustPolicy, assert_eq, fs, tempdir};
+use super::{
+    Config,
+    HostNoHome,
+    LoadWorkspaceYamlError,
+    TrustPolicy,
+    assert_eq,
+    fs,
+    tempdir,
+};
 use std::path::Path;
 
 fn write(dir: &Path, files: &[(&str, &str)]) {
@@ -205,4 +213,50 @@ fn self_update_ignores_boot_config() {
     let config =
         Config::new().current_for_self_update::<HostNoHome>(tmp.path()).expect("config loads");
     assert_eq!(config.for_boot().minimum_release_age, Config::default().minimum_release_age);
+}
+
+#[test]
+fn the_workspace_declares_the_overrides_it_or_a_local_file_sets() {
+    let root = load(&[("pnpm-workspace.yaml", "overrides:\n  foo: 1.0.0\n")]).expect("loads");
+    assert!(root.declares_override("foo"));
+    let included = load(&[
+        ("pnpm-workspace.yaml", "include:\n  ./overrides.yaml: [overrides]\n"),
+        ("overrides.yaml", "overrides:\n  foo: 1.0.0\n"),
+    ])
+    .expect("loads");
+    assert!(included.declares_override("foo"));
+}
+
+#[test]
+fn the_workspace_does_not_declare_the_overrides_of_a_config_dependency() {
+    let root = "configDependencies:\n  policy: 1.0.0\ninclude:\n  policy: [overrides]\n";
+    let config = load_with_policy(root, "overrides:\n  foo: 1.0.0\n", &[]);
+    assert_eq!(
+        config.overrides
+            .as_ref()
+            .and_then(|overrides| overrides.get("foo"))
+            .map(String::as_str),
+        Some("1.0.0"),
+    );
+    assert!(!config.declares_override("foo"));
+}
+
+#[test]
+fn only_workspace_owned_permissions_are_candidates_for_unused_warnings() {
+    let config = load_with_policy(
+        "configDependencies:\n  policy: 1.0.0\ninclude:\n  policy: [permissions]\n",
+        "permissions:\n  example-shared:\n    skills: true\n",
+        &[],
+    );
+    assert!(config.allow_skills.contains_key("example-shared"));
+    assert!(config.workspace_permission_selectors.is_empty());
+    let config = load(&[
+        ("pnpm-workspace.yaml", "include:\n  ./local.yaml: [allowBuilds]\n"),
+        ("local.yaml", "allowBuilds:\n  example-local: false\n"),
+    ])
+    .expect("local file loads");
+    assert_eq!(
+        config.workspace_permission_selectors.into_iter().collect::<Vec<_>>(),
+        ["example-local"],
+    );
 }

@@ -1,17 +1,32 @@
 use super::{
-    attachments::{AttachmentKind, PreparedAttachment, TarballStorage, write_attachment_slot},
+    attachments::{
+        AttachmentKind,
+        PreparedAttachment,
+        TarballStorage,
+        write_attachment_slots,
+    },
     manifest::record_publisher,
 };
 use base64::Engine;
 use pnpr_config::HostedStoreConfig;
-use pnpr_package_name::{CanonicalPackageName, Ecosystem};
+use pnpr_package_name::{
+    CanonicalPackageName,
+    Ecosystem,
+};
 use pnpr_policy::Identity;
 use pnpr_storage::{
     Storage,
-    publish::{AttachmentPayload, PendingAttachment},
+    publish::{
+        AttachmentPayload,
+        PendingAttachment,
+    },
 };
 use serde_json::json;
-use std::{io::Write, sync::Arc, time::Duration};
+use std::{
+    io::Write,
+    sync::Arc,
+    time::Duration,
+};
 
 #[test]
 fn publisher_attribution_comes_only_from_an_authenticated_identity() {
@@ -35,7 +50,7 @@ async fn a_published_tarball_hashes_its_tar_under_a_decode_permit() {
         &HostedStoreConfig::Fs,
         temp.path().join("store"),
         temp.path().join("cache"),
-        &pnpr_config::MetadataBackend::Sqlite(temp.path().join("metadata.sqlite")),
+        &pnpr_config::DatabaseBackend::Sqlite(temp.path().join("metadata.sqlite")),
     )
     .unwrap();
     let name = CanonicalPackageName::parse("pkg", Ecosystem::Npm).unwrap();
@@ -56,18 +71,22 @@ async fn a_published_tarball_hashes_its_tar_under_a_decode_permit() {
         version: "1.0.0".to_string(),
         dist: json!({ "integrity": sha512(&tgz).to_string() }),
         kind: AttachmentKind::Tarball,
-        variant_tag: None,
     };
     let decodes = Arc::new(tokio::sync::Semaphore::new(0));
-    let write =
-        write_attachment_slot((&storage, None), &name, prepared, TarballStorage::Tgz, &decodes);
+    let write = write_attachment_slots(
+        (&storage, None),
+        &name,
+        vec![prepared],
+        TarballStorage::Tgz,
+        &decodes,
+    );
     tokio::pin!(write);
 
     let waited = tokio::time::timeout(Duration::from_millis(200), &mut write).await;
     assert!(waited.is_err(), "the write must wait for a decode permit");
     decodes.add_permits(1);
-    let (_slot, published) = write.await.unwrap();
-    assert!(published.is_some());
+    let written = write.await.unwrap();
+    assert_eq!(written.tars.len(), 1);
     let integrities = storage.read_tar_integrities(&name).await.unwrap();
     assert_eq!(
         integrities
@@ -130,7 +149,8 @@ fn a_response_carries_a_bounded_size_of_notices() {
         .headers()
         .get_all("npm-notice")
         .iter()
-        .map(|value| value.to_str().unwrap())
+        .map(reqwest::header::HeaderValue::to_str)
+        .map(Result::unwrap)
         .collect();
     // Nine 200-byte notices fit beside the summary, which counts the rest.
     assert_eq!(sent.len(), 10);
@@ -143,20 +163,6 @@ fn a_response_carries_a_bounded_size_of_notices() {
     assert!(total <= 2048, "{total}");
     let longest_summary = format!("{} more versions were accepted with a notice", usize::MAX);
     assert!(longest_summary.len() <= 64);
-}
-
-#[test]
-fn a_tilde_in_the_package_name_does_not_make_a_variant_attachment() {
-    let name = CanonicalPackageName::parse("a~b", Ecosystem::Npm).unwrap();
-    assert!(super::variants::parse_variant_attachment(&name, "a~b-1.0.0.tgz").is_none());
-    let (blob, version, label) =
-        super::variants::parse_variant_attachment(&name, "a~b-1.0.0~musl.tgz")
-            .expect("a variant attachment")
-            .expect("a valid label");
-    assert_eq!(
-        (blob.as_str(), version.as_str(), label.as_str()),
-        ("a~b-1.0.0~musl.tgz", "1.0.0", "musl"),
-    );
 }
 
 #[test]
@@ -177,7 +183,7 @@ fn semver_validation_is_strict() {
         "=1.0.0",
         "1.0.0-01",
         "1.0.0-0000000000000000000018446744073709551616",
-        "1.0.0-\u{141}",
+        "1.0.0-Ł",
         " 1.0.0",
         "1.0",
         "1.0.0+",
@@ -188,6 +194,10 @@ fn semver_validation_is_strict() {
     }
 }
 
+mod claims;
+
 mod fence;
 
 mod names;
+
+mod owners;

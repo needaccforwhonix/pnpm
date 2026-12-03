@@ -11,11 +11,12 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+pnpm-ffi-fs = { workspace = true }
 pnpm-catalogs-types = { workspace = true }
+pnpm-env-replace = { workspace = true }
 pnpm-fs = { workspace = true }
 pnpm-local-spec = { workspace = true }
 pnpm-package-manifest = { workspace = true }
-pnpm-workspace-projects-graph = { workspace = true }
 
 cap-primitives = { workspace = true }
 derive_more = { workspace = true }
@@ -43,6 +44,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+command-extra = { workspace = true }
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 

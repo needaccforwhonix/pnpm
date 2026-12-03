@@ -1,5 +1,9 @@
 use super::{
-    TempDir, WORKSPACE_MANIFEST_FILENAME, fs, run_config_dep, run_ignore_ghsas,
+    TempDir,
+    WORKSPACE_MANIFEST_FILENAME,
+    fs,
+    run_config_dep,
+    run_ignore_ghsas,
     run_patched_deps_path,
 };
 
@@ -54,7 +58,10 @@ fn config_dependency_preserves_other_keys_and_comments() {
 
 #[test]
 fn config_dependency_noop_when_unchanged_returns_false() {
-    use crate::{edit, model::Manifest};
+    use crate::{
+        edit,
+        model::Manifest,
+    };
 
     let original = "configDependencies:\n  '@pnpm.e2e/foo': 1.0.0\n";
 
@@ -153,4 +160,48 @@ fn setting_a_field_after_deleting_the_last_one_keeps_a_single_blank_line() {
     }
 
     assert_eq!(fs::read_to_string(&path).expect("file kept"), with_field);
+}
+
+#[test]
+fn catalog_alias_edits_update_nested_options_and_clear_shadowed_values() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join(WORKSPACE_MANIFEST_FILENAME);
+    for catalog in ["{ entries: {}, mode: strict }", "\n  entries: {}\n  mode: strict"] {
+        fs::write(&path, format!("catalogMode: prefer\ncatalog: {catalog}\n")).unwrap();
+        for (alias, option, value) in
+            [("catalogMode", "mode", "manual"), ("saveCatalogName", "defaultSaveTarget", "tools")]
+        {
+            crate::update_workspace_setting(dir.path(), alias, &serde_json::json!(value)).unwrap();
+            let read = || {
+                serde_saphyr::from_str::<serde_json::Value>(&fs::read_to_string(&path).unwrap())
+                    .unwrap()
+            };
+            assert_eq!(read()["catalog"][option], value);
+            assert!(read().get(alias).is_none());
+            crate::update_workspace_setting(dir.path(), alias, &serde_json::Value::Null).unwrap();
+            assert!(read()["catalog"].get(option).is_none());
+            assert_eq!(read()["catalog"]["entries"], serde_json::json!({}));
+        }
+    }
+}
+
+#[test]
+fn updates_and_removes_the_first_setting_without_losing_the_bom() {
+    let updated = crate::edit_manifest_field(
+        Some("\u{feff}nodeVersion: \"22.0.0\"\npackages: []\n"),
+        "nodeVersion",
+        &serde_json::json!("24.0.0"),
+    )
+    .expect("update the first setting");
+    let crate::ManifestEdit::Write(updated) = updated else {
+        panic!("expected updated manifest");
+    };
+    assert!(updated.starts_with('\u{feff}'), "{updated:?}");
+    let data: serde_json::Value = serde_saphyr::from_str(&updated).expect("parse updated manifest");
+    assert_eq!(data, serde_json::json!({"nodeVersion": "24.0.0", "packages": []}));
+    assert_eq!(
+        crate::edit_manifest_field(Some(&updated), "nodeVersion", &serde_json::Value::Null)
+            .expect("remove the setting"),
+        crate::ManifestEdit::Write("\u{feff}packages: []\n".to_string()),
+    );
 }

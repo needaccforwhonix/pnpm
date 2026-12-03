@@ -1,3 +1,5 @@
+#![cfg_attr(dylint_lib = "perfectionist", feature(register_tool))]
+#![cfg_attr(dylint_lib = "perfectionist", register_tool(perfectionist))]
 // `plan_add`'s install future carries the engine's whole resolve-and-fetch
 // graph; proving it `Send` walks deeper than rustc's default limit.
 #![recursion_limit = "256"]
@@ -8,15 +10,39 @@ extern crate pnpm_which as which;
 pub(crate) use pnpm_process as process;
 pub(crate) use pnpm_process::asynchronous as async_process;
 
-pub use add::{AddOptions, plan_add, writable_project};
-pub use discovery::{Discovery, PythonProject, discover};
+pub use add::{
+    AddOptions,
+    plan_add,
+    plan_remove,
+    writable_project,
+};
+pub use discovery::{
+    Discovery,
+    PythonProject,
+    discover,
+};
 pub use manifest::DependencySelection;
 pub use outdated::{
-    DeclaredPythonDep, PythonDependencyGroup, declared_dependencies, locked_versions,
-    lockfile_dir_for, project_name, resolve_target_version,
+    DeclaredPythonDep,
+    LockedPythonPackages,
+    PythonDependencyGroup,
+    PythonIndexCache,
+    TargetPyproject,
+    declared_dependencies,
+    inspect_target_pyproject,
+    lockfile_dir_for,
+    project_name,
+    resolve_target_version,
 };
-pub use pep508_rs::PackageName;
-pub use update::{UpdateOptions, plan_update};
+pub use pep508_rs::{
+    PackageName,
+    VersionOrUrl,
+};
+pub use store_keys::locked_archive_store_index_keys;
+pub use update::{
+    UpdateOptions,
+    plan_update,
+};
 pub use workspace::members::in_declared_workspace;
 
 mod add;
@@ -37,25 +63,65 @@ mod resolutions;
 mod resolver;
 mod settings;
 mod sources;
+mod store_keys;
 mod targets;
 mod update;
 mod workspace;
 
-use environment::{Generation, LockfileInputs, PythonPrepare, Shared, publish_link};
+use environment::{
+    Generation,
+    LockfileInputs,
+    PythonPrepare,
+    Shared,
+    publish_link,
+};
 use generation::EnvironmentProject;
 use host::Interpreter;
-use interpreter::{Interpreters, Mismatch};
-use miette::{IntoDiagnostic, Result, WrapErr, bail};
-use pnpm_pnpr_client::{PYPI_ECOSYSTEM, PnprClient, PypiResolveOptions};
-use pnpm_python_resolver::{Inputs, Lockfile};
-use pnpm_reporter::{GlobalLog, LogEvent, LogLevel, Reporter};
-use pnpm_store_dir::{StoreIndex, StoreIndexWriter};
+use interpreter::{
+    Interpreters,
+    Mismatch,
+};
+use miette::{
+    IntoDiagnostic,
+    Result,
+    WrapErr,
+    bail,
+};
+use pnpm_pnpr_client::{
+    PYPI_ECOSYSTEM,
+    PnprClient,
+    PypiResolveOptions,
+};
+use pnpm_python_resolver::{
+    Inputs,
+    Lockfile,
+};
+use pnpm_reporter::{
+    GlobalLog,
+    LogEvent,
+    LogLevel,
+    Reporter,
+};
+use pnpm_store_dir::{
+    StoreIndex,
+    StoreIndexWriter,
+};
 use registry::Registry;
-use settings::{Index, python_index};
+use settings::{
+    Index,
+    python_index,
+};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs, io,
-    path::{Path, PathBuf},
+    collections::{
+        BTreeMap,
+        BTreeSet,
+    },
+    fs,
+    io,
+    path::{
+        Path,
+        PathBuf,
+    },
     sync::Arc,
 };
 use targets::Environments;
@@ -78,6 +144,9 @@ struct Prepared {
     lock: String,
     environment: Option<Generation>,
     previous_environment: Option<Option<PathBuf>>,
+    /// Keeps a store prune from removing the generation before `.venv` links
+    /// to it. Set once every project is prepared.
+    store_lock: Option<Arc<pnpm_store_dir::StoreOperationLock>>,
 }
 
 /// Prepare the selected project manifests as one participant in an install plan.
@@ -93,10 +162,24 @@ pub fn plan<Reporter: self::Reporter + 'static>(
         .iter()
         .map(|membership| membership.root.join("pylock.toml"))
         .collect();
+    report_unmanaged_requirements::<Reporter>(&discovery.unmanaged);
     pnpm_install_coordinator::InstallTask::new(
         metadata,
         prepare::<Reporter>(context, discovery, false, selection, selected),
     )
+}
+
+fn report_unmanaged_requirements<Reporter: self::Reporter + 'static>(unmanaged: &[PathBuf]) {
+    for root in unmanaged {
+        let environment = root.join(".venv");
+        let message = format!(
+            "Skipping the Python requirements in {}: pnpm did not create {}. Remove that \
+             directory to let pnpm install them.",
+            root.display(),
+            environment.display(),
+        );
+        Reporter::emit(&LogEvent::Global(GlobalLog { level: LogLevel::Warn, message }));
+    }
 }
 
 /// Say which of the platforms this install prepares for pnpm cannot
@@ -144,6 +227,9 @@ async fn prepare<Reporter: self::Reporter + 'static>(
     let Discovery { roots, workspace, .. } = discovery;
     let index = python_index(config)?;
     config.store_dir.init().into_diagnostic()?;
+    let store_lock = Arc::new(
+        config.lock_store_for_use().wrap_err("lock the store while installing Python projects")?,
+    );
     let store_index = StoreIndex::shared_for(&config.store_dir, config.frozen_store);
     let (writer, writer_task) = StoreIndexWriter::spawn_for(
         &config.store_dir,
@@ -165,7 +251,34 @@ async fn prepare<Reporter: self::Reporter + 'static>(
         .wrap_err("join Python artifact store index writer")?
         .into_diagnostic()
         .wrap_err("flush Python artifact store index")?;
-    result
+    let mut prepared = result?;
+    register_in_store(&context, &prepared);
+    for project in &mut prepared {
+        project.store_lock = Some(Arc::clone(&store_lock));
+    }
+    Ok(prepared)
+}
+
+/// Register the root of every environment as a user of the store, so a
+/// store prune keeps the archives its `pylock.toml` pins.
+fn register_in_store(context: &InstallOptions, prepared: &[Prepared]) {
+    let config = context.config;
+    if config.frozen_store {
+        return;
+    }
+    for project in prepared.iter().filter(|project| project.environment.is_some()) {
+        // Unlike an npm project, one whose store is inside it is registered
+        // too: its `RECORD` files have no hard link to keep them.
+        if let Err(error) =
+            pnpm_store_dir::register_loaded_project(&config.store_dir, &project.root)
+        {
+            tracing::warn!(
+                target: "pnpm::python",
+                ?error,
+                "Failed to register a Python project in the store project registry; install continues",
+            );
+        }
+    }
 }
 
 impl PythonPrepare<'_> {
@@ -182,12 +295,11 @@ impl PythonPrepare<'_> {
         let (mut registry, mut inputs) = self.configured_registry(&requirements.all, &rules)?;
         inputs.set_members(recorded_members);
         workspace::offer(&mut registry.resolution.packages, &local);
-        let lock_path = root.join("pylock.toml");
         let lock = self.project_lock::<Reporter>(
             &mut registry,
             LockfileInputs {
                 existing: None,
-                lock_path: &lock_path,
+                lock_path: &root.join("pylock.toml"),
                 requirements: &requirements.all,
                 inputs,
                 requires_python: projects::requires_python_of(&members)?,
@@ -212,6 +324,7 @@ impl PythonPrepare<'_> {
             lock: toml::to_string_pretty(&lock).into_diagnostic()?,
             environment,
             previous_environment: None,
+            store_lock: None,
         })
     }
 
@@ -238,7 +351,7 @@ impl PythonPrepare<'_> {
             interpreter: self.interpreter,
             resolution: registry::Resolution::new(self.interpreter.target.clone()),
             store: pnpm_tarball::ArchiveStoreContext {
-                dir: &self.context.config.store_dir,
+                dir: std::borrow::Cow::Borrowed(&self.context.config.store_dir),
                 index: self.store.index.clone(),
                 index_writer: Some(Arc::clone(self.store.writer)),
                 verify_integrity: self.context.config.verify_store_integrity,

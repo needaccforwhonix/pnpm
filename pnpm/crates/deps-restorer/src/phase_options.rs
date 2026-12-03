@@ -1,13 +1,37 @@
-use crate::{AllowBuildPolicy, CasPathsByPkgId, PackageBins, PackageManifests, VirtualStoreLayout};
+use crate::{
+    AllowBuildPolicy,
+    CasPathsByPkgId,
+    PackageBins,
+    PackageManifests,
+    VirtualStoreLayout,
+};
 use pnpm_cmd_shim::LinkBinsOptions;
 use pnpm_config::Config;
-use pnpm_lockfile::{Lockfile, PackageKey, PackageMetadata, ProjectSnapshot, SnapshotEntry};
-use pnpm_package_manifest::{DependencyGroup, PackageManifest};
+use pnpm_lockfile::{
+    Lockfile,
+    PackageKey,
+    PackageMetadata,
+    ProjectSnapshot,
+    SnapshotEntry,
+};
+use pnpm_package_manifest::{
+    DependencyGroup,
+    PackageManifest,
+};
 use pnpm_store_dir::StoreIndexWriter;
 use std::{
-    collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicU8},
+    collections::{
+        HashMap,
+        HashSet,
+    },
+    path::{
+        Path,
+        PathBuf,
+    },
+    sync::{
+        Arc,
+        atomic::AtomicU8,
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -15,10 +39,6 @@ pub struct LinkProjects<'a> {
     pub manifests: &'a [(PathBuf, &'a PackageManifest)],
     pub package_map_manifests: &'a [(PathBuf, &'a PackageManifest)],
     pub dependency_groups: &'a [DependencyGroup],
-    /// Anchor for each importer's `node_modules`. The frozen path uses
-    /// `workspace_root`; the fresh path uses `Config::modules_dir_anchor`,
-    /// because its tests relocate `modules_dir` away from the manifest.
-    pub symlink_root: &'a Path,
     /// Importer ids allowed to live outside the lockfile dir (Bit's
     /// capsule installs).
     pub trusted_importer_ids: &'a std::collections::HashSet<String>,
@@ -36,6 +56,7 @@ pub struct LinkLockfiles<'a> {
     /// Restricts per-slot bin linking to this install's materialized
     /// snapshots. `None` keeps rebuild's all-slot behavior.
     pub materialized_snapshots: Option<&'a [PackageKey]>,
+    pub selected_snapshots: Option<&'a [PackageKey]>,
     /// The lockfile the module-resolution sidecars describe. The frozen
     /// path filters to the current install first; the fresh path already
     /// holds a materialization closure.
@@ -46,11 +67,15 @@ pub struct LinkPackageData<'a> {
     pub package_manifests: &'a PackageManifests,
     pub package_bins: Option<&'a PackageBins>,
     /// Per-snapshot `requiresBuild` flags from the store-index prefetch,
-    /// gating the importer bin pass's use of `package_manifests` — see
-    /// [`crate::link_direct_dep_bins_prefetched`]. `None` when the
+    /// gating the importer bin pass's use of `package_manifests`; see
+    /// [`crate::BinCandidates::Prefetched`]. `None` when the
     /// caller has no prefetch (the fresh-lockfile installer).
     pub requires_build_by_snapshot: Option<&'a crate::RequiresBuildBySnapshot>,
     pub cas_paths_by_pkg_id: Option<CasPathsByPkgId>,
+    pub cas_paths_by_snapshot: Option<crate::CasPathsBySnapshot>,
+    /// See [`crate::ImporterDependencyGraph::latest_versions`]. `None` on
+    /// the frozen path.
+    pub latest_versions: Option<&'a crate::LatestVersions>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -68,8 +93,10 @@ pub struct PriorLinkState<'a> {
     /// `.modules.yaml`; lets the hoisted linker leave packages that are
     /// already in place alone. `None` on a first install.
     pub hoisted_locations: Option<&'a crate::HoistedLocations>,
-    /// See [`crate::PriorHoistedState::build_present_packages`].
-    pub build_present_packages: bool,
+    /// See [`crate::PriorMaterialization::rebuild`].
+    pub rebuild: Option<&'a crate::RebuildOptions>,
+    /// See [`crate::PriorHoistedState::present_builds`].
+    pub present_builds: PresentBuilds,
     /// See [`crate::PriorHoistedState::unbuilt_builds`].
     pub unbuilt_builds: &'a crate::UnbuiltBuilds,
     /// The snapshots the previous install's `.modules.yaml` recorded as
@@ -86,9 +113,10 @@ impl<'a> PriorLinkState<'a> {
             current_lockfile,
             hoisted_dependencies: self.hoisted_dependencies,
             current_hoisted_locations: self.hoisted_locations,
+            rebuild: self.rebuild,
             previously_skipped: self.previously_skipped,
             unbuilt_builds: self.unbuilt_builds,
-            build_present_packages: self.build_present_packages,
+            present_builds: self.present_builds,
         }
     }
 }
@@ -107,12 +135,6 @@ pub struct HoistedProjects<'a> {
     pub package_map_manifests: &'a [(PathBuf, &'a pnpm_package_manifest::PackageManifest)],
     /// Lockfile root the walker resolves hoisted directories against.
     pub walker_lockfile_dir: &'a Path,
-    /// Anchor for [`crate::SymlinkDirectDependencies`]'s per-importer
-    /// `node_modules` lookup. Equals `walker_lockfile_dir` on the
-    /// frozen path; the fresh path passes `Config::modules_dir_anchor`
-    /// so relocated `modules_dir` test configs land symlinks where the
-    /// rest of the install writes.
-    pub symlink_workspace_root: &'a Path,
 }
 
 #[derive(Clone, Copy)]
@@ -129,18 +151,40 @@ pub struct PriorHoistedState<'a> {
     /// so the walker can mark packages that are already on disk. `None`
     /// on a first install.
     pub current_hoisted_locations: Option<&'a crate::HoistedLocations>,
+    /// See [`crate::PriorMaterialization::rebuild`].
+    pub rebuild: Option<&'a crate::RebuildOptions>,
     /// See [`crate::PriorLinkState::previously_skipped`].
     pub previously_skipped: &'a crate::SkippedSnapshots,
     /// Packages the previous install's `.modules.yaml` recorded as not
     /// built. A present one among them still reaches the build phase.
     pub unbuilt_builds: &'a crate::UnbuiltBuilds,
-    /// `true` when every package's directory must reach the build
-    /// phase, present or not: the user asked for a rebuild
-    /// (`pnpm rebuild`, `approve-builds`), or `allowBuilds` changed since
-    /// the previous install, so a build it ignored may now run, or one it
-    /// ran must be judged again. Otherwise a present package is not
-    /// rebuilt, as pnpm marks an unfetched node `isBuilt`.
-    pub build_present_packages: bool,
+    pub present_builds: PresentBuilds,
+}
+
+/// What happens to the build of a package the previous install left in
+/// place.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PresentBuilds {
+    /// A present package is not rebuilt, as pnpm marks an unfetched node
+    /// `isBuilt`.
+    #[default]
+    Kept,
+    /// Every package's directory reaches the build phase, present or not:
+    /// the user asked for a rebuild (`pnpm rebuild`, `approve-builds`), or
+    /// `allowBuilds` changed since the previous install, so a build it
+    /// ignored may now run, or one it ran must be judged again.
+    Rebuilt,
+    /// As [`Self::Rebuilt`], and the hoisted linker first imports a present
+    /// package that builds again: `sideEffectsCache.key` changed, so its
+    /// directory holds the output of a build for another target.
+    Replaced,
+}
+
+impl PresentBuilds {
+    #[must_use]
+    pub fn reach_the_build_phase(self) -> bool {
+        self != PresentBuilds::Kept
+    }
 }
 
 pub struct HoistedLinkGraph<'a> {
@@ -153,12 +197,16 @@ pub struct HoistedLinkGraph<'a> {
     /// under `node_linker == Hoisted`. The linker imports files from
     /// these paths into the on-disk hoisted tree.
     pub cas_paths_by_pkg_id: Option<crate::CasPathsByPkgId>,
+    /// See [`crate::ImporterDependencyGraph::latest_versions`].
+    pub latest_versions: Option<&'a crate::LatestVersions>,
 }
 
 #[derive(Clone, Copy)]
 pub struct BuildPhaseGraph<'a> {
     pub trusted_importer_ids: &'a std::collections::HashSet<String>,
-    pub loaded_snapshots: Option<&'a HashMap<PackageKey, SnapshotEntry>>,
+    /// The snapshots the loaded linker gave physical directories. `None`
+    /// falls back to the `nodeLinker.excluded` closure.
+    pub loaded_snapshots: Option<&'a [PackageKey]>,
     pub snapshots: Option<&'a HashMap<PackageKey, SnapshotEntry>>,
     pub packages: Option<&'a HashMap<PackageKey, PackageMetadata>>,
     pub importers: &'a HashMap<String, ProjectSnapshot>,
@@ -173,7 +221,7 @@ pub struct BuildPhaseGraph<'a> {
 
 #[derive(Clone, Copy)]
 pub struct BuildPhasePolicy<'a> {
-    pub config: &'static Config,
+    pub config: &'a Config,
     /// `patchedDependencies` already resolved + grouped by the caller, so
     /// the build phase doesn't re-hash the patch files. `None` on the
     /// frozen path, which resolves it inside [`crate::resolve_snapshot_patches`].
@@ -205,16 +253,10 @@ impl<'a> BuildPhaseCache<'a> {
 
 #[derive(Clone, Copy)]
 pub struct BuildPhaseDirectories<'a> {
-    /// `lockfileDir` — the project root. Threaded to
+    /// `lockfileDir`: the project root. Threaded to
     /// `BuildModules` as `lockfile_dir`, where it sets each script's
     /// `INIT_CWD` and the lifecycle log prefix.
     pub workspace_root: &'a Path,
-    /// Directory each importer's `node_modules/.bin` is anchored under
-    /// in the post-build top-level bin pass. Equals `workspace_root`
-    /// in production (and on the frozen path); the fresh path passes
-    /// its `symlink_root` (`Config::modules_dir_anchor`), which can
-    /// differ when a test relocates `modules_dir`.
-    pub top_level_bin_root: &'a Path,
     pub layout: &'a VirtualStoreLayout,
     pub hoisted_pkg_roots_by_key: Option<&'a HashMap<PackageKey, Vec<PathBuf>>>,
     pub is_hoisted: bool,

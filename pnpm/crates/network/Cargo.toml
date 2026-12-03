@@ -15,7 +15,6 @@ bytes = { workspace = true }
 derive_more = { workspace = true }
 futures-util = { workspace = true }
 miette = { workspace = true }
-pipe-trait = { workspace = true }
 pnpm-process = { path = "../process" }
 rustls = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
@@ -23,11 +22,11 @@ tracing = { workspace = true }
 webpki-root-certs = { workspace = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
-core-foundation = { workspace = true }
+pnpm-ffi-security = { workspace = true }
 security-framework = { workspace = true }
-security-framework-sys = { workspace = true }
 
 [dev-dependencies]
+command-extra = { workspace = true }
 flate2 = { workspace = true }
 mockito = { workspace = true }
 pnpm-testing-utils = { workspace = true }

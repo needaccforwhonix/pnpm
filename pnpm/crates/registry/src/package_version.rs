@@ -3,10 +3,22 @@ pub use wire::*;
 use std::collections::HashMap;
 
 use pipe_trait::Pipe;
-use pnpm_network::{AuthHeaders, ThrottledClient, normalize_registry_url};
-use serde::{Deserialize, Serialize};
+use pnpm_network::{
+    AuthHeaders,
+    ThrottledClient,
+    normalize_registry_url,
+};
+use serde::{
+    Deserialize,
+    Serialize,
+};
 
-use crate::{NetworkError, PackageTag, RegistryError, package_distribution::PackageDistribution};
+use crate::{
+    NetworkError,
+    PackageTag,
+    RegistryError,
+    package_distribution::PackageDistribution,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -126,7 +138,7 @@ impl PackageVersion {
         // Hold the semaphore permit across send + body consumption so the
         // socket-bound stays effective under concurrent fan-out. See the
         // doc comment on `ThrottledClientGuard`.
-        let guard = http_client.acquire_for_url(&url).await;
+        let guard = http_client.acquire_for_url(&url).await.map_err(network_error)?;
         let mut request = guard
             .get(&url)
             .header(

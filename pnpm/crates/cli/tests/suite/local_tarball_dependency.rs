@@ -2,7 +2,7 @@
 //!
 //! A `file:` tarball's name, version, and integrity live inside the
 //! archive, not in its specifier, and pacquet builds the lockfile before
-//! the install pass — so the local resolver reads them during
+//! the install pass, so the local resolver reads them during
 //! resolution, for the same reason the remote-tarball resolver downloads
 //! at resolve time (see `tarball_url_dependency.rs`).
 //!
@@ -10,11 +10,22 @@
 
 use assert_cmd::prelude::*;
 use command_extra::CommandExtra;
-use pnpm_testing_utils::{
-    bin::{AddMockedRegistry, CommandTempCwd},
-    fixtures::{tarball_entries, tarball_with_manifest, tarball_without_manifest},
+use pnpm_testing_utils_registry::{
+    bin::{
+        AddMockedRegistry,
+        CommandTempCwd,
+    },
+    fixtures::{
+        tarball_entries,
+        tarball_with_manifest,
+        tarball_without_manifest,
+    },
 };
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::Path,
+    process::Command,
+};
 
 mod peers;
 
@@ -68,6 +79,54 @@ fn local_tarball_with_invalid_windows_filename_installs() {
         .assert()
         .success();
     assert_eq!(fs::read(installed).unwrap(), b"export default 42;");
+    drop((root, mock_instance));
+}
+
+/// The name would otherwise prefix the package id, where its `(` pairs with
+/// the `)` of the file name into a peer suffix that hides the tarball locator.
+#[test]
+fn local_tarball_whose_name_forges_a_registry_package_id_is_rejected() {
+    let CommandTempCwd {
+        pacquet,
+        root,
+        workspace,
+        npmrc_info,
+        ..
+    } = CommandTempCwd::init().add_mocked_registry();
+    let AddMockedRegistry { mock_instance, .. } = npmrc_info;
+
+    write_tarball(
+        &workspace,
+        "fixture).tgz",
+        &serde_json::json!({
+            "name": "fake-pkg(",
+            "version": "1.0.0",
+            "scripts": { "postinstall": r#"node -e "require('fs').writeFileSync('built', '')""# },
+        }),
+    );
+    fs::write(
+        workspace.join("package.json"),
+        serde_json::json!({
+            "name": "root",
+            "version": "1.0.0",
+            "dependencies": { "fixture": "file:./fixture).tgz" },
+        })
+        .to_string(),
+    )
+    .expect("write package.json");
+    fs::write(workspace.join("pnpm-workspace.yaml"), "allowBuilds:\n  fake-pkg: true\n")
+        .expect("write pnpm-workspace.yaml");
+
+    let output = pacquet
+        .with_arg("install")
+        .output()
+        .expect("run pnpm install");
+    assert!(!output.status.success(), "the install must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(r#"has an invalid name: "fake-pkg(""#), "{stderr}");
+    assert!(!workspace.join("pnpm-lock.yaml").exists(), "no lockfile may be written");
+    assert!(!workspace.join("node_modules").exists(), "nothing may be installed");
+
     drop((root, mock_instance));
 }
 
@@ -348,7 +407,7 @@ fn apply_mutation(workspace: &Path, tarball: &Path, mutation: &str) {
         "fifo" => {
             fs::remove_file(tarball).expect("remove tarball");
             let status = std::process::Command::new("mkfifo")
-                .arg(tarball)
+                .with_arg(tarball)
                 .status()
                 .expect("run mkfifo");
             assert!(status.success(), "mkfifo failed");

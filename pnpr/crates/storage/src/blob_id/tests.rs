@@ -1,4 +1,7 @@
-use super::{BlobId, parse_blob_key};
+use super::{
+    BlobId,
+    parse_blob_key,
+};
 use pnpr_package_name::Ecosystem;
 
 #[test]
@@ -27,6 +30,25 @@ fn a_key_names_one_incarnation() {
         format!("{}.1", id.as_str().to_uppercase()),
     ] {
         assert_eq!(parse_blob_key(&name), None, "{name}");
+    }
+}
+
+#[test]
+fn an_invalid_identity_is_refused() {
+    let hex = "0123456789abcdef".repeat(8);
+    let windows = format!(r"sha512-{}\{}", &hex[..64], &hex[65..]);
+    let nested = format!("sha512-{}/{}", &hex[..64], &hex[65..]);
+    for candidate in [
+        "../escape",
+        "ABC",
+        &hex,
+        "sha512-../escape",
+        "sha512-ABC",
+        &format!("sha512-{}", hex.to_uppercase()),
+        &windows,
+        &nested,
+    ] {
+        assert_eq!(BlobId::parse(candidate), None, "{candidate}");
     }
 }
 

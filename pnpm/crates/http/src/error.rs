@@ -1,5 +1,11 @@
-use crate::{StatusCode, Url};
-use std::{error, fmt};
+use crate::{
+    StatusCode,
+    Url,
+};
+use std::{
+    error,
+    fmt,
+};
 
 #[derive(Debug)]
 pub struct Error {
@@ -99,6 +105,11 @@ impl Error {
         self.url.as_mut()
     }
     #[must_use]
+    pub fn with_url(mut self, url: Url) -> Self {
+        self.url = Some(url);
+        self
+    }
+    #[must_use]
     pub fn without_url(mut self) -> Self {
         self.url = None;
         self
@@ -107,7 +118,13 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
+        formatter.write_str(&self.message)?;
+        if self.kind == Kind::Builder
+            && let Some(url) = &self.url
+        {
+            write!(formatter, " for url ({url})")?;
+        }
+        Ok(())
     }
 }
 impl error::Error for Error {

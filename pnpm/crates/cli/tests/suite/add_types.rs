@@ -1,8 +1,16 @@
 use assert_cmd::prelude::*;
 use command_extra::CommandExtra;
-use pnpm_testing_utils::bin::CommandTempCwd;
-use serde_json::{Value, json};
-use std::{fmt::Write as _, fs, path::Path, process::Command};
+use pnpm_testing_utils_registry::bin::CommandTempCwd;
+use serde_json::{
+    Value,
+    json,
+};
+use std::{
+    fmt::Write as _,
+    fs,
+    path::Path,
+    process::Command,
+};
 
 /// A mirror stored without an `ETag` is reused for five minutes, so the
 /// tests that count metadata requests serve one to keep every lookup a
@@ -29,7 +37,7 @@ fn serve_package(server: &mut mockito::Server, name: &str, extra: &Value) -> Vec
 }
 
 fn package_metadata(server: &mockito::Server, name: &str, extra: &Value) -> (Value, Value) {
-    let tarball = pnpm_testing_utils::fixtures::minimal_tarball(name, "1.0.0");
+    let tarball = pnpm_testing_utils_registry::fixtures::minimal_tarball(name, "1.0.0");
     let integrity = ssri::Integrity::from(tarball.as_slice()).to_string();
     let mut version = json!({
         "name": name, "version": "1.0.0",
@@ -142,6 +150,33 @@ fn skips_bundled_types_and_missing_types_packages() {
     }
 }
 
+/// <https://github.com/pnpm/pnpm/issues/18428>
+#[test]
+fn skips_an_unpublished_types_package() {
+    let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
+    let mut server = mockito::Server::new();
+    let _package = serve_package(&mut server, "example", &json!({}));
+    let unpublished = server
+        .mock("GET", mockito::Matcher::Regex("(?i)^/@types%2fexample$".to_string()))
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({
+                "name": "@types/example",
+                "time": {"unpublished": {"time": "2025-02-01T00:00:00.000Z", "versions": ["1.0.0"]}}
+            })
+            .to_string(),
+        )
+        .expect(1)
+        .create();
+    setup(&workspace, &server.url());
+    add(&workspace, &["example", "--save-types"]).assert().success();
+    let result = manifest(&workspace);
+    assert_eq!(result["dependencies"], json!({"example": "^1.0.0"}));
+    assert_eq!(result["devDependencies"], Value::Null);
+    unpublished.assert();
+    drop(root);
+}
+
 /// <https://github.com/pnpm/pnpm/issues/15636>
 #[test]
 fn skips_deprecated_types_stubs() {
@@ -238,7 +273,7 @@ fn installs_types_in_selected_workspace_projects_and_catalog() {
         .map(|name| {
             server
                 .mock("GET", format!("/{name}/-/package.tgz").as_str())
-                .with_body(pnpm_testing_utils::fixtures::minimal_tarball(name, "1.0.0"))
+                .with_body(pnpm_testing_utils_registry::fixtures::minimal_tarball(name, "1.0.0"))
                 .expect_at_least(1)
                 .create()
         })
@@ -289,10 +324,9 @@ fn save_types_environment_setting_and_cli_override() {
         let _package = serve_package(&mut server, "example", &json!({}));
         let _types = serve_package(&mut server, "@types/example", &json!({}));
         setup(&workspace, &server.url());
-        let mut command = add(&workspace, &["example"]);
-        command.env("PNPM_CONFIG_SAVE_TYPES", "true");
+        let mut command = add(&workspace, &["example"]).with_env("PNPM_CONFIG_SAVE_TYPES", "true");
         if disabled {
-            command.arg("--no-save-types");
+            command = command.with_arg("--no-save-types");
         }
         command.assert().success();
         assert_eq!(
@@ -341,7 +375,8 @@ fn inspects_the_requested_version_for_bundled_types() {
         let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
         let mut server = mockito::Server::new();
         let _types = serve_package(&mut server, "@types/example", &json!({}));
-        let old_tarball = pnpm_testing_utils::fixtures::minimal_tarball("example", "1.0.0");
+        let old_tarball =
+            pnpm_testing_utils_registry::fixtures::minimal_tarball("example", "1.0.0");
         let old = json!({"name": "example", "version": "1.0.0", "dist": {
             "tarball": format!("{}/example/-/old.tgz", server.url()),
             "integrity": ssri::Integrity::from(old_tarball.as_slice()).to_string()

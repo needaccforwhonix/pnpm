@@ -1,18 +1,44 @@
 use super::{
-    ApplySharedSideEffectsOptions, BaseCasPaths, RemoteCacheSetup, dependency_package,
-    insert_side_effects_map, package_version, patch_hash, stored_remote_side_effects_are_verified,
+    ApplySharedSideEffectsOptions,
+    BaseCasPaths,
+    RemoteCacheSetup,
+    dependency_package,
+    insert_side_effects_map,
+    package_version,
+    patch_hash,
+    stored_remote_side_effects_are_verified,
     stored_remote_side_effects_blobs_are_valid,
 };
 use crate::{
-    AllowBuildPolicy, RequiresBuildBySnapshot, SideEffectsBySnapshot, SideEffectsMapsBySnapshot,
-    StoreIndexKeysBySnapshot, build_deps_subgraph, deps_graph::in_lockfile_order,
-    platform_selection::VariantPlatforms,
+    AllowBuildPolicy,
+    RequiresBuildBySnapshot,
+    SideEffectsBySnapshot,
+    SideEffectsMapsBySnapshot,
+    StoreIndexKeysBySnapshot,
+    build_deps_subgraph,
+    deps_graph::in_lockfile_order,
 };
 use pnpm_config::Config;
-use pnpm_lockfile::{PackageKey, PackageMetadata, SnapshotEntry};
-use pnpm_pnpr_client::{ArtifactCandidate, ArtifactSubject, OwnerScope, PackageIdentity};
-use pnpm_store_dir::{SideEffectsDiff, SideEffectsOverlay};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use pnpm_lockfile::{
+    PackageKey,
+    PackageMetadata,
+    SnapshotEntry,
+};
+use pnpm_pnpr_client::{
+    ArtifactCandidate,
+    ArtifactSubject,
+    OwnerScope,
+    PackageIdentity,
+};
+use pnpm_store_dir::{
+    SideEffectsDiff,
+    SideEffectsOverlay,
+};
+use std::collections::{
+    BTreeMap,
+    HashMap,
+    HashSet,
+};
 
 pub(super) struct CandidateGroup {
     pub(super) candidate: ArtifactCandidate,
@@ -65,7 +91,9 @@ pub(super) fn eligible_roots(
                 .copied()
                 .unwrap_or(false)
                 && eligible_packages.contains(&snapshot_key.name.to_string())
-                && allow_build_policy.check(&snapshot_key.without_peer().to_string()) == Some(true)
+                && allow_build_policy
+                    .check(&snapshot_key.without_peer().to_string())
+                    .unwrap_or(false)
                 && allow_build_policy.caches_build(snapshot_key)
                 && has_materialized_base(snapshot_key, base_cas_paths, cold_snapshots)
         })
@@ -135,21 +163,28 @@ pub(super) struct DepStateHasher {
     graph: HashMap<PackageKey, pnpm_graph_hasher::DepsGraphNode<PackageKey>>,
     cache: pnpm_graph_hasher::DepsStateCache<PackageKey>,
     engine_name: String,
+    env_hash: Option<String>,
 }
 impl DepStateHasher {
     fn new(plan: &CandidatePlan<'_>, roots: &[PackageKey]) -> Self {
-        let platforms = VariantPlatforms::of(plan.supported_architectures);
+        let platforms = crate::runtime_platform_selector(plan.supported_architectures);
         let graph =
             build_deps_subgraph(plan.snapshots, plan.packages, (roots.iter().cloned(), &platforms));
         Self {
             graph,
             cache: pnpm_graph_hasher::DepsStateCache::new(),
-            engine_name: pnpm_graph_hasher::engine_name(plan.setup.node_major, None, None),
+            engine_name: plan.setup.engine_name.clone(),
+            env_hash: plan.setup.cache_key.env_hash.clone(),
         }
     }
 
     fn input_key(&self, snapshot_key: &PackageKey, patch_hash: Option<&str>) -> String {
-        pnpm_graph_hasher::calc_dep_state_input_key(&self.graph, snapshot_key, patch_hash)
+        pnpm_graph_hasher::calc_dep_state_input_key(
+            &self.graph,
+            snapshot_key,
+            patch_hash,
+            self.env_hash.as_deref(),
+        )
     }
 
     fn local_cache_key(&mut self, snapshot_key: &PackageKey, patch_hash: Option<&str>) -> String {
@@ -161,6 +196,7 @@ impl DepStateHasher {
                 engine_name: &self.engine_name,
                 patch_file_hash: patch_hash,
                 include_dep_graph_hash: true,
+                env_hash: self.env_hash.as_deref(),
             },
         )
     }
@@ -211,6 +247,13 @@ pub(super) async fn plan_root(
 }
 /// The artifact one snapshot would look up. `None` when the package has
 /// no metadata row, or no integrity to bind the artifact's subject to.
+#[cfg_attr(
+    dylint_lib = "perfectionist",
+    expect(
+        perfectionist::needless_borrowed_parameters,
+        reason = "`input_key` is copied only after the metadata and integrity early returns, and callers borrow it, so an owned parameter would allocate for snapshots that yield no candidate."
+    )
+)]
 pub(super) fn artifact_candidate(
     plan: &CandidatePlan<'_>,
     snapshot_key: &PackageKey,

@@ -4,19 +4,32 @@
 //! failures aborting the install. Mirrors pnpm's
 //! `installing/deps-installer/test/install/customResolvers.ts`.
 
+#[cfg(unix)]
+use crate::_utils::{
+    terminal::Terminal,
+    wait_for_child,
+};
 use assert_cmd::prelude::*;
 use command_extra::CommandExtra;
-use pnpm_testing_utils::{
-    bin::{AddMockedRegistry, CommandTempCwd},
+use pnpm_testing_utils_registry::{
+    bin::{
+        AddMockedRegistry,
+        CommandTempCwd,
+    },
     registry::TestRegistry,
 };
 use std::{
     fmt::Write as _,
     fs,
-    path::{Path, PathBuf},
+    path::{
+        Path,
+        PathBuf,
+    },
     process::Command,
 };
 use tempfile::TempDir;
+
+const LONG_RESOLVER_ERROR_URL: &str = "https://example.com/merge#%7B%22destination%22%3A%22MyVersionSet%2Fdevelopment%22%2C%22options%22%3A%7B%22add%22%3A%5B%22some-package-1.0%22%5D%7D%7D";
 
 fn pacquet_at(workspace: &Path) -> Command {
     Command::cargo_bin("pnpm").expect("find the pnpm binary").with_current_dir(workspace)
@@ -31,6 +44,17 @@ fn write_manifest(workspace: &Path) {
     fs::write(workspace.join("package.json"), manifest.to_string()).expect("write package.json");
 }
 
+fn write_failing_resolver(workspace: &Path) {
+    write_manifest(workspace);
+    fs::write(
+        workspace.join(".pnpmfile.cjs"),
+        format!(
+            "module.exports = {{ resolvers: [{{ canResolve () {{ throw new Error('lookup failed. Add it with this link: {LONG_RESOLVER_ERROR_URL}'); }}, resolve () {{}} }}] }}\n",
+        ),
+    )
+    .expect("write failing resolver pnpmfile");
+}
+
 fn declare_pnpr_registry(workspace: &Path, registry_url: &str) {
     let yaml_path = workspace.join("pnpm-workspace.yaml");
     let mut workspace_yaml = fs::read_to_string(&yaml_path).expect("read workspace yaml");
@@ -41,7 +65,7 @@ fn declare_pnpr_registry(workspace: &Path, registry_url: &str) {
 }
 
 /// A resolver that claims `@pnpm.e2e/dep-of-pkg-with-1-dep` and resolves
-/// it to `100.1.0` — a version the built-in npm resolver would never pick
+/// it to `100.1.0`, a version the built-in npm resolver would never pick
 /// for the exact `100.0.0` specifier, so its presence in the result
 /// proves the custom resolver ran.
 fn overriding_pnpmfile(registry_url: &str, should_refresh: &str) -> String {
@@ -257,10 +281,53 @@ fn failing_should_refresh_resolution_aborts_the_install() {
     drop((root, mock_instance)); // cleanup
 }
 
+#[test]
+fn failing_custom_resolver_keeps_urls_intact_with_redirected_stderr() {
+    let CommandTempCwd {
+        pacquet,
+        root,
+        workspace,
+        npmrc_info,
+        ..
+    } = CommandTempCwd::init().add_mocked_registry();
+    let AddMockedRegistry { mock_instance, .. } = npmrc_info;
+
+    write_failing_resolver(&workspace);
+    let output = pacquet
+        .with_arg("install")
+        .output()
+        .expect("run install");
+
+    assert!(!output.status.success(), "the resolver error must fail the install");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(LONG_RESOLVER_ERROR_URL), "stderr: {stderr}");
+
+    drop((root, mock_instance));
+}
+
+#[cfg(unix)]
+#[test]
+fn failing_custom_resolver_keeps_urls_intact_in_a_terminal() {
+    let CommandTempCwd { workspace, root, npmrc_info, .. } =
+        CommandTempCwd::init().add_mocked_registry();
+    let AddMockedRegistry { mock_instance, .. } = npmrc_info;
+
+    write_failing_resolver(&workspace);
+    let mut terminal = Terminal::open();
+    let mut child = terminal.spawn_foreground(pacquet_at(&workspace).with_arg("install"));
+    let status = wait_for_child(&mut child);
+    let output = terminal.captured_output();
+
+    assert!(!status.success(), "the resolver error must fail the install");
+    assert!(output.contains(LONG_RESOLVER_ERROR_URL), "terminal output: {output}");
+
+    drop((root, mock_instance));
+}
+
 /// Port of upstream's `'custom resolver receives currentPkg on
 /// subsequent installs'` (`installing/deps-installer/test/install/customResolvers.ts`).
 ///
-/// The first install records the npm resolver's pick — a `Registry`
+/// The first install records the npm resolver's pick, a `Registry`
 /// (`{integrity}`-only) lockfile entry. The second install is forced to
 /// re-resolve via `shouldRefreshResolution`; the resolver must receive
 /// that entry as `currentPkg` with the tarball URL re-derived from the
@@ -398,14 +465,14 @@ fn custom_resolver_local_tarball_without_manifest_installs_dependencies() {
         "name": "custom-local", "version": "1.0.0",
         "dependencies": {"@pnpm.e2e/dep-of-pkg-with-1-dep": "100.1.0"},
     });
-    let body = pnpm_testing_utils::fixtures::tarball_with_manifest(&manifest);
+    let body = pnpm_testing_utils_registry::fixtures::tarball_with_manifest(&manifest);
     fs::create_dir_all(workspace.join("vendor")).unwrap();
     fs::write(workspace.join("vendor/package.tgz"), &body).unwrap();
     fs::write(workspace.join("package.json"), r#"{"dependencies":{"custom-local":"1.0.0"}}"#)
         .unwrap();
     let resolution = serde_json::json!({
         "tarball": "file:./vendor/package.tgz",
-        "integrity": pnpm_testing_utils::fixtures::sha512_integrity(&body),
+        "integrity": pnpm_testing_utils_registry::fixtures::sha512_integrity(&body),
     });
     fs::write(
         workspace.join(".pnpmfile.cjs"),
@@ -446,13 +513,13 @@ fn custom_typed_resolver_without_manifest_installs_dependencies() {
         "name": "custom-typed", "version": "1.0.0",
         "dependencies": {"@pnpm.e2e/dep-of-pkg-with-1-dep": "100.1.0"},
     });
-    let body = pnpm_testing_utils::fixtures::tarball_with_manifest(&manifest);
+    let body = pnpm_testing_utils_registry::fixtures::tarball_with_manifest(&manifest);
     fs::create_dir_all(workspace.join("vendor")).unwrap();
     fs::write(workspace.join("vendor/package.tgz"), &body).unwrap();
     fs::write(workspace.join("package.json"), r#"{"dependencies":{"custom-typed":"1.0.0"}}"#)
         .unwrap();
     declare_pnpr_registry(&workspace, mock_instance.url());
-    let integrity = pnpm_testing_utils::fixtures::sha512_integrity(&body);
+    let integrity = pnpm_testing_utils_registry::fixtures::sha512_integrity(&body);
     let resolution = serde_json::json!({
         "type": "custom:vendored", "name": "custom-typed", "version": "1.0.0",
         "integrity": integrity,
@@ -664,7 +731,7 @@ fn install_git_subdirectory(fetch_body: &str) -> (TempDir, PathBuf, TestRegistry
         "dependencies": {"@pnpm.e2e/dep-of-pkg-with-1-dep": "100.1.0"},
     })
     .to_string();
-    let body = pnpm_testing_utils::fixtures::tarball_entries(&[
+    let body = pnpm_testing_utils_registry::fixtures::tarball_entries(&[
         ("repo/package.json", br#"{"name":"archive-root","version":"1.0.0"}"#),
         ("repo/packages/foo/package.json", manifest.as_bytes()),
         ("repo/packages/foo/index.js", b"module.exports = 42;"),
@@ -677,7 +744,7 @@ fn install_git_subdirectory(fetch_body: &str) -> (TempDir, PathBuf, TestRegistry
         .unwrap();
     let resolution = serde_json::json!({
         "tarball": "https://codeload.github.com/example/repo/tar.gz/0123456789abcdef0123456789abcdef01234567",
-        "integrity": pnpm_testing_utils::fixtures::sha512_integrity(&body),
+        "integrity": pnpm_testing_utils_registry::fixtures::sha512_integrity(&body),
         "path": "/packages/foo",
         "gitHosted": true,
     });
@@ -732,7 +799,7 @@ fn assert_changed_custom_integrity_reinstalls(global_virtual_store: bool) {
     } = CommandTempCwd::init().add_mocked_registry();
     let AddMockedRegistry { mock_instance, .. } = npmrc_info;
     let serve_payload = |payload: &[u8]| {
-        let body = pnpm_testing_utils::fixtures::tarball_entries(&[
+        let body = pnpm_testing_utils_registry::fixtures::tarball_entries(&[
             ("package/package.json", br#"{"name":"dep-a","version":"1.0.0"}"#),
             ("package/payload.txt", payload),
         ]);

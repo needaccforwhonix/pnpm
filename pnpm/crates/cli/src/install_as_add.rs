@@ -12,14 +12,18 @@
 //! `install` declares already sits after the subcommand and cannot be
 //! mistaken for the package name. One only `add` declares, such as `-D`
 //! in `pnpm -D install foo`, is relocated once the token names `add`. The
-//! settings extraction ahead of both resolves the command the same way —
+//! settings extraction ahead of both resolves the command the same way;
 //! see [`subcommand_option_names`].
 //!
 //! [`relocate_pre_subcommand_flags`]: crate::flag_relocation::relocate_pre_subcommand_flags
 //! [`subcommand_option_names`]: crate::parse_boundary::subcommand_option_names
 
 use crate::flag_relocation::{
-    ArgTable, PositionalScan, find_positional, relocate_pre_subcommand_flags, scan_for_positional,
+    ArgTable,
+    PositionalTarget,
+    find_positional,
+    relocate_pre_subcommand_flags,
+    scan_for_positional,
 };
 use clap::Command;
 use std::ffi::OsString;
@@ -33,21 +37,23 @@ pub(crate) fn rewrite(cmd: &Command, mut argv: Vec<OsString>) -> Vec<OsString> {
     let Some(subcommand_index) = find_positional(&argv, 1, &top_level, &subcommand_union) else {
         return argv;
     };
-    let names_install = cmd
+    let Some(install) = cmd
         .find_subcommand(&argv[subcommand_index])
-        .is_some_and(|subcommand| subcommand.get_name() == "install");
-    if !names_install {
+        .filter(|subcommand| subcommand.get_name() == "install")
+    else {
         return argv;
-    }
-    let names_package =
-        match scan_for_positional(&argv, subcommand_index + 1, &top_level, &subcommand_union) {
-            Some(PositionalScan::Positional(_)) => true,
-            // nopt strips the `--` terminator and treats what follows as
-            // positionals, so `pnpm install -- <pkg>` names a package too.
-            Some(PositionalScan::Separator(separator_index)) => separator_index + 1 < argv.len(),
-            None => false,
-        };
-    if !names_package {
+    };
+    let add = cmd.find_subcommand("add").expect("`add` is a subcommand");
+    let package_options = ArgTable::from_subcommands([install, add]);
+    if scan_for_positional(
+        &argv,
+        subcommand_index + 1,
+        &top_level,
+        &package_options,
+        PositionalTarget::Package,
+    )
+    .is_none()
+    {
         return argv;
     }
     argv[subcommand_index] = OsString::from("add");

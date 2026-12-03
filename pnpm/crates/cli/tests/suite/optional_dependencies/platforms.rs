@@ -1,9 +1,82 @@
 use super::{
-    CommandExtra, CommandTempCwd, ManifestDeps, WorkspaceFixture, append_workspace_yaml_key, fs,
-    pacquet_in, read_current_lockfile, read_skipped, read_wanted_lockfile, sorted_keys,
+    CommandExtra,
+    CommandTempCwd,
+    ManifestDeps,
+    WorkspaceFixture,
+    append_workspace_yaml_key,
+    fs,
+    pacquet_in,
+    read_current_lockfile,
+    read_skipped,
+    read_wanted_lockfile,
+    sorted_keys,
     write_manifest,
 };
 use assert_cmd::assert::OutputAssertExt;
+
+#[test]
+fn supported_architectures_resolve_prunes_an_optional_subtree_from_the_lockfile() {
+    let CommandTempCwd {
+        pacquet,
+        root,
+        workspace,
+        npmrc_info,
+        ..
+    } = CommandTempCwd::init().add_mocked_registry();
+    write_manifest(
+        &workspace,
+        &serde_json::json!({"optionalDependencies": {"@pnpm.e2e/not-compatible-with-any-os": "*"}}),
+    );
+    append_workspace_yaml_key(
+        &workspace,
+        "supportedArchitectures",
+        "{ resolve: [linux-x64, darwin-arm64], fetch: [linux-x64] }",
+    );
+    pacquet
+        .with_args(["install", "--lockfile-only"])
+        .assert()
+        .success();
+    let lockfile = read_wanted_lockfile(&workspace);
+    assert!(lockfile.packages.as_ref().is_none_or(std::collections::HashMap::is_empty));
+    assert_eq!(
+        lockfile.settings.unwrap().resolve_platforms.unwrap(),
+        ["darwin-arm64", "linux-x64"],
+    );
+    pacquet_in(&workspace)
+        .with_args(["install", "--frozen-lockfile"])
+        .assert()
+        .success();
+    drop((root, npmrc_info));
+}
+
+#[test]
+fn current_fetch_requires_host_coverage_only_when_fetching() {
+    let os = pnpm_graph_hasher::host_platform();
+    let foreign = if os == "win32" { "darwin-arm64" } else { "win32-x64" };
+    for fetch in ["", ", fetch: [current]"] {
+        let fixture = CommandTempCwd::init().add_mocked_registry();
+        let workspace = &fixture.workspace;
+        write_manifest(workspace, &serde_json::json!({"name": "sample"}));
+        append_workspace_yaml_key(
+            workspace,
+            "supportedArchitectures",
+            format!("{{ resolve: [{foreign}]{fetch} }}"),
+        );
+        pacquet_in(workspace)
+            .with_args(["install", "--lockfile-only"])
+            .assert()
+            .success();
+        for args in [vec!["install"], vec!["install", "--frozen-lockfile"], vec!["fetch"]] {
+            let result = pacquet_in(workspace)
+                .with_args(args)
+                .assert()
+                .failure();
+            let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+            assert!(stderr.contains(&format!("current ({os}-")), "{stderr}");
+            assert!(stderr.contains("supportedArchitectures.resolve"), "{stderr}");
+        }
+    }
+}
 
 /// TS: `skip optional dependency that does not support the current Node
 /// version` (`optionalDependencies.ts:143`).
@@ -275,7 +348,7 @@ fn install_optional_dependency_for_the_supported_architectures() {
         } = CommandTempCwd::init().add_mocked_registry();
         append_workspace_yaml_key(&workspace, "nodeLinker", node_linker);
 
-        // Upstream verifies with `deepRequireCwd` — Node resolution
+        // Upstream verifies with `deepRequireCwd`, Node resolution
         // through the dependent, which the `.pnpm/node_modules` fallback
         // also satisfies. The port asserts the equivalent: the slot is
         // materialized and reachable through that resolution fallback.
@@ -489,8 +562,8 @@ fn remove_optional_dependencies_when_architectures_change_and_a_dependency_is_ad
 
 /// The CLI-flag variant of the `supportedArchitectures` invalidation:
 /// `install --os` / `--cpu` after a broader install must not report
-/// "Already up to date" — every up-to-date gate compares the CLI-merged
-/// value — and the platform packages the narrowed set no longer needs
+/// "Already up to date" (every up-to-date gate compares the CLI-merged
+/// value) and the platform packages the narrowed set no longer needs
 /// are re-evaluated and pruned.
 #[test]
 fn cli_architecture_flags_invalidate_the_up_to_date_fast_path() {

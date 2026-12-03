@@ -2,7 +2,10 @@ use axum::body::to_bytes;
 use miette::IntoDiagnostic as _;
 use pnpr_config::Config;
 use pnpr_package_name::CanonicalPackageName;
-use pnpr_storage::{Storage, metadata::BlobState};
+use pnpr_storage::{
+    Storage,
+    database::BlobState,
+};
 use serde_json::Value;
 
 #[derive(Debug, Clone)]
@@ -31,23 +34,23 @@ pub async fn verify_storage(
     config: &Config,
     options: &VerifyOptions,
 ) -> miette::Result<VerifyReport> {
-    let storage = crate::export::open_hosted_storage(config).await?;
+    let storage = crate::hosted_storage::open_hosted_storage(config).await?;
 
     let mut report = VerifyReport::default();
-    let namespaces = crate::export::configured_hosted_namespaces(config);
+    let namespaces = crate::hosted_storage::configured_hosted_namespaces(config);
 
-    for org in namespaces {
-        let org_storage = storage.for_hosted(&org, pnpr_registry::Ecosystem::Npm);
-        let package_names = org_storage
+    for namespace in namespaces {
+        let npm_storage = storage.for_hosted(&namespace, pnpr_registry::Ecosystem::Npm);
+        let package_names = npm_storage
             .hosted_package_names()
             .await
             .map_err(|err| miette::miette!("failed to list hosted packages: {err}"))?;
-        let mut ctx = VerifyContext { storage: &org_storage, options, report: &mut report };
+        let mut ctx = VerifyContext { storage: &npm_storage, options, report: &mut report };
         for pkg_name in package_names {
             verify_package(&mut ctx, &pkg_name).await?;
         }
         for ecosystem in pnpr_registry::Ecosystem::all() {
-            check_orphaned_archives(&storage.for_hosted(&org, ecosystem), &mut report).await?;
+            check_orphaned_archives(&storage.for_hosted(&namespace, ecosystem), &mut report).await?;
         }
     }
 
@@ -102,12 +105,16 @@ async fn verify_version_tarball(
     };
 
     // A hosted tar registry stores the version's tar in place of its `.tgz`.
-    if let Some(bytes) = read_blob(ctx, canonical, filename).await? {
-        if ctx.options.check_hashes {
+    match read_blob(ctx, canonical, filename).await? {
+        BlobRead::Read(bytes) if ctx.options.check_hashes => {
             check_hash_mismatch(pkg_name, ver, filename, &bytes, dist, ctx.report);
         }
-    } else if !verify_stored_tar(ctx, canonical, ver, dist).await? {
-        ctx.report.missing_blobs.push(format!("{pkg_name}@{ver}: {filename}"));
+        BlobRead::Missing => {
+            if !verify_stored_tar(ctx, canonical, ver, dist).await? {
+                ctx.report.missing_blobs.push(format!("{pkg_name}@{ver}: {filename}"));
+            }
+        }
+        BlobRead::Read(_) | BlobRead::Corrupt => {}
     }
     Ok(())
 }
@@ -121,7 +128,11 @@ async fn verify_stored_tar(
     dist: &serde_json::Map<String, Value>,
 ) -> miette::Result<bool> {
     let tar = canonical.tar_name_for_version(ver);
-    let Some(bytes) = read_blob(ctx, canonical, &tar).await? else { return Ok(false) };
+    let bytes = match read_blob(ctx, canonical, &tar).await? {
+        BlobRead::Read(bytes) => bytes,
+        BlobRead::Missing => return Ok(false),
+        BlobRead::Corrupt => return Ok(true),
+    };
     if ctx.options.check_hashes
         && let Some(problem) = stored_tar_problem(ctx.storage, canonical, &bytes, dist).await?
     {
@@ -148,7 +159,8 @@ async fn stored_tar_problem(
     let expected = dist
         .get("integrity")
         .and_then(Value::as_str)
-        .and_then(|integrity| integrity.parse::<ssri::Integrity>().ok())
+        .map(str::parse::<ssri::Integrity>)
+        .and_then(Result::ok)
         .and_then(|integrity| table.get(&integrity.to_string()));
     let Some(expected) = expected else {
         return Ok(Some("no recorded tar integrity".to_string()));
@@ -161,21 +173,35 @@ async fn stored_tar_problem(
     }))
 }
 
-/// The bytes of the hosted blob `filename`, counted as checked.
+enum BlobRead {
+    Read(axum::body::Bytes),
+    Missing,
+    Corrupt,
+}
+
 async fn read_blob(
     ctx: &mut VerifyContext<'_>,
     canonical: &CanonicalPackageName,
     filename: &str,
-) -> miette::Result<Option<axum::body::Bytes>> {
-    let opened = ctx.storage
-        .open_hosted_blob(canonical, filename)
-        .await
-        .map_err(|err| miette::miette!("error opening blob for '{}': {err}", canonical.as_str()))?;
-    let Some((body, _)) = opened else { return Ok(None) };
+) -> miette::Result<BlobRead> {
+    let opened = match ctx.storage.open_hosted_blob(canonical, filename).await {
+        Err(error @ pnpr_error::RegistryError::CorruptArchive { .. }) => {
+            ctx.report.blobs_checked += 1;
+            ctx.report.corrupted_blobs.push(format!(
+                "{}: {filename} ({error})",
+                canonical.as_str(),
+            ));
+            return Ok(BlobRead::Corrupt);
+        }
+        result => result.map_err(|err| {
+            miette::miette!("error opening blob for '{}': {err}", canonical.as_str())
+        })?,
+    };
+    let Some((body, _)) = opened else { return Ok(BlobRead::Missing) };
     let bytes = to_bytes(body, usize::MAX).await.into_diagnostic()?;
     ctx.report.blobs_checked += 1;
     ctx.report.bytes_verified += bytes.len() as u64;
-    Ok(Some(bytes))
+    Ok(BlobRead::Read(bytes))
 }
 
 fn check_hash_mismatch(
@@ -222,13 +248,11 @@ async fn verify_version_attestation(
 
     let filename = canonical.sigstore_name_for_version(ver);
 
-    let opened = ctx.storage
-        .open_hosted_blob(canonical, &filename)
-        .await
-        .map_err(|err| miette::miette!("error opening attestation for '{pkg_name}': {err}"))?;
-
-    if opened.is_none() {
-        ctx.report.missing_blobs.push(format!("{pkg_name}@{ver} attestation: {filename}"));
+    match read_blob(ctx, canonical, &filename).await? {
+        BlobRead::Missing => {
+            ctx.report.missing_blobs.push(format!("{pkg_name}@{ver} attestation: {filename}"));
+        }
+        BlobRead::Read(_) | BlobRead::Corrupt => {}
     }
     Ok(())
 }
@@ -292,12 +316,14 @@ fn filename_from_url(url: &str) -> Option<&str> {
 fn verify_blob_integrity(bytes: &[u8], integrity_str: &str) -> bool {
     integrity_str
         .parse::<ssri::Integrity>()
-        .is_ok_and(|expected| expected.check(bytes).is_ok())
+        .map(|expected| expected.check(bytes))
+        .is_ok_and(|bytes| bytes.is_ok())
 }
 
 fn verify_blob_shasum(bytes: &[u8], expected_hex: &str) -> bool {
     ssri::Integrity::from_hex(expected_hex, ssri::Algorithm::Sha1)
-        .is_ok_and(|expected| expected.check(bytes).is_ok())
+        .map(|expected| expected.check(bytes))
+        .is_ok_and(|bytes| bytes.is_ok())
 }
 
 #[must_use]

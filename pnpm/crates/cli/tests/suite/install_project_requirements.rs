@@ -3,12 +3,23 @@
 
 use crate::{
     _utils,
-    repeat_install_records::{DECIDED_FROM_RECORDS, traced_install, trust_recorded_stats},
+    repeat_install_records::{
+        DECIDED_FROM_RECORDS,
+        traced_install,
+        trust_recorded_stats,
+    },
 };
 use assert_cmd::prelude::*;
 use command_extra::CommandExtra;
-use pnpm_testing_utils::bin::{AddMockedRegistry, CommandTempCwd};
-use std::{fs, path::Path, process::Output};
+use pnpm_testing_utils_registry::bin::{
+    AddMockedRegistry,
+    CommandTempCwd,
+};
+use std::{
+    fs,
+    path::Path,
+    process::Output,
+};
 
 /// A workspace of the root and `packages/app`, whose manifest adds `extra`.
 fn write_workspace(workspace: &Path, extra: &serde_json::Value) {
@@ -101,6 +112,31 @@ fn engine_strict_rejects_a_workspace_project_node_mismatch() {
     assert!(!output.status.success(), "{text}");
     assert!(text.contains("ERR_PNPM_UNSUPPORTED_ENGINE"), "{text}");
     assert!(text.contains(r#"{"node":"20.0.0"}"#), "{text}");
+    drop(root);
+}
+
+#[test]
+fn a_workspace_project_checks_node_engines_against_its_runtime() {
+    let CommandTempCwd { pacquet, root, workspace, .. } = CommandTempCwd::init();
+    fs::write(
+        workspace.join("pnpm-workspace.yaml"),
+        "engineStrict: true\nruntimeOnFail: download\n",
+    )
+    .expect("write workspace settings");
+    write_workspace(
+        &workspace,
+        &serde_json::json!({
+            "engines": { "node": "24.0.0" },
+            "devEngines": { "runtime": { "name": "node", "version": "24.0.0" } },
+        }),
+    );
+
+    let output = pacquet
+        .with_args(["install", "--lockfile-only"])
+        .output()
+        .expect("run pnpm install");
+
+    assert!(output.status.success(), "{}", output_text(&output));
     drop(root);
 }
 
@@ -250,7 +286,7 @@ fn a_platform_mismatch_does_not_hide_an_engine_failure() {
         if in_workspace {
             write_workspace(&workspace, &requirements);
         } else {
-            let mut manifest = requirements.clone();
+            let mut manifest = requirements;
             manifest["name"] = "root".into();
             fs::write(workspace.join("package.json"), manifest.to_string())
                 .expect("write package.json");
@@ -292,4 +328,30 @@ fn engine_strict_on_a_repeat_install_rejects_a_project_on_an_unsupported_platfor
     assert!(!output.status.success(), "{text}");
     assert!(text.contains("ERR_PNPM_UNSUPPORTED_ENGINE"), "{text}");
     drop(root);
+}
+
+#[test]
+fn adding_to_one_project_checks_the_other_workspace_projects() {
+    for shared_lockfile in [true, false] {
+        let CommandTempCwd { pacquet, root, workspace, .. } = CommandTempCwd::init();
+        fs::write(
+            workspace.join("pnpm-workspace.yaml"),
+            format!("sharedWorkspaceLockfile: {shared_lockfile}\n"),
+        )
+        .expect("write workspace settings");
+        write_workspace(&workspace, &serde_json::json!({ "engines": { "pnpm": ">=99.0.0" } }));
+
+        let output = pacquet
+            .with_args(["add", "--workspace-root", "app@workspace:*"])
+            .output()
+            .expect("run pnpm add");
+
+        let text = output_text(&output);
+        assert!(!output.status.success(), "shared lockfile: {shared_lockfile}: {text}");
+        assert!(text.contains("ERR_PNPM_UNSUPPORTED_ENGINE"), "{text}");
+        let manifest =
+            fs::read_to_string(workspace.join("package.json")).expect("read package.json");
+        assert!(!manifest.contains("dependencies"), "{manifest}");
+        drop(root);
+    }
 }

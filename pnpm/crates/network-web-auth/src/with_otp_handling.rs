@@ -1,17 +1,33 @@
-use pnpm_diagnostics::miette::{self, Diagnostic};
+use pnpm_diagnostics::miette::{
+    self,
+    Diagnostic,
+};
 use pnpm_reporter::Reporter;
 use serde_json::Value;
 
 use crate::{
     WebAuthTimeoutError,
     capabilities::{
-        Clock, EnterKeyListener, OpenUrl, PromptError, PromptOtp, Sleep, StdinIsTty, StdoutIsTty,
+        Clock,
+        EnterKeyListener,
+        OpenUrl,
+        PromptError,
+        PromptOtp,
+        Sleep,
+        StdinIsTty,
+        StdoutIsTty,
         WebAuthFetch,
     },
     format_auth_url_message::format_auth_url_message,
-    global_log::{global_info, global_warn},
+    global_log::{
+        global_info,
+        global_warn,
+    },
+    npm_notices::report_npm_notices,
     poll_for_web_auth_token::{
-        WebAuthFetchOptions, WebAuthTokenPollParams, poll_for_web_auth_token,
+        WebAuthFetchOptions,
+        WebAuthTokenPollParams,
+        poll_for_web_auth_token,
     },
     prompt_browser_open::prompt_browser_open,
 };
@@ -30,6 +46,17 @@ pub struct OtpErrorBody {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct OtpChallenge {
     pub body: Option<OtpErrorBody>,
+    /// The [`npm_notices`](pnpm_network::npm_notices) of the response that carried
+    /// the challenge, shown before the user is asked to authenticate.
+    pub notices: Vec<String>,
+}
+
+impl OtpChallenge {
+    #[must_use]
+    pub fn with_notices(mut self, notices: Vec<String>) -> Self {
+        self.notices = notices;
+        self
+    }
 }
 
 /// Implemented by an operation's error type so [`with_otp_handling`] can
@@ -53,16 +80,17 @@ pub fn otp_challenge_from_unauthorized_body(body: &[u8]) -> Option<OtpChallenge>
                 auth_url: auth_url.as_str().map(str::to_owned),
                 done_url: done_url.as_str().map(str::to_owned),
             }),
+            notices: Vec::new(),
         });
     }
     if String::from_utf8_lossy(body).to_ascii_lowercase().contains("one-time pass") {
-        return Some(OtpChallenge { body: None });
+        return Some(OtpChallenge::default());
     }
     None
 }
 
 /// Synthetic EOTP error meant to be thrown by an operation passed to
-/// [`with_otp_handling`] and caught by it — never to propagate elsewhere.
+/// [`with_otp_handling`] and caught by it, never to propagate elsewhere.
 #[derive(Debug, derive_more::Display, derive_more::Error, Clone)]
 #[display(
     "This error was meant to be caught by `with_otp_handling`, not to propagate to other parts of \
@@ -94,7 +122,7 @@ impl SyntheticOtpError {
 
 impl OtpError for SyntheticOtpError {
     fn as_otp_challenge(&self) -> Option<OtpChallenge> {
-        Some(OtpChallenge { body: self.body.clone() })
+        Some(OtpChallenge { body: self.body.clone(), notices: Vec::new() })
     }
 }
 
@@ -222,7 +250,7 @@ pub enum WithOtpError<Error: Diagnostic + 'static> {
 /// still send a configured `--otp`); the password a challenge yields is
 /// kept and passed to every later operation, so a batch of operations
 /// costs one proof of presence instead of one per operation. When a kept
-/// password stops being accepted — a classic OTP expires within a minute —
+/// password stops being accepted (a classic OTP expires within a minute)
 /// the challenge that follows obtains a new one and the operation that
 /// triggered it is retried with it.
 #[derive(Debug, Clone)]
@@ -305,6 +333,7 @@ where
     Reporter: self::Reporter,
     Error: Diagnostic + 'static,
 {
+    report_npm_notices::<Reporter>(&challenge.notices);
     if !Sys::stdin_is_tty() || !Sys::stdout_is_tty() {
         return Err(WithOtpError::NonInteractive(OtpNonInteractiveError::new(challenge.body)));
     }
@@ -369,7 +398,7 @@ where
     // The operation is a plain `FnMut` returning a named future `Fut`, not an
     // `AsyncFnMut`. `AsyncFnMut`'s per-call `CallRefFuture<'a>` is higher-ranked
     // over the closure's `&mut` borrow, so a `Send` bound on the resulting
-    // future would have to hold `for<'a>` — which the compiler cannot prove for
+    // future would have to hold `for<'a>`, which the compiler cannot prove for
     // the CLI's `Send`-required command future. A concrete `Fut` makes `Send`
     // an ordinary, non-higher-ranked obligation. The one-time password is passed
     // by value so `Fut` borrows nothing from the closure.

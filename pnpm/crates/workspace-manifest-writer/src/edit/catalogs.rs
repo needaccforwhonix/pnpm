@@ -1,7 +1,38 @@
+use pnpm_catalogs_protocol_parser::parse_catalog_protocol;
+use pnpm_catalogs_types::DEFAULT_CATALOG_NAME;
+
 use super::{
-    Catalogs, IndexMap, Manifest, mapping_keys, remove_mapping_entries, remove_top_level_block,
+    Catalogs,
+    IndexMap,
+    Manifest,
+    mapping_keys,
+    remove_mapping_entries,
+    remove_top_level_block,
     upsert,
 };
+
+pub(crate) fn edit_catalog_option(
+    manifest: &mut Manifest,
+    option: &str,
+    value: &serde_json::Value,
+) -> bool {
+    let path = &["catalog"][..];
+    if !value.is_null() {
+        return super::nested::set_nested_entry(
+            manifest,
+            path,
+            option,
+            (&value.to_string(), value),
+        );
+    }
+    let text = manifest.document.text();
+    let updated = remove_mapping_entries(text, path, &[option.to_string()]);
+    if updated == text {
+        return false;
+    }
+    manifest.document.set_text(updated);
+    true
+}
 
 /// Merge `updated` into `manifest`'s catalog blocks. Returns whether anything
 /// changed.
@@ -29,11 +60,11 @@ pub(crate) fn add_catalogs(
 pub(crate) type CatalogReferences =
     std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
 
-/// The `catalogPrune` pass: drop catalog entries that no
-/// collected reference names. A default-catalog entry survives only via
-/// a bare `catalog:` reference; a named-catalog entry survives via
-/// `catalog:<name>` or bare `catalog:`. Emptied blocks are dropped
-/// whole. Returns whether anything changed.
+/// The `catalog.unused: prune` pass: drop catalog entries that no
+/// collected reference names. A default-catalog entry survives via a
+/// reference to the default catalog; a named-catalog entry survives via
+/// a reference to its catalog or to the default one. Emptied blocks are
+/// dropped whole. Returns whether anything changed.
 pub(crate) fn remove_unused_catalogs(
     manifest: &mut Manifest,
     references: &CatalogReferences,
@@ -42,42 +73,56 @@ pub(crate) fn remove_unused_catalogs(
         | remove_unused_named_catalogs(manifest, references)
 }
 
-fn is_referenced(references: &CatalogReferences, pkg: &str, specs: &[&str]) -> bool {
+fn is_referenced(references: &CatalogReferences, pkg: &str, catalog_names: &[&str]) -> bool {
     references
         .get(pkg)
-        .is_some_and(|refs| {
-            specs
+        .is_some_and(|specifiers| {
+            specifiers
                 .iter()
-                .any(|spec| refs.contains(*spec))
+                .filter_map(|specifier| parse_catalog_protocol(specifier))
+                .any(|catalog_name| catalog_names.contains(&catalog_name))
         })
 }
 
 fn remove_unused_default_catalog(manifest: &mut Manifest, references: &CatalogReferences) -> bool {
-    const BLOCK: &str = "catalog";
     let Some(catalog) = manifest.catalogs.default.as_ref() else { return false };
     let to_remove: Vec<String> = catalog
         .keys()
-        .filter(|pkg| !is_referenced(references, pkg, &["catalog:"]))
+        .filter(|pkg| !is_referenced(references, pkg, &[DEFAULT_CATALOG_NAME]))
         .cloned()
         .collect();
-    if to_remove.len() == catalog.len() {
-        manifest.document.set_text(remove_top_level_block(manifest.document.text(), BLOCK));
-        manifest.catalogs.default = None;
-        manifest.document.keys.retain(|key| key != BLOCK);
-        return true;
-    }
-    if to_remove.is_empty() || !has_removable_entries(manifest.document.text(), &[BLOCK]) {
+    let path = manifest.document.sections.catalog();
+    if super::scanning::unsupported_nested_map(manifest.document.text(), path) {
         return false;
     }
-    manifest.document.set_text(remove_mapping_entries(
-        manifest.document.text(),
-        &[BLOCK],
-        &to_remove,
-    ));
+    if to_remove.len() == catalog.len() {
+        return clear_default_catalog(manifest, path);
+    }
+    if to_remove.is_empty() || !has_removable_entries(manifest.document.text(), path) {
+        return false;
+    }
+    manifest.document.set_text(remove_mapping_entries(manifest.document.text(), path, &to_remove));
     let catalog = manifest.catalogs.default.as_mut().expect("catalog presence checked above");
     for pkg in &to_remove {
         catalog.shift_remove(pkg);
     }
+    true
+}
+
+fn clear_default_catalog(manifest: &mut Manifest, path: &[&str]) -> bool {
+    if let [block, key] = path {
+        let changed = super::nested::set_nested_entry(
+            manifest,
+            &[*block],
+            key,
+            ("{}", &serde_json::json!({})),
+        );
+        manifest.catalogs.default = Some(IndexMap::new());
+        return changed;
+    }
+    manifest.document.set_text(remove_top_level_block(manifest.document.text(), "catalog"));
+    manifest.catalogs.default = None;
+    manifest.document.keys.retain(|key| key != "catalog");
     true
 }
 
@@ -123,10 +168,9 @@ fn unreferenced_catalog_entries(
     let mut names_to_drop: Vec<String> = Vec::new();
     let mut entry_removals: Vec<(String, Vec<String>)> = Vec::new();
     for (name, entries) in catalogs {
-        let scoped = format!("catalog:{name}");
         let to_remove: Vec<String> = entries
             .keys()
-            .filter(|pkg| !is_referenced(references, pkg, &[scoped.as_str(), "catalog:"]))
+            .filter(|pkg| !is_referenced(references, pkg, &[name.as_str(), DEFAULT_CATALOG_NAME]))
             .cloned()
             .collect();
         if to_remove.len() == entries.len() {

@@ -1,12 +1,22 @@
 #[cfg(unix)]
 use super::{
     super::{
-        Host, LINK_STATE_CLONE, LINK_STATE_COPY, LINK_STATE_HARDLINK, auto_link, clone_or_copy_link,
+        Host,
+        LINK_STATE_CLONE,
+        LINK_STATE_COPY,
+        LINK_STATE_HARDLINK,
+        auto_link,
+        clone_or_copy_link,
     },
-    ModeDroppingClone, STORE_ENTRY, write_source,
+    ModeDroppingClone,
+    STORE_ENTRY,
+    write_source,
 };
 #[cfg(unix)]
-use pnpm_fs::StoreFile;
+use pnpm_fs::{
+    FileMode,
+    StoreFile,
+};
 #[cfg(unix)]
 use pnpm_reporter::SilentReporter;
 #[cfg(unix)]
@@ -14,7 +24,10 @@ use pretty_assertions::assert_eq;
 #[cfg(unix)]
 use std::{
     fs,
-    sync::atomic::{AtomicU8, Ordering},
+    sync::atomic::{
+        AtomicU8,
+        Ordering,
+    },
 };
 #[cfg(unix)]
 use tempfile::tempdir;
@@ -67,7 +80,7 @@ fn auto_respects_cached_hardlink_state() {
     assert_eq!(state.load(Ordering::Relaxed), LINK_STATE_HARDLINK, "state must not drift");
 }
 /// Pre-seed `CloneOrCopy` state to `COPY` and verify it uses
-/// `fs::copy` — mirrors [`auto_respects_cached_copy_state`]. Also
+/// `fs::copy`, mirrors [`auto_respects_cached_copy_state`]. Also
 /// confirms we skip the hardlink tier entirely (pnpm
 /// `createCloneOrCopyImporter` has no hardlink fallback).
 #[test]
@@ -97,12 +110,12 @@ fn clone_or_copy_respects_cached_copy_state() {
 #[test]
 #[cfg(unix)]
 fn clone_tier_aligns_only_when_the_source_mode_is_unknown_or_undesired() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = tempdir().unwrap();
     let desired = pnpm_fs::file_mode::store_entry_mode(false, pnpm_fs::file_mode::current_umask());
+    let stale = FileMode::from_mode(desired.mode() ^ 0o004);
+    let reflinked = FileMode::from_mode(0o400);
     let src = write_source(tmp.path(), STORE_ENTRY, b"data\n").path;
-    fs::set_permissions(&src, fs::Permissions::from_mode(desired)).unwrap();
+    fs::set_permissions(&src, desired.into()).unwrap();
     let target_mode = |source: StoreFile, name: &str| {
         let dst = tmp.path().join(name);
         auto_link::<SilentReporter, ModeDroppingClone>(
@@ -112,14 +125,10 @@ fn clone_tier_aligns_only_when_the_source_mode_is_unknown_or_undesired() {
             &dst,
         )
         .expect("reflink should succeed");
-        fs::metadata(&dst)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777
+        FileMode::from_permissions(&fs::metadata(&dst).unwrap().permissions())
     };
 
-    assert_eq!(target_mode(StoreFile::with_mode(src.clone(), Some(desired)), "known"), 0o400);
+    assert_eq!(target_mode(StoreFile::with_mode(src.clone(), Some(desired)), "known"), reflinked);
     assert_eq!(target_mode(StoreFile::new(src.clone()), "unknown"), desired);
-    assert_eq!(target_mode(StoreFile::with_mode(src, Some(desired ^ 0o004)), "stale"), desired);
+    assert_eq!(target_mode(StoreFile::with_mode(src, Some(stale)), "stale"), desired);
 }

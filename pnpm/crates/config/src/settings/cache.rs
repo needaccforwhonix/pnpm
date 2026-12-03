@@ -1,7 +1,12 @@
 use super::{
-    BTreeMap, Config, EnvVar, RemoteCacheSettings, RemoteSideEffectsCacheSettings,
+    BTreeMap,
+    Config,
+    EnvVar,
+    RemoteCacheSettings,
+    RemoteSideEffectsCacheSettings,
     side_effects_cache_remote_env,
 };
+use crate::workspace_yaml::SideEffectsCacheSettings;
 
 impl Config {
     /// `remoteCache`, with each field it leaves unset taken from
@@ -94,6 +99,47 @@ impl Config {
         }
     }
 
+    /// The names `sideEffectsCache.key.env` lists, empty when it lists none.
+    #[must_use]
+    pub fn side_effects_cache_key_env(&self) -> &[String] {
+        self.side_effects_cache_key
+            .as_ref()
+            .and_then(|key| key.env.as_ref())
+            .map_or_default(|env| env.0.as_slice())
+    }
+
+    /// `sideEffectsCache.key.excludeNodeVersion`, `false` when unset.
+    #[must_use]
+    pub fn side_effects_cache_exclude_node_version(&self) -> bool {
+        self.side_effects_cache_key
+            .as_ref()
+            .and_then(|key| key.exclude_node_version.as_ref())
+            .is_some_and(|exclude| exclude.0)
+    }
+
+    /// Apply an object-form `sideEffectsCache` declaration. `remote` and
+    /// `key` overlay field by field. An omitted `read` or `write` is `true`,
+    /// or keeps its current value for a source that
+    /// [keeps omitted gates](crate::TrustedSettings::keep_omitted_side_effects_cache_gates).
+    pub(crate) fn apply_side_effects_cache_settings(&mut self, settings: SideEffectsCacheSettings) {
+        let (read_if_omitted, write_if_omitted) = if settings.keeps_omitted_gates {
+            (self.side_effects_cache_read(), self.side_effects_cache_write())
+        } else {
+            (true, true)
+        };
+        self.side_effects_cache_read_setting = Some(settings.read.unwrap_or(read_if_omitted));
+        self.side_effects_cache_write_setting = Some(settings.write.unwrap_or(write_if_omitted));
+        if let Some(remote) = settings.remote {
+            self.remote_side_effects_cache.get_or_insert_default().overlay(remote);
+        }
+        if let Some(exclude) = settings.exclude {
+            self.side_effects_cache_exclude = Some(exclude);
+        }
+        if let Some(key) = settings.key {
+            self.side_effects_cache_key.get_or_insert_default().overlay(key);
+        }
+    }
+
     /// Apply a boolean `sideEffectsCache` declaration, which turns the
     /// local read and write gates on or off together.
     ///
@@ -127,7 +173,7 @@ impl Config {
     /// cache after a successful postinstall
     /// (`sideEffectsCacheWrite = sideEffectsCache`), with the additional
     /// constraint that the explicit `sideEffectsCacheReadonly: true`
-    /// always wins — a `??` would let `readonly` slip through when both
+    /// always wins, a `??` would let `readonly` slip through when both
     /// flags are explicitly set, but `readonly` as a flag name only makes
     /// sense if it really does block writes.
     pub fn side_effects_cache_write(&self) -> bool {

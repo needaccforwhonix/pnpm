@@ -4,28 +4,56 @@ pub(crate) mod render;
 pub(crate) use decisions::Approval;
 pub(crate) use render::render_permissions;
 
+mod global_approvals;
+mod named_approval;
+mod repository_scope;
+mod skills_review;
+
 use crate::{
     State,
     cli_args::{
         approve_builds::{
-            ApproveBuildsArgs, config_with_install_approvals, confirm, disambiguated_labels,
-            partition_params, prompt_for_choices,
+            ApprovalStore,
+            ApproveBuildsArgs,
+            disambiguated_labels,
+            partition_params,
+            prompt_for_choices,
+            retain_undecided_builds,
         },
-        ignored_builds::{IgnoredBuildsScan, get_automatically_ignored_builds},
-        rebuild::{RebuildSelection, run_rebuild},
+        ignored_builds::{
+            IgnoredBuildsScan,
+            get_automatically_ignored_builds,
+        },
+        rebuild::{
+            RebuildSelection,
+            run_rebuild,
+        },
     },
-    confirm_prompt::stdin_is_terminal,
+    confirm_prompt::PromptAvailability,
 };
-use clap::{Args, Subcommand};
-use miette::{Context, IntoDiagnostic, Report};
-use pnpm_config::{Config, PermissionCapability, SkillsPermission, is_ci};
+use clap::{
+    Args,
+    Subcommand,
+};
+use miette::{
+    Context,
+    IntoDiagnostic,
+};
+use pnpm_config::{
+    Config,
+    PermissionCapability,
+};
 use pnpm_package_manager::{
-    allow_build_key_from_ignored_build, resync_installed_agent_skills, skill_approval_options,
+    resync_installed_agent_skills,
+    skill_approval_key,
 };
-use pnpm_reporter::{Reporter, emit_global_warning};
+use pnpm_reporter::Reporter;
 use pnpm_workspace_manifest_writer::set_skills_dirs;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{
+        BTreeMap,
+        BTreeSet,
+    },
     path::Path,
 };
 
@@ -52,26 +80,50 @@ pub enum PermissionsCommand {
 #[derive(Debug, Args)]
 pub struct ApproveArgs {
     /// Packages to approve (`<pkg>`) or deny (`!<pkg>`). A package is
-    /// approved or denied for everything it requests. With no packages, the
-    /// packages awaiting approval are chosen interactively, and for a
-    /// package whose skills are approved, which of its skills.
+    /// approved or denied for everything it requests. To approve a package
+    /// with no pending request, select its permissions interactively.
+    /// With no packages, choose the pending packages interactively, then
+    /// choose which of their skills to approve. To approve
+    /// a Git package across updates, select its repository in the prompt or
+    /// pass `<name>@<git-url>` without a commit.
     pub packages: Vec<String>,
 
     /// Approve everything awaiting approval without interactive prompts.
     #[clap(long)]
     pub all: bool,
+
+    /// Approve permissions for globally installed packages.
+    #[clap(short = 'g', long)]
+    pub global: bool,
 }
 
 type Capabilities = BTreeSet<PermissionCapability>;
-
-/// Every capability, for a package named before it requested any.
-const ALL_CAPABILITIES: [PermissionCapability; 2] =
-    [PermissionCapability::Build, PermissionCapability::Skills];
 
 /// What awaits approval, by the key a package is approved under.
 pub(crate) struct PendingPermissions {
     pub(crate) by_package: BTreeMap<String, Capabilities>,
     scan: IgnoredBuildsScan,
+}
+
+impl PendingPermissions {
+    /// Drop the builds `config` denies. A run that names no packages decides
+    /// only what awaits a decision, so it never turns a denial into an
+    /// approval.
+    fn exclude_denied_builds(&mut self, config: &Config) -> miette::Result<()> {
+        let mut undecided: Vec<String> = self.by_package
+            .iter()
+            .filter(|(_, capabilities)| capabilities.contains(&PermissionCapability::Build))
+            .map(|(pkg, _)| pkg.clone())
+            .collect();
+        retain_undecided_builds(&mut undecided, self.scan.modules_manifest.as_ref(), config)?;
+        self.by_package.retain(|pkg, capabilities| {
+            if !undecided.contains(pkg) {
+                capabilities.remove(&PermissionCapability::Build);
+            }
+            !capabilities.is_empty()
+        });
+        Ok(())
+    }
 }
 
 /// Read the pending build scripts and agent skills from `.modules.yaml`.
@@ -89,16 +141,24 @@ pub(crate) fn pending_permissions(config: &Config) -> miette::Result<PendingPerm
         .flat_map(|modules| modules.pending_skills.iter().flatten());
     for dep_path in pending_skills {
         by_package
-            .entry(allow_build_key_from_ignored_build(dep_path.as_str()))
+            .entry(skill_approval_key(dep_path.as_str()))
             .or_default()
             .insert(PermissionCapability::Skills);
     }
     Ok(PendingPermissions { by_package, scan })
 }
 
+use self::{
+    named_approval::named_approval,
+    skills_review::review_skills,
+};
 use decisions::{
-    capability_list, clear_decided, confirmation, decisions_by_approval, decisions_for_all,
-    named_decisions, pending_builds_approved, write_decisions,
+    capability_list,
+    clear_decided,
+    decisions_by_approval,
+    decisions_for_all,
+    pending_builds_approved,
+    write_decisions,
 };
 
 impl ApproveArgs {
@@ -111,9 +171,15 @@ impl ApproveArgs {
         config: &'static Config,
         manifest_path: &Path,
     ) -> miette::Result<()> {
-        ApproveBuildsArgs { packages: self.packages.clone(), all: self.all, global: false }
+        ApproveBuildsArgs { packages: self.packages.clone(), all: self.all, global: self.global }
             .validate()?;
-        let pending = pending_permissions(config)?;
+        if self.global {
+            return self.run_global::<Reporter>(config).await;
+        }
+        let mut pending = pending_permissions(config)?;
+        if self.packages.is_empty() {
+            pending.exclude_denied_builds(config)?;
+        }
         if pending.by_package.is_empty() && self.packages.is_empty() {
             pnpm_diagnostics::println!("There are no packages awaiting approval");
             return Ok(());
@@ -130,7 +196,8 @@ impl ApproveArgs {
         }
         clear_decided(pending.scan, &approval.decisions)?;
 
-        let approved_config = config_with_install_approvals(config, &settings_dir)?;
+        let approved_config =
+            ApprovalStore::Workspace(&settings_dir).config_with_approvals(config)?;
         if approval.decisions.values().any(|decided| decided.skills.is_some()) {
             resync_installed_agent_skills(approved_config, manifest_dir)?;
         }
@@ -140,26 +207,34 @@ impl ApproveArgs {
         }
         let rebuild_state = State::init(manifest_path.to_path_buf(), approved_config, true)
             .wrap_err("initialize the rebuild state")?;
-        let selection = RebuildSelection { names: Some(build_packages), projects: Vec::new() };
+        let selection =
+            RebuildSelection { snapshots: None, names: Some(build_packages), projects: Vec::new() };
         Box::pin(run_rebuild::<Reporter>(&rebuild_state, selection, None)).await
     }
 
-    /// The decisions of this run. When packages are named, every capability
-    /// they request (or ever will) gets the verdicts they asked for. When
-    /// `--all` is set, every pending package is approved for everything it
-    /// requests. Otherwise the run prompts, and for a package whose skills
-    /// are being approved, prompts for the skills.
     fn decide<Reporter: self::Reporter>(
         &self,
         pending: &BTreeMap<String, Capabilities>,
         config: &'static Config,
         manifest_dir: &Path,
     ) -> miette::Result<Option<Approval>> {
+        self.decide_with_prompt::<Reporter>(
+            pending,
+            config,
+            manifest_dir,
+            PromptAvailability::detect(config.ci),
+        )
+    }
+
+    fn decide_with_prompt<Reporter: self::Reporter>(
+        &self,
+        pending: &BTreeMap<String, Capabilities>,
+        config: &'static Config,
+        manifest_dir: &Path,
+        prompt: PromptAvailability,
+    ) -> miette::Result<Option<Approval>> {
         if !self.packages.is_empty() {
-            return Ok(Some(Approval {
-                decisions: named_decisions::<Reporter>(&self.packages, pending)?,
-                skills_dirs: Vec::new(),
-            }));
+            return named_approval::<Reporter>(&self.packages, pending, prompt);
         }
         if self.all {
             return Ok(Some(Approval {
@@ -167,25 +242,58 @@ impl ApproveArgs {
                 skills_dirs: Vec::new(),
             }));
         }
-        let Some(selected) = prompt_for_packages(pending)? else {
-            return Ok(None);
-        };
-        let approved: BTreeSet<String> = pending
-            .keys()
-            .filter(|pkg| selected.contains(pkg))
-            .cloned()
-            .collect();
-        let Some(review) = review_skills(config, manifest_dir, &approved, pending)? else {
-            return Ok(None);
-        };
-        if !approved.is_empty() && !confirm(&confirmation(&approved, pending))? {
+        if pending.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Approval {
-            decisions: decisions_by_approval(&approved, pending, &review.skills_by_package),
-            skills_dirs: review.dirs,
-        }))
+        if !prompt.is_available() {
+            return Err(ApproveNonInteractive.into());
+        }
+        let Some(approved) = repository_scope::prompt_for_packages(pending)? else {
+            return Ok(None);
+        };
+        let pending = repository_scope::group_requests(pending.clone(), &approved);
+        let Some(review) = review_skills(config, manifest_dir, &approved, &pending)? else {
+            return Ok(None);
+        };
+        let decisions = decisions_by_approval(&approved, &pending, &review.skills_by_package);
+        Ok(Some(Approval { decisions, skills_dirs: review.dirs }))
     }
+}
+
+pub(crate) async fn prompt_approve_install_permissions<Reporter: self::Reporter + 'static>(
+    config: &'static Config,
+    install_dir: &Path,
+    store: ApprovalStore<'_>,
+) -> miette::Result<&'static Config> {
+    let auto_approve = std::env::var("PNPM_AUTO_APPROVE_BUILDS_FOR_TESTS").as_deref() == Ok("1");
+    if !auto_approve && !PromptAvailability::detect(config.ci).is_available() {
+        return Ok(config);
+    }
+    let mut pending = pending_permissions(config)?;
+    pending.exclude_denied_builds(config)?;
+    if pending.by_package.is_empty() {
+        return Ok(config);
+    }
+    let args = ApproveArgs { packages: Vec::new(), all: auto_approve, global: false };
+    let Some(approval) = args.decide::<Reporter>(&pending.by_package, config, install_dir)? else {
+        return Ok(config);
+    };
+    store.write_permission_decisions(&approval.decisions)?;
+    if !approval.skills_dirs.is_empty() {
+        store.write_skills_dirs(&approval.skills_dirs)?;
+    }
+    clear_decided(pending.scan, &approval.decisions)?;
+
+    let approved_config = store.config_with_approvals(config)?;
+    let build_packages = pending_builds_approved(&approval.decisions, &pending.by_package);
+    if !build_packages.is_empty() {
+        let rebuild_state = State::init(install_dir.join("package.json"), approved_config, true)
+            .wrap_err("initialize the install approval state")?;
+        let selection =
+            RebuildSelection { snapshots: None, names: Some(build_packages), projects: Vec::new() };
+        run_rebuild::<Reporter>(&rebuild_state, selection, None).await?;
+    }
+    Ok(approved_config)
 }
 
 pub(crate) fn package_choices(pending: &BTreeMap<String, Capabilities>) -> Vec<(String, String)> {
@@ -198,147 +306,15 @@ pub(crate) fn package_choices(pending: &BTreeMap<String, Capabilities>) -> Vec<(
         .collect()
 }
 
-fn prompt_for_packages(
-    pending: &BTreeMap<String, Capabilities>,
-) -> miette::Result<Option<Vec<String>>> {
-    prompt_for_choices("Choose which packages to approve", &package_choices(pending))
-}
-
-/// The interactive skills review of an approval: the first-run
-/// `skills.dirs` prompt, and one skill checkbox per approved package.
-#[derive(Default)]
-struct SkillsReview {
-    /// The `skills` decision per package, overriding the all-or-nothing one
-    /// the package selection would write.
-    skills_by_package: BTreeMap<String, SkillsPermission>,
-    /// The `skills.dirs` answer, or empty when the user picked none —
-    /// recording nothing keeps the detected directories.
-    dirs: Vec<String>,
-}
-
-fn review_skills(
-    config: &'static Config,
-    manifest_dir: &Path,
-    approved: &BTreeSet<String>,
-    pending: &BTreeMap<String, Capabilities>,
-) -> miette::Result<Option<SkillsReview>> {
-    let skills_pending: Vec<&String> = approved
-        .iter()
-        .filter(|pkg| {
-            pending
-                .get(*pkg)
-                .is_some_and(|capabilities| capabilities.contains(&PermissionCapability::Skills))
-        })
-        .collect();
-    if skills_pending.is_empty() {
-        return Ok(Some(SkillsReview::default()));
-    }
-
-    let options = skill_approval_options(config, manifest_dir)
-        .map_err(Report::new)
-        .wrap_err("find the skills of the packages awaiting approval")?;
-
-    let labels = disambiguated_labels(pending.keys().map(String::as_str));
-    let Some(skills_by_package) =
-        collect_package_skill_decisions(&skills_pending, &labels, &options.skills_by_key)?
-    else {
-        return Ok(None);
-    };
-
-    let Some(dirs) = resolve_skills_dirs(config, &skills_by_package, &options.detected_dirs)?
-    else {
-        return Ok(None);
-    };
-
-    Ok(Some(SkillsReview { skills_by_package, dirs }))
-}
-
-fn collect_package_skill_decisions(
-    skills_pending: &[&String],
-    labels: &BTreeMap<&str, String>,
-    skills_by_key: &BTreeMap<String, Vec<String>>,
-) -> miette::Result<Option<BTreeMap<String, SkillsPermission>>> {
-    let mut skills_by_package = BTreeMap::new();
-    for &pkg in skills_pending {
-        let skills = skills_by_key
-            .get(pkg.as_str())
-            .cloned()
-            .unwrap_or_default();
-        match prompt_for_package_skills(&labels[pkg.as_str()], &skills)? {
-            SkillPromptOutcome::Cancelled => return Ok(None),
-            SkillPromptOutcome::Undiscovered => {}
-            SkillPromptOutcome::Decided(decision) => {
-                skills_by_package.insert(pkg.clone(), decision);
-            }
-        }
-    }
-    Ok(Some(skills_by_package))
-}
-
-fn resolve_skills_dirs(
-    config: &Config,
-    skills_by_package: &BTreeMap<String, SkillsPermission>,
-    detected_dirs: &[String],
-) -> miette::Result<Option<Vec<String>>> {
-    if config.skills_dirs.is_none()
-        && skills_by_package.values().any(SkillsPermission::links_any)
-        && !detected_dirs.is_empty()
-        && can_prompt()
-    {
-        return prompt_for_skills_dirs(detected_dirs);
-    }
-    Ok(Some(Vec::new()))
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum SkillPromptOutcome {
-    /// The user selected skills or unselected all of them, or the package
-    /// ships one skill, which approving the package approves.
-    Decided(SkillsPermission),
-    /// No skills were discovered for this package, so it cannot be reviewed.
-    Undiscovered,
-    /// The user cancelled the prompt.
-    Cancelled,
-}
-
-pub(crate) fn prompt_for_package_skills(
-    label: &str,
-    skills: &[String],
-) -> miette::Result<SkillPromptOutcome> {
-    match skills.len() {
-        0 => return Ok(SkillPromptOutcome::Undiscovered),
-        1 => return Ok(SkillPromptOutcome::Decided(SkillsPermission::All(true))),
-        _ => {}
-    }
-    let choices: Vec<(String, String)> = skills
-        .iter()
-        .map(|skill| (skill.clone(), skill.clone()))
-        .collect();
-    let prompt = format!("Choose which of {label}'s agent skills to link");
-    let Some(selected) = prompt_for_choices(&prompt, &choices)? else {
-        return Ok(SkillPromptOutcome::Cancelled);
-    };
-    let decision = if selected.is_empty() {
-        SkillsPermission::All(false)
-    } else {
-        SkillsPermission::Chosen(selected)
-    };
-    Ok(SkillPromptOutcome::Decided(decision))
-}
-
-fn prompt_for_skills_dirs(detected_dirs: &[String]) -> miette::Result<Option<Vec<String>>> {
-    let choices: Vec<(String, String)> = detected_dirs
-        .iter()
-        .map(|dir| (dir.clone(), dir.clone()))
-        .collect();
-    prompt_for_choices("Choose where the approved agent skills are linked", &choices)
-}
-
-/// Whether the current run can prompt. Under CI, or when the input is not a
-/// terminal, a prompt is skipped and answered another time.
-fn can_prompt() -> bool {
-    !is_ci() && stdin_is_terminal().unwrap_or(false)
-}
+#[derive(Debug, derive_more::Display, derive_more::Error, miette::Diagnostic)]
+#[display(r#""pnpm approve" without package arguments or --all requires an interactive terminal"#)]
+#[diagnostic(
+    code(ERR_PNPM_APPROVE_NON_INTERACTIVE),
+    help(
+        r#"Run "pnpm approve" in an interactive terminal outside CI, pass --all, or pass the package names to approve (<pkg>) or deny (!<pkg>)."#
+    )
+)]
+pub(super) struct ApproveNonInteractive;
 
 #[cfg(test)]
 mod tests;

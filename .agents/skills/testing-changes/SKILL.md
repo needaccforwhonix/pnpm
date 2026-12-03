@@ -1,6 +1,6 @@
 ---
 name: testing-changes
-description: Run the tests that cover a change in the pnpm repository, in the Rust workspace (pnpm/, pnpr/) or the TypeScript CLI (pnpm11/), and recognize the cases where a scoped run passes without testing anything. Use whenever verifying a change before committing or pushing, or when deciding what to run after an edit.
+description: Run the tests that cover a change in the pnpm repository, in the Rust workspace (pnpm/, pnpr/) or the TypeScript and JavaScript packages and scripts, and recognize the cases where a scoped run passes without testing anything. Use whenever verifying a change before committing or pushing, or when deciding what to run after an edit.
 ---
 
 # Testing a change
@@ -31,27 +31,18 @@ For anything narrower, `pnpm test:rust` (`node pnpm/scripts/run-rust-tests.mjs`)
 - **Killed runs leak fixtures.** An interrupted run abandons temp trees, each holding a per-test store. `just sweep-test-temp` clears the ones older than an hour.
 - **`known_failures` modules** hold ported tests for unimplemented behavior; `just known-failures` lists them. A failure there is expected, a pass is not.
 
-Do not reach for nextest's `rdeps()` to widen a selection. `pnpm-cli` holds a third of the workspace's tests and sits downstream of nearly every crate, so `rdeps()` on anything core selects 84% or more of the suite. Restructuring that target is [pnpm/pnpm#14984](https://github.com/pnpm/pnpm/issues/14984).
+`pnpm test:rust-affected` also runs the CLI end-to-end modules listed for the changed crate in `E2E_AREAS` in `pnpm/scripts/test-affected.mjs`. For `pnpm-lockfile` that is the `add`, `install`, `update` and related modules. The mapping is explicit because the tests spawn the CLI, so no call edge connects a test to the crate it covers. Add a module to the map when a crate's observable effects are asserted in a suite file that is missing from it.
 
-## TypeScript (`pnpm11/`)
+Registry-backed helpers live in `pnpm-testing-utils-registry`, not in the shared `pnpm-testing-utils` harness. Keeping `pnpr` out of the shared crate narrows the static `rdeps()` fan-out for core crates. Both harness crates are workspace-wide changes, so edits to either refuse scoping.
 
-```sh
-pnpm --filter <package_name> test                                 # one package
-pnpm --filter <package_name> test <file_path>                     # one file
-pnpm --filter <package_name> test <file_path> -t <name_pattern>   # one case
-```
+`pnpm-cli` sits downstream of the core crates, so `rdeps()` on a core crate selects the whole CLI suite. Do not use it to widen a day-to-day selection. Use the crate-to-module map and the smoke profile instead.
 
-The end-to-end tests in `pnpm11/pnpm/test/` run the **bundled** `pnpm11/pnpm/dist/pnpm.mjs`, not each package's `lib/`. After changing any TypeScript package, rebuild the bundle before running them:
+## TypeScript and JavaScript
 
 ```sh
-pnpm --filter pnpm run compile
+pnpm --filter get-pnpm test                  # builds with tsc, then runs node:test
+node --test .github/scripts/bump.test.mjs   # a script's sibling test
 ```
-
-Skip that and the run tests the previous bundle, passing without ever touching your change.
-
-## Both stacks
-
-A bug present in both pnpm v11 and v12 is fixed in both, so it is tested in both. Run the TypeScript test for the scenario and the Rust test for the same scenario before calling the fix done.
 
 ## Reporting
 

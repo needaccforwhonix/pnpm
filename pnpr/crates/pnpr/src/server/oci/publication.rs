@@ -1,11 +1,29 @@
 use super::{
-    Digest, ErrorCode, ImageDocument, MAX_MANIFEST_REFERENCES, Manifest, ManifestEntry, Refusal,
+    Digest,
+    ErrorCode,
+    ImageDocument,
+    MAX_MANIFEST_REFERENCES,
+    Manifest,
+    ManifestEntry,
+    Refusal,
     now_millis,
 };
 use crate::server::{
-    Action, AppState, Identity, RegistrySource, authorize,
-    documents::{HostedArtifact, stage_hosted_artifact_on},
-    publishing::{PublishTarget, StagedPublish, resolve_publish_target_for},
+    Action,
+    AppState,
+    Identity,
+    RegistrySource,
+    authorize_package,
+    documents::{
+        HostedArtifact,
+        HostedTarget,
+        stage_hosted_artifact_on,
+    },
+    publishing::{
+        PublishTarget,
+        StagedPublish,
+        resolve_publish_target_for,
+    },
 };
 use axum::body::Bytes;
 use pnpr_error::RegistryError;
@@ -14,37 +32,62 @@ use pnpr_package_name::CanonicalPackageName;
 use pnpr_registry::Ecosystem;
 use pnpr_storage::{
     BlobId,
-    metadata::{ArtifactBlob, BlobLookup, BlobRef, BlobState, MappedArtifact},
+    database::{
+        ArtifactBlob,
+        BlobLookup,
+        BlobRef,
+        BlobState,
+        MappedArtifact,
+    },
 };
 use std::collections::HashSet;
 
 pub(in crate::server) struct OciPublication {
     pub(super) key: CanonicalPackageName,
-    org: String,
+    namespace: String,
+    /// The hosted registry whose `publish` rule admitted [`Self::publisher`].
+    registry: String,
+    publisher: Identity,
     bytes: Bytes,
     manifest: Manifest,
     pub(super) digest: Digest,
     reference: String,
 }
 
-pub(in crate::server) fn authorize_publication(
+/// The repository a push writes to, once the caller is allowed to publish it.
+pub(in crate::server) struct OciTarget {
+    pub(in crate::server) key: CanonicalPackageName,
+    pub(in crate::server) namespace: String,
+    /// The hosted registry whose `publish` rule admitted [`Self::publisher`].
+    pub(in crate::server) registry: String,
+    pub(in crate::server) publisher: Identity,
+}
+
+pub(in crate::server) async fn authorize_publication(
     state: &AppState,
     identity: &Identity,
     registry: Option<&str>,
     name: &str,
-) -> Result<(CanonicalPackageName, String), Refusal> {
+) -> Result<OciTarget, Refusal> {
+    let target = publication_target(state, identity, registry, name)?;
+    let hosted = RegistrySource::Hosted(target.registry.clone());
+    let (key, namespace) = (target.key.as_str(), Some(target.namespace.as_str()));
+    authorize_package(state, identity, &hosted, key, Action::Publish, namespace).await?;
+    Ok(target)
+}
+
+/// The hosted repository a push of `name` lands on, before any `publish` check.
+fn publication_target(
+    state: &AppState,
+    identity: &Identity,
+    registry: Option<&str>,
+    name: &str,
+) -> Result<OciTarget, Refusal> {
     let key = CanonicalPackageName::parse(name, Ecosystem::Oci)
         .map_err(|_| Refusal::new(ErrorCode::NameInvalid, "not a valid repository name"))?;
     match resolve_publish_target_for(state, identity, registry, Ecosystem::Oci, key.as_str()) {
-        PublishTarget::Hosted { source, org } => {
-            authorize(
-                state,
-                identity,
-                &RegistrySource::Hosted(source),
-                key.as_str(),
-                Action::Publish,
-            )?;
-            Ok((key, org))
+        PublishTarget::Hosted { source, namespace } => {
+            Ok(OciTarget { key, namespace, registry: source, publisher: identity.clone() })
         }
         PublishTarget::Denied(err) => Err(err.into()),
         PublishTarget::Reject(reason) => Err(Refusal::new(ErrorCode::Denied, reason)),
@@ -54,7 +97,7 @@ pub(in crate::server) fn authorize_publication(
 
 impl OciPublication {
     pub(in crate::server) fn new(
-        target: (CanonicalPackageName, String),
+        target: OciTarget,
         reference: String,
         bytes: Bytes,
         content_type: Option<&str>,
@@ -78,16 +121,17 @@ impl OciPublication {
         }
         let manifest = Manifest::parse(&bytes, content_type)
             .map_err(|err| Refusal::new(ErrorCode::ManifestInvalid, err.to_string()))?;
-        Ok(Self { key: target.0, org: target.1, bytes, manifest, digest, reference })
+        let OciTarget { key, namespace, registry, publisher } = target;
+        Ok(Self { key, namespace, registry, publisher, bytes, manifest, digest, reference })
     }
 
     pub(in crate::server) fn key(&self) -> &CanonicalPackageName {
         &self.key
     }
 
-    /// The organization whose catalog the image is published into.
-    pub(in crate::server) fn org(&self) -> &str {
-        &self.org
+    /// The hosted namespace the image is published into.
+    pub(in crate::server) fn namespace(&self) -> &str {
+        &self.namespace
     }
 
     pub(super) fn subject(&self) -> Option<Digest> {
@@ -95,7 +139,7 @@ impl OciPublication {
     }
 
     pub(in crate::server) async fn stage(self, state: &AppState) -> Result<StagedPublish, Refusal> {
-        let storage = state.inner.storage.for_hosted(&self.org, Ecosystem::Oci);
+        let storage = state.inner.storage.for_hosted(&self.namespace, Ecosystem::Oci);
         // The blobs the manifest references are read with the document, and
         // the commit is refused if a reclaim takes one of them after this.
         let referenced = self.referenced_digests()?;
@@ -108,28 +152,31 @@ impl OciPublication {
         };
         let mut base = storage.read_hosted_document_for_publish(&self.key, &lookup).await?;
         let references = self.check_referenced_blobs(&referenced, &mut base.artifacts)?;
-        let addition = self.document_addition();
-        let children: Vec<Digest> = if pnpr_oci::media_type::is_index(self.manifest.media_type()) {
-            self.manifest
-                .references()
-                .map(|descriptor| descriptor.digest.clone())
-                .collect()
+        let children = if pnpr_oci::media_type::is_index(self.manifest.media_type()) {
+            referenced
         } else {
             Vec::new()
         };
         let refuse = |stored: &ImageDocument| refuse_missing_children(stored, &children);
+        let addition = self.document_addition(children.clone());
         let filename = self.digest.blob_filename();
         let artifact = HostedArtifact { filename: &filename, bytes: &self.bytes, references };
-        stage_hosted_artifact_on(state, &self.org, &self.key, artifact, base, &refuse, addition)
+        let target = HostedTarget {
+            namespace: &self.namespace,
+            registry: &self.registry,
+            publisher: &self.publisher,
+        };
+        stage_hosted_artifact_on(state, &target, &self.key, artifact, base, &refuse, addition)
             .await
             .map_err(Into::into)
     }
-    fn document_addition(&self) -> ImageDocument {
-        let mut addition = ImageDocument::new(self.key.as_str());
+    fn document_addition(&self, children: Vec<Digest>) -> ImageDocument {
+        let mut addition = ImageDocument::new(self.key.as_str().to_owned());
         addition.insert_manifest(ManifestEntry {
             digest: self.digest.clone(),
             media_type: self.manifest.media_type().to_string(),
             size: self.bytes.len() as u64,
+            children,
             referrer: Some(self.manifest.referrer_metadata()),
         });
         if Digest::parse(&self.reference).is_err() {

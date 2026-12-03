@@ -4,23 +4,38 @@
 //!
 //! A namespace stores each archive's bytes once, under an incarnation of
 //! their identity, and its metadata maps every published file to one (see
-//! [`pnpr_storage::metadata::BlobRow`]). A collection reclaims what no file
+//! [`pnpr_storage::database::BlobRow`]). A collection reclaims what no file
 //! maps: the bytes of unpublished versions and packages, image blobs no
 //! retained manifest reaches, incarnations a refused or interrupted publish
 //! stored, and reclaims that stopped before they finished. Every removal is
-//! fenced by the metadata database, never by timing, so a commit that
+//! fenced by the database, never by timing, so a commit that
 //! depends on bytes being removed is refused rather than left pointing at
 //! nothing.
 
 pub(crate) mod images;
 pub(crate) mod liveness;
 
-use crate::{Config, Ecosystem, RegistryError, Result};
-use pnpr_storage::{
-    Storage, StoredArchive,
-    metadata::{BlobRef, BlobRow, BlobState, Uncommitted},
+use crate::{
+    Config,
+    Ecosystem,
+    RegistryError,
+    Result,
 };
-use std::{collections::BTreeMap, time::Duration};
+use pnpr_storage::{
+    Storage,
+    StoredArchive,
+    database::{
+        BlobRef,
+        BlobRow,
+        BlobState,
+        Uncommitted,
+    },
+};
+use std::{
+    collections::BTreeMap,
+    time::Duration,
+};
+use tracing::Instrument as _;
 
 /// What `pnpr gc` collects, and how.
 #[derive(Debug, Default, Clone)]
@@ -53,20 +68,31 @@ impl GcReport {
 pub async fn collect_archives(config: &Config, options: &GcOptions) -> Result<GcReport> {
     let registries = selected_registries(config, options)?;
     let storage = Storage::from_config(&config.storage)?;
+    if options.dry_run {
+        storage.check_hosted_layout().await?;
+    } else {
+        storage.ensure_hosted_layout().await?;
+    }
     let mut report = GcReport::default();
-    for (org, ecosystem) in registries {
-        let view = storage.for_hosted(&org, ecosystem);
+    for (namespace, ecosystem) in registries {
+        let view = storage.for_hosted(&namespace, ecosystem);
         let collection = Collection {
             storage: &view,
             manifest_limit: config.http.oci.max_manifest_bytes,
             lease: config.gc.lease,
         };
-        report.add(collection.run(options).await?);
+        let span = tracing::info_span!(
+            target: "pnpr::audit",
+            "archive collection",
+            namespace = %namespace,
+            ecosystem = %ecosystem,
+        );
+        report.add(collection.run(options).instrument(span).await?);
     }
     Ok(report)
 }
 
-/// The `(org, ecosystem)` namespaces of the registries `options` selects,
+/// The `(namespace, ecosystem)` slices of the registries `options` selects,
 /// each once.
 fn selected_registries(config: &Config, options: &GcOptions) -> Result<Vec<(String, Ecosystem)>> {
     let names: Vec<&String> = if options.registries.is_empty() {
@@ -86,15 +112,15 @@ fn selected_registries(config: &Config, options: &GcOptions) -> Result<Vec<(Stri
             .ok_or_else(|| RegistryError::BadRequest {
                 reason: format!("{name:?} is not a concrete registry"),
             })?;
-        let namespace = (hosted.org.clone(), ecosystem);
-        if !selected.contains(&namespace) {
-            selected.push(namespace);
+        let slice = (hosted.namespace.clone(), ecosystem);
+        if !selected.contains(&slice) {
+            selected.push(slice);
         }
     }
     Ok(selected)
 }
 
-/// One `(org, ecosystem)` namespace being collected.
+/// One `(namespace, ecosystem)` slice being collected.
 pub(crate) struct Collection<'storage> {
     /// The namespace's view of the hosted store.
     pub(crate) storage: &'storage Storage,
@@ -109,10 +135,8 @@ impl Collection<'_> {
     /// rest to run; the first failure is returned.
     pub(crate) async fn run(&self, options: &GcOptions) -> Result<GcReport> {
         if options.dry_run {
-            self.storage.check_hosted_layout().await?;
             return self.plan(options.min_age).await;
         }
-        self.storage.ensure_hosted_layout().await?;
         let mut tally = Tally::default();
         if self.storage.ecosystem() == Ecosystem::Oci {
             let unmapped = self.unmap_unreachable_images(options.min_age).await;
@@ -128,17 +152,21 @@ impl Collection<'_> {
     async fn reclaim_unmapped(&self) -> Result<GcReport> {
         let unmapped = self.storage.unmapped_blobs().await?;
         let ids = unmapped.keys().cloned().collect();
-        let removed = self.storage.reclaim_blobs(ids).await?;
+        let removed = self.storage.reclaim_blobs_with(ids, |blob| {
+            let size = unmapped.get(&blob.id).map_or(0, |row| row.size);
+            crate::audit!(crate::audit::Actor::NONE, "gc.remove_archive", key = %blob.key(), size, "removed archive");
+        })
+        .await?;
         Ok(report_of(&removed, |blob| unmapped.get(&blob.id).map_or(0, |row| row.size)))
     }
 
     /// Finish the reclaims that stopped more than the lease ago.
     async fn finish_stale(&self) -> Result<GcReport> {
         let finished = self.storage.finish_stale_reclaims(self.lease).await?;
-        for blob in &finished {
+        for blob in finished.keys() {
             tracing::info!(key = %blob.key(), "finished an interrupted archive reclaim");
         }
-        Ok(report_of(&finished, |_| 0))
+        Ok(GcReport { archives: finished.len(), bytes: finished.values().sum() })
     }
 
     /// Remove the stored incarnations no commit made live. One a publish on
@@ -238,7 +266,9 @@ impl Tally {
     }
 
     fn finish(self) -> Result<GcReport> {
-        self.failure.map_or(Ok(self.report), Err)
+        self.failure
+            .map(Err)
+            .unwrap_or(Ok(self.report))
     }
 }
 

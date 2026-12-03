@@ -1,6 +1,22 @@
-pub use remote::{RemoteCacheSettings, RemoteSideEffectsCacheSettings};
+pub use pnpm_resolving_resolver_base::{
+    PackageExtension,
+    PeerDependencyMeta,
+    ReleaseToolEntry,
+};
+pub use remote::{
+    RemoteCacheSettings,
+    RemoteSideEffectsCacheSettings,
+};
 
-use super::{AuditLevel, BTreeMap, Deserialize, Deserializer, HashMap, IndexMap, overlay_some};
+use super::{
+    AuditLevel,
+    BTreeMap,
+    Deserialize,
+    Deserializer,
+    HashMap,
+    IndexMap,
+    overlay_some,
+};
 
 mod remote;
 
@@ -223,7 +239,7 @@ pub const DEFAULT_RUST_DIST_SERVER: &str = "https://static.rust-lang.org";
 
 /// `lockfile` as written: either a bare boolean, or the section that turns
 /// the lockfile on and configures what it records.
-#[derive(Debug, PartialEq, serde::Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum LockfileSetting {
     Enabled(bool),
@@ -231,16 +247,17 @@ pub enum LockfileSetting {
 }
 
 /// What the lockfile records beyond the resolved dependency graph.
-#[derive(Debug, Default, PartialEq, serde::Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct LockfileSettings {
     pub include_resolution_settings: Option<bool>,
     pub integrity_target: Option<pnpm_lockfile::IntegrityTarget>,
+    pub format: Option<pnpm_lockfile::LockfileFormat>,
 }
 
 /// `sideEffectsCache` as written: either a bare boolean, or the declaration
-/// carrying all three parts.
-#[derive(Debug, PartialEq, serde::Serialize, Deserialize)]
+/// carrying all its parts.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(untagged)]
 pub enum SideEffectsCacheSetting {
     Enabled(bool),
@@ -250,9 +267,44 @@ pub enum SideEffectsCacheSetting {
     Settings(Box<SideEffectsCacheSettings>),
 }
 
-/// Where a dependency's build output may be reused from: this machine, and —
-/// through [`Self::remote`] — other machines in the same organization.
-#[derive(Debug, Default, PartialEq, serde::Serialize, Deserialize)]
+/// Written by hand so that an error inside the object form, such as the
+/// per-package form of a `key` field, reaches the user instead of an
+/// untagged enum's "did not match any variant".
+impl<'de> Deserialize<'de> for SideEffectsCacheSetting {
+    fn deserialize<Source: Deserializer<'de>>(deserializer: Source) -> Result<Self, Source::Error> {
+        struct SettingVisitor;
+        impl<'de> serde::de::Visitor<'de> for SettingVisitor {
+            type Value = SideEffectsCacheSetting;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a boolean or a sideEffectsCache object")
+            }
+
+            fn visit_bool<Failure: serde::de::Error>(
+                self,
+                enabled: bool,
+            ) -> Result<Self::Value, Failure> {
+                Ok(SideEffectsCacheSetting::Enabled(enabled))
+            }
+
+            fn visit_map<Entries: serde::de::MapAccess<'de>>(
+                self,
+                map: Entries,
+            ) -> Result<Self::Value, Entries::Error> {
+                SideEffectsCacheSettings::deserialize(serde::de::value::MapAccessDeserializer::new(
+                    map,
+                ))
+                .map(Box::new)
+                .map(SideEffectsCacheSetting::Settings)
+            }
+        }
+        deserializer.deserialize_any(SettingVisitor)
+    }
+}
+
+/// Where a dependency's build output may be reused from: this machine, and,
+/// through [`Self::remote`], other machines in the same organization.
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SideEffectsCacheSettings {
     /// Restore a package's build from the cache when one is present.
@@ -262,6 +314,56 @@ pub struct SideEffectsCacheSettings {
     pub remote: Option<RemoteSideEffectsCacheSettings>,
     /// See [`Config::side_effects_cache_exclude`](crate::settings::Config::side_effects_cache_exclude).
     pub exclude: Option<Vec<String>>,
+    /// See [`Config::side_effects_cache_key`](crate::settings::Config::side_effects_cache_key).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<SideEffectsCacheKeySettings>,
+    /// Set for a declaration from the environment or an `updateConfig`
+    /// hook, where an omitted `read` or `write` keeps the value it had.
+    /// In a configuration file an omitted gate is `true`.
+    #[serde(skip)]
+    pub(crate) keeps_omitted_gates: bool,
+}
+
+/// `sideEffectsCache.key`: what a project adds to, or leaves out of, the
+/// side-effects cache key of its dependency builds. A source that sets one
+/// field leaves the other as it was.
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct SideEffectsCacheKeySettings {
+    /// Names of environment variables whose values are hashed into the key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<ForEveryPackage<Vec<String>>>,
+    /// Leave the Node.js major out of the key's host part.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude_node_version: Option<ForEveryPackage<bool>>,
+}
+
+impl SideEffectsCacheKeySettings {
+    pub(crate) fn overlay(&mut self, other: Self) {
+        overlay_some(&mut self.env, other.env);
+        overlay_some(&mut self.exclude_node_version, other.exclude_node_version);
+    }
+}
+
+/// A value of a `sideEffectsCache.key` field that applies to every package.
+///
+/// The field can later also take a map of package patterns. Until then a
+/// map fails to parse with an error that says so, so that a configuration
+/// written for the map form is not read as something else.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(transparent)]
+pub struct ForEveryPackage<Value>(pub Value);
+
+impl<'de, Value: serde::de::DeserializeOwned> Deserialize<'de> for ForEveryPackage<Value> {
+    fn deserialize<Source: Deserializer<'de>>(deserializer: Source) -> Result<Self, Source::Error> {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        if raw.is_object() {
+            return Err(serde::de::Error::custom(
+                "a map of package patterns is not supported yet in sideEffectsCache.key",
+            ));
+        }
+        serde_json::from_value(raw).map(ForEveryPackage).map_err(serde::de::Error::custom)
+    }
 }
 
 /// `audit` entry: settings that tune `pnpm audit`. Supersedes the
@@ -363,7 +465,7 @@ pub struct TaskSettings {
     ///
     /// A task with no declaration behaves as `dependsOn: ['^<its own
     /// name>']`. An entry with `dependsOn` omitted declares an empty
-    /// dependency list — the task depends on nothing and may start
+    /// dependency list, the task depends on nothing and may start
     /// immediately.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub depends_on: Option<Vec<String>>,
@@ -404,16 +506,6 @@ pub struct TaskSettings {
     pub unknown: IndexMap<String, serde_json::Value>,
 }
 
-impl pnpm_workspace_task_scheduler::TaskDeclaration for TaskSettings {
-    fn depends_on(&self) -> Option<&[String]> {
-        self.depends_on.as_deref()
-    }
-
-    fn concurrency(&self) -> Option<i64> {
-        self.concurrency
-    }
-}
-
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 #[cfg_attr(
@@ -439,7 +531,9 @@ struct RawTaskSettings {
 
 impl<'de> Deserialize<'de> for TaskSettings {
     fn deserialize<De: Deserializer<'de>>(deserializer: De) -> Result<Self, De::Error> {
-        let raw = RawTaskSettings::deserialize(deserializer)?;
+        use serde::de::Error as _;
+        let raw = Option::<RawTaskSettings>::deserialize(deserializer)?
+            .ok_or_else(|| De::Error::custom(EMPTY_TASK_ENTRY_ERROR))?;
         let concurrency = raw.concurrency.as_ref().and_then(serde_json::Value::as_i64);
         let invalid_concurrency = raw.concurrency.filter(|value| value.as_i64().is_none());
         let priority = raw.priority.as_ref().and_then(json_i32);
@@ -461,10 +555,15 @@ impl<'de> Deserialize<'de> for TaskSettings {
     }
 }
 
+const EMPTY_TASK_ENTRY_ERROR: &str = "a `tasks` entry must be a mapping. \
+    Write `{}` for a task with no settings, or remove the entry to keep the default \
+    `dependsOn: ['^<task>']`";
+
 fn json_i32(value: &serde_json::Value) -> Option<i32> {
     value
         .as_i64()
-        .and_then(|n| i32::try_from(n).ok())
+        .map(i32::try_from)
+        .and_then(Result::ok)
 }
 
 /// `updateConfig` entry: settings that tune `pnpm update`.
@@ -516,31 +615,6 @@ pub struct PeerDependencyRules {
     pub allow_any: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_versions: Option<BTreeMap<String, String>>,
-}
-
-/// One `packageExtensions` entry: a subset of a manifest's dependency
-/// groups, merged onto every matching manifest at install time. The
-/// fields are `dependencies`, `optionalDependencies`,
-/// `peerDependencies`, and `peerDependenciesMeta`.
-#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct PackageExtension {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dependencies: Option<BTreeMap<String, String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub optional_dependencies: Option<BTreeMap<String, String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub peer_dependencies: Option<BTreeMap<String, String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub peer_dependencies_meta: Option<BTreeMap<String, PeerDependencyMeta>>,
-}
-
-/// `peerDependenciesMeta` entry shape: a single `optional` flag.
-#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct PeerDependencyMeta {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub optional: Option<bool>,
 }
 
 /// Refuse `channels` for a tool that publishes one line of builds, where

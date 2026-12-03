@@ -1,11 +1,25 @@
 use crate::{
-    EnvImporterSnapshot, EnvLockfile, PackageKey, PackageMetadata, SpecifierAndResolution,
+    EnvImporterSnapshot,
+    EnvLockfile,
+    EnvLockfileSettings,
+    PackageKey,
+    PackageMetadata,
+    SpecifierAndResolution,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{
+    BTreeMap,
+    HashMap,
+};
 
-use super::{Winner, merge_snapshot, spread, take_changed, winner};
+use super::{
+    Winner,
+    merge_snapshot,
+    spread,
+    take_changed,
+    winner,
+};
 
-/// [`crate::merge_lockfile_changes()`] for the env document — the config and
+/// [`crate::merge_lockfile_changes()`] for the env document, the config and
 /// package-manager dependencies pnpm records ahead of the project
 /// lockfile. Two branches that each added a config dependency conflict
 /// here rather than in the main document, and the same rules apply:
@@ -15,10 +29,20 @@ use super::{Winner, merge_snapshot, spread, take_changed, winner};
 pub fn merge_env_lockfile_changes(ours: &EnvLockfile, theirs: &EnvLockfile) -> EnvLockfile {
     EnvLockfile {
         lockfile_version: take_changed(&ours.lockfile_version, &theirs.lockfile_version),
+        settings: merge_env_settings(ours, theirs),
         importers: merge_env_importers(&ours.importers, &theirs.importers),
         packages: merge_plain_map(&ours.packages, &theirs.packages, spread::<PackageMetadata>),
         snapshots: merge_plain_map(&ours.snapshots, &theirs.snapshots, merge_snapshot),
     }
+}
+
+/// Sides resolved for different platforms leave a coverage no policy
+/// matches, as [`super::config::merge_settings`] does for the main document.
+fn merge_env_settings(ours: &EnvLockfile, theirs: &EnvLockfile) -> Option<EnvLockfileSettings> {
+    if ours.resolve_platforms() == theirs.resolve_platforms() {
+        return ours.settings.clone();
+    }
+    Some(EnvLockfileSettings { resolve_platforms: Some(Vec::new()) })
 }
 
 fn merge_env_importers(

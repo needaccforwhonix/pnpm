@@ -1,77 +1,17 @@
-use super::{linked_platform_to_record, recorded_platforms_match};
-use pnpm_deps_restorer::platform_selection::linked_platform_record;
-use pnpm_lockfile::Lockfile;
-use pnpm_workspace_state::WorkspaceState;
-use std::path::Path;
+use super::reference_time_moved_back;
 
-const WITH_VARIANTS: &str = "lockfileVersion: '9.0'
-importers:
-  .:
-    dependencies:
-      native:
-        specifier: 1.0.0
-        version: 1.0.0
-packages:
-  native@1.0.0:
-    resolution:
-      type: variations
-      variants:
-        - resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==}
-          targets:
-            - any: true
-        - resolution: {integrity: sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB==}
-          targets:
-            - os: linux
-              cpu: x64
-snapshots:
-  native@1.0.0: {}
-";
-
-const WITHOUT_VARIANTS: &str = "lockfileVersion: '9.0'
-importers:
-  .:
-    dependencies:
-      plain:
-        specifier: 1.0.0
-        version: 1.0.0
-packages:
-  plain@1.0.0:
-    resolution: {integrity: sha512-CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC==}
-snapshots:
-  plain@1.0.0: {}
-";
-
-fn lockfile(yaml: &str) -> Lockfile {
-    Lockfile::parse(yaml, Path::new("pnpm-lock.yaml")).unwrap().unwrap()
-}
-
-fn recorded(linked_platform: Option<&str>) -> WorkspaceState {
-    let mut state = WorkspaceState::default();
-    state.settings.linked_platform = linked_platform.map(str::to_string);
-    state
-}
-
-/// With `supportedArchitectures` unchanged, a `node_modules` with registry
-/// variants that a previous install linked on another platform, such as a
-/// glibc tree mounted into a musl container, is stale; one linked on this
-/// host's platform is not.
 #[test]
-fn a_tree_linked_on_another_platform_is_stale() {
-    let variants = lockfile(WITH_VARIANTS);
-    let host = linked_platform_record(None);
-    assert_eq!(linked_platform_to_record(&variants, None).as_deref(), Some(host.as_str()));
-    assert!(recorded_platforms_match(Some(&recorded(Some(&host))), None, Some(&variants)));
-    let other = if host.starts_with("aix-") { "linux-x64-musl" } else { "aix-ppc64" };
-    assert!(!recorded_platforms_match(Some(&recorded(Some(other))), None, Some(&variants)));
-    assert!(!recorded_platforms_match(Some(&recorded(None)), None, Some(&variants)));
-}
-
-/// A lockfile without registry variants records no linked platform, so a
-/// state pnpm v11 wrote for it is current, and pnpm v11 and this pnpm can
-/// share the project without reinstalling each other's tree.
-#[test]
-fn a_state_without_a_linked_platform_is_current_for_a_lockfile_without_variants() {
-    let plain = lockfile(WITHOUT_VARIANTS);
-    assert_eq!(linked_platform_to_record(&plain, None), None);
-    assert!(recorded_platforms_match(Some(&recorded(None)), None, Some(&plain)));
+fn reference_time_drifts_only_when_it_moves_back() {
+    let at = |value: &str| pnpm_time::parse_rfc3339(value).expect("valid");
+    let now = at("2026-03-01T00:00:00Z");
+    let early = Some("2026-01-01T00:00:00Z");
+    let late = Some("2026-02-01T00:00:00Z");
+    let ahead = Some("2026-03-01T00:05:00Z");
+    assert!(!reference_time_moved_back(early, late, now), "moved forward");
+    assert!(!reference_time_moved_back(early, early, now), "unchanged");
+    assert!(!reference_time_moved_back(early, None, now), "removed while in the past");
+    assert!(!reference_time_moved_back(None, None, now), "never set");
+    assert!(reference_time_moved_back(late, early, now), "moved back");
+    assert!(reference_time_moved_back(None, early, now), "set where the record used its own clock");
+    assert!(reference_time_moved_back(ahead, None, now), "removed while ahead of the clock");
 }

@@ -1,7 +1,25 @@
 use super::{
-    BlockPlacement, BlockSlot, COLOR_WHEEL, LifecycleEntry, LifecycleMessage, LifecycleState,
-    LifecycleStdio, RenderingContext, ReporterState, contains_path, cut_line, format_prefix,
-    format_prefix_no_trim, highlight_last_folder, lifecycle_ids, pretty_ms, printable_script_line,
+    BlockPlacement,
+    BlockSlot,
+    COLOR_WHEEL,
+    LifecycleEntry,
+    LifecycleMessage,
+    LifecycleState,
+    LifecycleStdio,
+    RenderingContext,
+    ReporterState,
+    checks::{
+        RunningScript,
+        ScriptKind,
+    },
+    contains_path,
+    cut_line,
+    format_prefix,
+    format_prefix_no_trim,
+    highlight_last_folder,
+    lifecycle_ids,
+    pretty_ms,
+    printable_script_line,
     visible_width,
 };
 use std::fmt::Write as _;
@@ -10,6 +28,10 @@ impl ReporterState {
     // --- lifecycle --------------------------------------------------------
 
     pub(super) fn on_lifecycle(&mut self, message: &LifecycleMessage) {
+        self.render_approvals_before_failure(message);
+        if self.options.lifecycle.summarize_scripts {
+            self.record_script_event(message);
+        }
         let quiet = self.options.max_log_level < crate::MaxLogLevel::Info;
         if quiet
             || ((self.options.append_only || self.options.lifecycle.stream_output)
@@ -20,9 +42,15 @@ impl ReporterState {
             self.display.frame.emit(&mut slot, msg, BlockPlacement::Scrolling);
             return;
         }
+        self.render_in_place(message);
+    }
+
+    /// Renders a script as a block that later events of the same script
+    /// redraw.
+    fn render_in_place(&mut self, message: &LifecycleMessage) {
         let (stage, dep_path, wd) = lifecycle_ids(message);
         let key = format!("{stage}:{dep_path}");
-        let collapsed = contains_path(wd, "/node_modules/") || contains_path(wd, "tmp/_tmp_");
+        let collapsed = is_dependency_dir(wd);
         let running = self.rendering.format_indented_status(
             &self.rendering.colors.magenta_bright("Running..."),
         );
@@ -38,6 +66,10 @@ impl ReporterState {
                 start: Some(now),
             });
         let exit = matches!(message, LifecycleMessage::Exit { .. });
+        if self.options.lifecycle.summarize_scripts {
+            self.collect_summarized(&key, message);
+            return;
+        }
         let msg = if self.scripts.entries[&key].collapsed {
             self.render_collapsed(&key, message, dep_path, wd)
         } else {
@@ -49,6 +81,29 @@ impl ReporterState {
         let mut slot = self.scripts.slots.remove(&key).unwrap_or_default();
         self.display.frame.emit(&mut slot, msg, BlockPlacement::Scrolling);
         self.scripts.slots.insert(key, slot);
+    }
+
+    /// Collects a summarized script's output without drawing it, since the
+    /// live checks footer shows it running. Only a failure that fails the
+    /// install prints, with all of its output.
+    fn collect_summarized(&mut self, key: &str, message: &LifecycleMessage) {
+        let LifecycleMessage::Exit { exit_code, optional, .. } = message else {
+            self.update_lifecycle_cache(key, message);
+            return;
+        };
+        if *exit_code != 0 && !*optional {
+            let msg = self.render_script(key, message);
+            self.display.frame.emit(&mut BlockSlot::default(), msg, BlockPlacement::Scrolling);
+        }
+        self.scripts.entries.remove(key);
+    }
+
+    fn render_approvals_before_failure(&mut self, message: &LifecycleMessage) {
+        if self.options.append_only
+            && matches!(message, LifecycleMessage::Exit { exit_code, .. } if *exit_code != 0)
+        {
+            self.render_pending_approvals();
+        }
     }
 
     pub(super) fn update_lifecycle_cache(&mut self, key: &str, message: &LifecycleMessage) {
@@ -78,7 +133,9 @@ impl ReporterState {
         let time = self.scripts.entries
             .get(key)
             .and_then(|e| e.start)
-            .map(|start| pretty_ms(start.elapsed().as_millis()))
+            .map(|start| start.elapsed())
+            .map(|elapsed| elapsed.as_millis())
+            .map(pretty_ms)
             .unwrap_or_default();
         if exit_code == 0 {
             self.rendering.format_indented_status(&self.rendering.colors.magenta_bright(&format!(
@@ -143,7 +200,9 @@ impl ReporterState {
         let time = self.scripts.entries
             .get(key)
             .and_then(|e| e.start)
-            .map(|start| pretty_ms(start.elapsed().as_millis()))
+            .map(|start| start.elapsed())
+            .map(|elapsed| elapsed.as_millis())
+            .map(pretty_ms)
             .unwrap_or_default();
         if *exit_code == 0 {
             return format!("{label}, done in {time}");
@@ -165,6 +224,9 @@ impl ReporterState {
         let aggregate_output = self.options.lifecycle.aggregate_output
             || self.options.max_log_level < crate::MaxLogLevel::Info;
         if !aggregate_output {
+            if self.options.lifecycle.summarize_scripts {
+                return self.stream_summarized(message);
+            }
             return Some(self.stream_lifecycle(message));
         }
         let (stage, dep_path, wd) = lifecycle_ids(message);
@@ -190,15 +252,16 @@ impl ReporterState {
     ) -> Option<String> {
         let buffered = self.scripts.buffers.remove(key).unwrap_or_default();
         let LifecycleMessage::Exit { exit_code, optional, .. } = message else { unreachable!() };
-        if (*exit_code == 0 && self.options.max_log_level < crate::MaxLogLevel::Info)
-            || (*optional && self.options.max_log_level == crate::MaxLogLevel::Error)
-        {
+        if self.options.lifecycle.summarize_scripts && *exit_code == 0 {
+            return self.summarized_success_block(&buffered);
+        }
+        if self.withholds_aggregated_exit(*exit_code, *optional) {
             return None;
         }
-        let mut lines = Vec::new();
-        for buffered in buffered {
-            lines.push(self.stream_lifecycle(&buffered));
-        }
+        let mut lines: Vec<String> = buffered
+            .iter()
+            .map(|buffered| self.stream_lifecycle(buffered))
+            .collect();
         let exit_line = self.stream_lifecycle(message);
         if *optional && self.options.max_log_level < crate::MaxLogLevel::Info {
             lines.push(format!("{exit_line} (skipped as optional)"));
@@ -206,6 +269,84 @@ impl ReporterState {
             lines.push(exit_line);
         }
         Some(lines.join("\n"))
+    }
+
+    /// Whether an aggregated script prints nothing at the configured log
+    /// level: a success below `info`, or an optional failure at `error`.
+    fn withholds_aggregated_exit(&self, exit_code: i32, optional: bool) -> bool {
+        let level = self.options.max_log_level;
+        (exit_code == 0 && level < crate::MaxLogLevel::Info)
+            || (optional && level == crate::MaxLogLevel::Error)
+    }
+
+    /// The aggregated block of a summarized script that succeeded: its
+    /// output without the exit line, or nothing when it printed none.
+    fn summarized_success_block(&mut self, buffered: &[LifecycleMessage]) -> Option<String> {
+        let printed = buffered
+            .iter()
+            .any(|event| matches!(event, LifecycleMessage::Stdio { .. }));
+        if !printed || self.options.max_log_level < crate::MaxLogLevel::Info {
+            return None;
+        }
+        let lines: Vec<String> = buffered
+            .iter()
+            .map(|buffered| self.stream_lifecycle(buffered))
+            .collect();
+        Some(lines.join("\n"))
+    }
+
+    /// The streamed rendering of a summarized script: its output as it
+    /// arrives, with the `$ <script>` line held back until the first output
+    /// line or a failure. A success prints no exit line, since the checks
+    /// footer lists it.
+    fn stream_summarized(&mut self, message: &LifecycleMessage) -> Option<String> {
+        let (stage, dep_path, wd) = lifecycle_ids(message);
+        let key = format!("{stage}\0{dep_path}\0{wd}");
+        if matches!(message, LifecycleMessage::Script { .. }) {
+            self.scripts.headers.insert(key, message.clone());
+            return None;
+        }
+        let header = self.scripts.headers.remove(&key);
+        if matches!(message, LifecycleMessage::Exit { exit_code: 0, .. }) {
+            return None;
+        }
+        let mut lines: Vec<String> = header
+            .iter()
+            .map(|header| self.stream_lifecycle(header))
+            .collect();
+        lines.push(self.stream_lifecycle(message));
+        Some(lines.join("\n"))
+    }
+
+    /// Records a script for the checks footer: running from its start, and
+    /// once it succeeds, as a project script or a dependency build. A
+    /// failed optional build is recorded from its
+    /// `pnpm:skipped-optional-dependency` event.
+    fn record_script_event(&mut self, message: &LifecycleMessage) {
+        let (stage, dep_path, wd) = lifecycle_ids(message);
+        let (kind, label) = if is_dependency_dir(wd) {
+            (ScriptKind::Dependency, dependency_label(dep_path).to_string())
+        } else {
+            (
+                ScriptKind::Project,
+                format!("{} {stage}", format_prefix_no_trim(&self.rendering.cwd, wd)),
+            )
+        };
+        let script = RunningScript { kind, id: dep_path, dir: wd, label: &label };
+        match message {
+            LifecycleMessage::Script { .. } => self.record_script_started(&script),
+            LifecycleMessage::Exit { exit_code, .. } => {
+                self.record_script_finished(&script);
+                if *exit_code != 0 {
+                    return;
+                }
+                match kind {
+                    ScriptKind::Dependency => self.record_dependency_built(&script),
+                    ScriptKind::Project => self.record_project_script(&label),
+                }
+            }
+            LifecycleMessage::Stdio { .. } => {}
+        }
     }
 
     pub(super) fn stream_lifecycle(&mut self, message: &LifecycleMessage) -> String {
@@ -276,4 +417,17 @@ impl LifecycleState {
         let painted = COLOR_WHEEL[idx](&rendering.colors, &format_prefix(&rendering.cwd, wd));
         format!("{painted} {}", rendering.colors.cyan_bright(stage))
     }
+}
+
+fn is_dependency_dir(wd: &str) -> bool {
+    contains_path(wd, "/node_modules/") || contains_path(wd, "tmp/_tmp_")
+}
+
+/// `name@version` of a dependency's lockfile key, without its peer and
+/// patch suffixes.
+fn dependency_label(dep_path: &str) -> &str {
+    dep_path
+        .split_once('(')
+        .map(|(label, _)| label)
+        .unwrap_or(dep_path)
 }

@@ -1,15 +1,28 @@
 use super::{
-    LocalDepContext, SpecDirs, dependency_manifests_by_dir, peers::check_recorded_peer_specs_match,
+    LocalDepContext,
+    SpecDirs,
+    children::catalog_child_is_fresh,
+    dependency_manifests_by_dir,
+    peers::check_recorded_peer_specs_match,
     project_manifests_by_dir,
 };
 use crate::install::FreshnessCheckError;
 use pnpm_catalogs_resolver::CatalogResolutionError;
 use pnpm_catalogs_types::Catalogs;
-use pnpm_lockfile::{PackageMetadata, StalenessReason};
+use pnpm_lockfile::{
+    PackageMetadata,
+    StalenessReason,
+};
 use pnpm_package_manifest::PackageManifest;
 use std::{
-    collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    collections::{
+        HashMap,
+        HashSet,
+    },
+    path::{
+        Path,
+        PathBuf,
+    },
 };
 
 #[test]
@@ -76,8 +89,6 @@ fn check_peer_spec(
 ) -> Result<(), FreshnessCheckError> {
     let dep = LocalDepContext {
         name: "lib",
-        declared_by_path: false,
-        declaration_assumed: false,
         rel_path: "lib",
         dir: Path::new("lib"),
         dirs: SpecDirs {
@@ -202,7 +213,6 @@ fn check_local_dep_peers(
 ) -> Result<(), FreshnessCheckError> {
     check_directory_dep_in_scope(
         &DirectoryDepCase {
-            declaration: Declaration::default(),
             manifest,
             metadata: serde_json::json!({
                 "resolution": { "type": "directory", "directory": "lib" },
@@ -242,16 +252,6 @@ struct DirectoryDepCase {
     /// `false` for an install without optional dependencies.
     include_optional: bool,
     catalogs: Catalogs,
-    declaration: Declaration,
-}
-
-/// How the dependency a [`DirectoryDepCase`] checks was declared.
-#[derive(Default)]
-struct Declaration {
-    /// See [`super::is_declared_by_path`].
-    by_path: bool,
-    /// See `LocalDepContext::declaration_assumed`.
-    assumed: bool,
 }
 
 fn check_directory_dep(case: &DirectoryDepCase) -> Result<(), FreshnessCheckError> {
@@ -292,6 +292,7 @@ fn check_directory_dep_in_scope(
         importer_id: ".",
         config: &config,
         workspace: crate::install::lockfile_freshness::WorkspaceProjects {
+            peer_children: &super::RecordedPeerChildren::default(),
             packages: None,
             manifests_by_dir: &manifests_by_dir,
             directory_manifests: crate::install::DirectoryManifests::none(),
@@ -303,12 +304,10 @@ fn check_directory_dep_in_scope(
             ignored: &ignored,
             frozen_lockfile: case.frozen_lockfile,
         },
-        parsed_overrides: None,
+        overrider: None,
     };
     let dep = LocalDepContext {
         name: "lib",
-        declared_by_path: case.declaration.by_path,
-        declaration_assumed: case.declaration.assumed,
         rel_path: "lib",
         dir: &dep_dir,
         dirs: SpecDirs {
@@ -436,7 +435,6 @@ fn check_dep_with_an_unresolved_entry(
     let mut manifest = serde_json::json!({ "name": "lib" });
     manifest[manifest_key] = serde_json::json!({ "is-positive": "1.0.0" });
     check_directory_dep(&DirectoryDepCase {
-        declaration: Declaration::default(),
         manifest,
         metadata: serde_json::json!({ "resolution": { "type": "directory", "directory": "lib" } }),
         snapshot: serde_json::json!({}),
@@ -481,7 +479,6 @@ fn directory_metadata() -> serde_json::Value {
 #[test]
 fn a_dependency_that_became_optional_is_outdated() {
     let result = check_directory_dep(&DirectoryDepCase {
-        declaration: Declaration::default(),
         manifest: serde_json::json!({
             "name": "lib",
             "optionalDependencies": { "is-positive": "1.0.0" },
@@ -499,7 +496,6 @@ fn a_dependency_that_became_optional_is_outdated() {
 #[test]
 fn an_install_without_optional_dependencies_ignores_the_recorded_optional_children() {
     let result = check_directory_dep(&DirectoryDepCase {
-        declaration: Declaration::default(),
         manifest: serde_json::json!({ "name": "lib" }),
         metadata: directory_metadata(),
         snapshot: serde_json::json!({ "optionalDependencies": { "is-positive": "1.0.0" } }),
@@ -514,7 +510,6 @@ fn an_install_without_optional_dependencies_ignores_the_recorded_optional_childr
 #[test]
 fn a_misconfigured_catalog_child_keeps_the_catalog_error() {
     let error = check_directory_dep(&DirectoryDepCase {
-        declaration: Declaration::default(),
         manifest: serde_json::json!({
             "name": "lib",
             "dependencies": { "is-positive": "catalog:missing" },
@@ -542,7 +537,6 @@ fn a_misconfigured_catalog_child_keeps_the_catalog_error() {
 #[test]
 fn a_peer_shadowed_dependency_is_not_resolved_through_the_catalogs() {
     let result = check_directory_dep(&DirectoryDepCase {
-        declaration: Declaration::default(),
         manifest: serde_json::json!({
             "name": "lib",
             "dependencies": { "react": "catalog:missing" },
@@ -569,7 +563,6 @@ fn a_peer_shadowed_dependency_is_not_resolved_through_the_catalogs() {
 #[test]
 fn a_dependency_that_became_optional_is_outdated_without_optional_dependencies() {
     let result = check_directory_dep(&DirectoryDepCase {
-        declaration: Declaration::default(),
         manifest: serde_json::json!({
             "name": "lib",
             "optionalDependencies": { "is-positive": "1.0.0" },
@@ -589,7 +582,6 @@ fn a_dependency_that_became_optional_is_outdated_without_optional_dependencies()
 #[test]
 fn a_dependency_that_became_optional_is_outdated_on_a_frozen_install() {
     let result = check_directory_dep(&DirectoryDepCase {
-        declaration: Declaration::default(),
         manifest: serde_json::json!({
             "name": "lib",
             "optionalDependencies": { "is-positive": "1.0.0" },
@@ -658,7 +650,6 @@ fn a_pinned_source_child_is_resolved_again_unless_frozen_on_the_same_source() {
     for (locked_spec, other_spec, locked_ref) in cases {
         let check = |spec: &str, frozen_lockfile| {
             check_directory_dep(&DirectoryDepCase {
-                declaration: Declaration::default(),
                 manifest: serde_json::json!({
                     "name": "lib",
                     "dependencies": { "is-positive": spec },
@@ -691,7 +682,6 @@ fn only_a_directory_without_a_manifest_is_described_by_its_name() {
     let describe = || {
         super::unhooked_manifest(&super::InjectedDirectory {
             dir: &dir,
-            declared_by_path: true,
             workspace_root: tmp.path(),
             manifests_by_dir: &manifests_by_dir,
         })
@@ -702,8 +692,12 @@ fn only_a_directory_without_a_manifest_is_described_by_its_name() {
     assert!(describe().is_none(), "a malformed manifest is not a missing one");
 }
 
+/// The resolver's order: a publishing project inside the workspace, even over
+/// a workspace project at the directory itself, then the directory's own
+/// manifest, and a publishing project outside the workspace only for a
+/// directory without one.
 #[test]
-fn publish_config_directory_manifest_follows_declaration_kind() {
+fn a_publish_directory_is_described_by_its_project_however_it_was_declared() {
     let tmp = tempfile::tempdir().expect("create a temporary directory");
     let workspace_root = tmp.path().join("ws");
     let ws_pkg = workspace_root.join("packages/lib");
@@ -726,24 +720,156 @@ fn publish_config_directory_manifest_follows_declaration_kind() {
     )
     .expect("write outside project manifest");
 
-    let manifests_by_dir = HashMap::new();
-    let ws_injected = super::unhooked_manifest(&super::InjectedDirectory {
-        dir: &ws_dist,
-        declared_by_path: false,
-        workspace_root: &workspace_root,
-        manifests_by_dir: &manifests_by_dir,
-    })
-    .expect("workspace publish directory resolves to parent project manifest");
-    assert_eq!(ws_injected.value()["dependencies"]["foo"], "1.0.0");
+    let dist_project = PackageManifest::from_value(
+        ws_dist.join("package.json"),
+        serde_json::json!({ "name": "lib-dist", "version": "3.0.0" }),
+    );
+    let manifests_by_dir: crate::install_state::ProjectManifestsByDir<'_> =
+        HashMap::from([(pnpm_fs::lexical_normalize(&ws_dist), &dist_project)]);
+    let describe = |dir: &Path| {
+        super::unhooked_manifest(&super::InjectedDirectory {
+            dir,
+            workspace_root: &workspace_root,
+            manifests_by_dir: &manifests_by_dir,
+        })
+        .expect("a publish directory is described")
+    };
+    assert_eq!(describe(&ws_dist).value()["dependencies"]["foo"], "1.0.0");
+    assert_eq!(describe(&outside_dist).value()["version"], "2.0.0");
+    std::fs::write(outside_dist.join("package.json"), r#"{"name":"built","version":"2.0.0"}"#)
+        .expect("write built outside manifest");
+    assert_eq!(describe(&outside_dist).value()["name"], "built");
+}
 
-    let outside_file = super::unhooked_manifest(&super::InjectedDirectory {
-        dir: &outside_dist,
-        declared_by_path: true,
-        workspace_root: &workspace_root,
-        manifests_by_dir: &manifests_by_dir,
-    })
-    .expect("file: dependency outside workspace resolves to parent publish manifest");
-    assert_eq!(outside_file.value()["version"], "2.0.0");
+/// A workspace with one directory per source a directory package's manifest
+/// can come from. Returns the workspace root and each directory.
+fn manifest_source_fixture(tmp: &Path) -> (PathBuf, Vec<PathBuf>) {
+    let workspace_root = tmp.join("ws");
+    let write = |dir: &str, basename: &str, contents: &str| {
+        let dir = workspace_root.join(dir);
+        std::fs::create_dir_all(&dir).expect("create a fixture directory");
+        std::fs::write(dir.join(basename), contents).expect("write a fixture manifest");
+    };
+    write("json", "package.json", r#"{"name":"json","dependencies":{"dep":"1.0.0"}}"#);
+    write("json5", "package.json5", "{name: 'json5', dependencies: {dep: '1.0.0'}}");
+    write("yaml", "package.yaml", "name: yaml\ndependencies:\n  dep: 1.0.0\n");
+    write(
+        "publisher",
+        "package.json",
+        r#"{"name":"publisher","publishConfig":{"directory":"dist"},"dependencies":{"dep":"1.0.0"}}"#,
+    );
+    write("publisher/dist", "package.json", r#"{"name":"publisher"}"#);
+    write("in-memory", "package.json", r#"{"name":"in-memory","version":"1.0.0"}"#);
+    write(
+        "in-memory-publisher",
+        "package.json",
+        r#"{"name":"in-memory-publisher","version":"1.0.0"}"#,
+    );
+    std::fs::create_dir_all(workspace_root.join("in-memory-publisher/dist"))
+        .expect("create the in-memory publish directory");
+    std::fs::create_dir_all(workspace_root.join("unnamed")).expect("create the bare directory");
+    let directories = [
+        "json",
+        "json5",
+        "yaml",
+        "publisher/dist",
+        "in-memory",
+        "in-memory-publisher/dist",
+        "unnamed",
+    ];
+    (
+        workspace_root.clone(),
+        directories
+            .map(|dir| workspace_root.join(dir))
+            .to_vec(),
+    )
+}
+
+#[tokio::test]
+async fn directory_manifest_reader_agrees_across_callers() {
+    let tmp = tempfile::tempdir().expect("create a temporary directory");
+    let (workspace_root, directories) = manifest_source_fixture(tmp.path());
+    let in_memory = [
+        PackageManifest::from_value(
+            workspace_root.join("in-memory/package.json"),
+            serde_json::json!({
+                "name": "in-memory",
+                "version": "1.0.0",
+                "dependencies": { "dep": "1.0.0" },
+            }),
+        ),
+        PackageManifest::from_value(
+            workspace_root.join("in-memory-publisher/package.json"),
+            serde_json::json!({
+                "name": "in-memory-publisher",
+                "version": "1.0.0",
+                "publishConfig": { "directory": "dist" },
+                "dependencies": { "dep": "1.0.0" },
+            }),
+        ),
+    ];
+    let projects: Vec<(PathBuf, &PackageManifest)> = in_memory
+        .iter()
+        .map(|manifest| {
+            (
+                manifest
+                    .path()
+                    .parent()
+                    .expect("project directory")
+                    .to_path_buf(),
+                manifest,
+            )
+        })
+        .collect();
+    let workspace_packages =
+        crate::install::workspace_state::build_workspace_packages_map_from_manifests(
+            &projects, None,
+        );
+    let resolver_projects =
+        std::sync::Arc::new(pnpm_resolving_local_resolver::WorkspaceProjectManifests::new(
+            std::sync::Arc::new(workspace_packages),
+        ));
+    let manifests_by_dir = project_manifests_by_dir(in_memory.iter(), None);
+    let consumer = workspace_root.join("app");
+    std::fs::create_dir_all(&consumer).expect("create the consumer");
+
+    for dir in &directories {
+        let resolved = pnpm_resolving_local_resolver::resolve_from_local_scheme(
+            &pnpm_resolving_local_resolver::LocalResolverContext::default(),
+            &pnpm_resolving_local_resolver::WantedLocalDependency {
+                bare_specifier: format!("file:{}", dir.display()),
+                injected: false,
+            },
+            &pnpm_resolving_local_resolver::LocalResolverOptions {
+                project_dir: consumer.clone(),
+                lockfile_dir: Some(workspace_root.clone()),
+                workspace_dir: Some(workspace_root.clone()),
+                current_pkg: None,
+                update: pnpm_resolving_local_resolver::LocalResolverUpdate::On,
+                inject_workspace_packages: false,
+                workspace_projects: Some(std::sync::Arc::clone(&resolver_projects)),
+            },
+        )
+        .await
+        .expect("resolve the directory")
+        .expect("the local resolver claims a file: specifier")
+        .manifest
+        .expect("a directory resolution carries its manifest");
+        let checked = super::unhooked_manifest(&super::InjectedDirectory {
+            dir,
+            workspace_root: &workspace_root,
+            manifests_by_dir: &manifests_by_dir,
+        })
+        .expect("the check describes the directory");
+        assert_eq!(*resolved, *checked.value(), "the manifest of {}", dir.display());
+        let expects_dependency = !dir.ends_with("unnamed");
+        assert_eq!(
+            resolved.get("dependencies").is_some(),
+            expects_dependency,
+            "the dependencies of {}",
+            dir.display(),
+        );
+    }
 }
 
 #[test]
@@ -823,6 +949,7 @@ snapshots:
         importer_id: "packages/c",
         config: &config,
         workspace: crate::install::lockfile_freshness::WorkspaceProjects {
+            peer_children: &super::RecordedPeerChildren::default(),
             packages: None,
             manifests_by_dir: &manifests_by_dir,
             directory_manifests: crate::install::DirectoryManifests::none(),
@@ -834,7 +961,7 @@ snapshots:
             ignored: &ignored,
             frozen_lockfile: false,
         },
-        parsed_overrides: None,
+        overrider: None,
     };
     let importer_c = lockfile.importers.get("packages/c").expect("packages/c importer");
     let err = super::check_directory_dependencies_freshness(&check, importer_c)
@@ -885,6 +1012,7 @@ fn check_root_with_directories(
         importer_id: ".",
         config: &config,
         workspace: crate::install::lockfile_freshness::WorkspaceProjects {
+            peer_children: &super::RecordedPeerChildren::default(),
             packages: None,
             manifests_by_dir: &manifests_by_dir,
             directory_manifests: crate::install::DirectoryManifests::none(),
@@ -896,7 +1024,7 @@ fn check_root_with_directories(
             ignored: &ignored,
             frozen_lockfile: false,
         },
-        parsed_overrides: None,
+        overrider: None,
     };
     let importer = lockfile.importers.get(".").expect("root importer");
     super::check_directory_dependencies_freshness(&check, importer)
@@ -1227,6 +1355,7 @@ snapshots:
         importer_id: "packages/c",
         config: &config,
         workspace: crate::install::lockfile_freshness::WorkspaceProjects {
+            peer_children: &super::RecordedPeerChildren::default(),
             packages: None,
             manifests_by_dir: &manifests_by_dir,
             directory_manifests: crate::install::DirectoryManifests::none(),
@@ -1238,52 +1367,308 @@ snapshots:
             ignored: &ignored,
             frozen_lockfile: false,
         },
-        parsed_overrides: None,
+        overrider: None,
     };
     let importer_c = lockfile.importers.get("packages/c").expect("packages/c importer");
     super::check_directory_dependencies_freshness(&check, importer_c)
         .expect("workspace:1 is satisfied by the project at version 1");
 }
 
-fn check_catalog_child_of_a_path_declared_dep(
-    manifest_key: &str,
-    snapshot: serde_json::Value,
-    declaration_assumed: bool,
-) -> Result<(), FreshnessCheckError> {
-    let mut manifest = serde_json::json!({ "name": "lib" });
-    manifest[manifest_key] = serde_json::json!({ "is-positive": "catalog:" });
-    check_directory_dep(&DirectoryDepCase {
-        declaration: Declaration { by_path: true, assumed: declaration_assumed },
+#[test]
+fn a_catalog_child_of_a_directory_dependency_resolves_through_the_catalogs() {
+    let check = |range: &str| {
+        check_directory_dep(&DirectoryDepCase {
+            manifest: serde_json::json!({
+                "name": "lib",
+                "dependencies": { "is-positive": "catalog:" },
+            }),
+            metadata: serde_json::json!({ "resolution": { "type": "directory", "directory": "lib" } }),
+            snapshot: serde_json::json!({ "dependencies": { "is-positive": "1.0.0" } }),
+            frozen_lockfile: true,
+            auto_install_peers: true,
+            include_optional: true,
+            catalogs: Catalogs::from([(
+                "default".to_string(),
+                std::collections::BTreeMap::from([("is-positive".to_string(), range.to_string())]),
+            )]),
+        })
+    };
+    assert!(check("1.0.0").is_ok(), "the catalog range accepts the locked version");
+    assert!(check("2.0.0").is_err(), "the catalog range rejects the locked version");
+}
+
+fn recorded_case(manifest: serde_json::Value, record: serde_json::Value) -> DirectoryDepCase {
+    let mut metadata = directory_metadata();
+    metadata["specifiers"] = record;
+    DirectoryDepCase {
         manifest,
-        metadata: serde_json::json!({ "resolution": { "type": "directory", "directory": "lib" } }),
-        snapshot,
+        metadata,
+        snapshot: serde_json::json!({ "dependencies": { "child": "1.0.0" } }),
         frozen_lockfile: true,
         auto_install_peers: true,
         include_optional: true,
         catalogs: Catalogs::new(),
-    })
+    }
 }
 
 #[test]
-fn a_recorded_catalog_child_of_a_path_declared_dependency_is_outdated_even_when_frozen() {
-    let snapshot = serde_json::json!({ "dependencies": { "is-positive": "1.0.0" } });
-    let result = check_catalog_child_of_a_path_declared_dep("dependencies", snapshot, false);
-    assert!(result.is_err(), "no resolver accepts the spec: {result:?}");
-}
-
-#[test]
-fn a_catalog_child_is_left_to_the_workspace_check_when_the_declaration_is_assumed() {
-    let snapshot = serde_json::json!({ "dependencies": { "is-positive": "1.0.0" } });
-    let result = check_catalog_child_of_a_path_declared_dep("dependencies", snapshot, true);
-    assert!(result.is_ok(), "a workspace declaration resolves the spec: {result:?}");
-}
-
-#[test]
-fn an_omitted_optional_catalog_child_of_a_path_declared_dependency_is_fresh() {
-    let result = check_catalog_child_of_a_path_declared_dep(
-        "optionalDependencies",
+fn recorded_inputs_reject_changes_that_a_locked_version_still_satisfies() {
+    let record = serde_json::json!({ "dependencies": { "child": "1.0.0" } });
+    for manifest in [
+        serde_json::json!({ "dependencies": { "child": "^1.0.0" } }),
+        serde_json::json!({ "optionalDependencies": { "child": "1.0.0" } }),
+        serde_json::json!({ "dependencies": { "child": "1.0.0" }, "dependenciesMeta": { "child": { "injected": true } } }),
         serde_json::json!({}),
-        false,
+    ] {
+        let result = check_directory_dep(&recorded_case(manifest.clone(), record.clone()));
+        assert!(result.is_err(), "{manifest}: {result:?}");
+    }
+}
+
+#[test]
+fn recorded_workspace_catalog_children_reject_catalog_range_changes() {
+    let manifest = serde_json::json!({
+        "name": "lib",
+        "dependencies": { "child": "catalog:" },
+    });
+    let mut case =
+        recorded_case(manifest, serde_json::json!({ "dependencies": { "child": "catalog:" } }));
+    case.catalogs = Catalogs::from([(
+        "default".to_string(),
+        std::collections::BTreeMap::from([("child".to_string(), "2.0.0".to_string())]),
+    )]);
+    let result = check_directory_dep(&case);
+    assert!(result.is_err(), "the changed catalog range must invalidate the snapshot: {result:?}");
+}
+
+#[test]
+fn recorded_catalog_ranges_accept_matching_injected_workspace_targets() {
+    assert!(workspace_target_child_is_fresh(&WorkspaceTargetChild {
+        workspace_name: "child",
+        workspace_version: "2.0.0",
+        bare_specifier: "2.0.0",
+        recorded_ref: "file:packages/child",
+        dep_injected: true,
+        inject_workspace_packages: false,
+    }));
+    assert!(!workspace_target_child_is_fresh(&WorkspaceTargetChild {
+        workspace_name: "child",
+        workspace_version: "1.0.0",
+        bare_specifier: "2.0.0",
+        recorded_ref: "file:packages/child",
+        dep_injected: true,
+        inject_workspace_packages: false,
+    }));
+}
+
+#[test]
+fn plain_range_workspace_children_require_a_matching_injection_mode() {
+    let linked = WorkspaceTargetChild {
+        workspace_name: "child",
+        workspace_version: "2.0.0",
+        bare_specifier: "2.0.0",
+        recorded_ref: "link:packages/child",
+        dep_injected: false,
+        inject_workspace_packages: false,
+    };
+    assert!(workspace_target_child_is_fresh(&linked));
+    assert!(workspace_target_child_is_fresh(&WorkspaceTargetChild {
+        workspace_name: "@scope/child",
+        bare_specifier: "npm:@scope/child",
+        ..linked
+    }));
+    assert!(!workspace_target_child_is_fresh(&WorkspaceTargetChild {
+        workspace_name: "other",
+        bare_specifier: "npm:@scope/child",
+        ..linked
+    }));
+    assert!(!workspace_target_child_is_fresh(&WorkspaceTargetChild {
+        workspace_version: "1.0.0",
+        ..linked
+    }));
+    assert!(!workspace_target_child_is_fresh(&WorkspaceTargetChild {
+        dep_injected: true,
+        ..linked
+    }));
+    assert!(!workspace_target_child_is_fresh(&WorkspaceTargetChild {
+        inject_workspace_packages: true,
+        ..linked
+    }));
+    let injected = WorkspaceTargetChild { recorded_ref: "file:packages/child", ..linked };
+    assert!(!workspace_target_child_is_fresh(&injected));
+    assert!(workspace_target_child_is_fresh(&WorkspaceTargetChild {
+        inject_workspace_packages: true,
+        ..injected
+    }));
+}
+
+#[test]
+fn tag_workspace_children_check_the_linked_target_name() {
+    let linked = WorkspaceTargetChild {
+        workspace_name: "child",
+        workspace_version: "2.0.0",
+        bare_specifier: "latest",
+        recorded_ref: "link:packages/child",
+        dep_injected: false,
+        inject_workspace_packages: false,
+    };
+    assert!(workspace_target_child_is_fresh(&linked));
+    assert!(workspace_target_child_is_fresh(&WorkspaceTargetChild {
+        bare_specifier: "npm:child@next",
+        ..linked
+    }));
+    assert!(!workspace_target_child_is_fresh(&WorkspaceTargetChild {
+        workspace_name: "other",
+        ..linked
+    }));
+    assert!(!workspace_target_child_is_fresh(&WorkspaceTargetChild {
+        recorded_ref: "file:packages/child",
+        ..linked
+    }));
+}
+
+#[test]
+fn plain_range_workspace_children_accept_a_link_missing_from_the_checkout() {
+    let missing = WorkspaceTargetChild {
+        workspace_name: "child",
+        workspace_version: "2.0.0",
+        bare_specifier: "^1.0.0",
+        recorded_ref: "link:packages/missing",
+        dep_injected: false,
+        inject_workspace_packages: false,
+    };
+    assert!(workspace_target_child_is_fresh(&missing));
+    assert!(!workspace_target_child_is_fresh(&WorkspaceTargetChild {
+        dep_injected: true,
+        ..missing
+    }));
+    assert!(!workspace_target_child_is_fresh(&WorkspaceTargetChild {
+        recorded_ref: "link:../outside/missing",
+        ..missing
+    }));
+    assert!(!workspace_target_child_is_fresh(&WorkspaceTargetChild {
+        recorded_ref: "link:packages/redirect/missing",
+        ..missing
+    }));
+}
+
+#[derive(Clone, Copy)]
+struct WorkspaceTargetChild<'a> {
+    workspace_name: &'a str,
+    workspace_version: &'a str,
+    bare_specifier: &'a str,
+    recorded_ref: &'a str,
+    dep_injected: bool,
+    inject_workspace_packages: bool,
+}
+
+fn workspace_target_child_is_fresh(case: &WorkspaceTargetChild<'_>) -> bool {
+    let temp = tempfile::tempdir().expect("create workspace");
+    let workspace_dir = temp.path();
+    let local_dir = workspace_dir.join("packages/lib");
+    let target_dir = workspace_dir.join("packages/child");
+    std::fs::create_dir_all(&local_dir).expect("create directory dependency");
+    std::fs::create_dir_all(&target_dir).expect("create workspace target");
+    let outside = tempfile::tempdir().expect("create outside directory");
+    let redirect = workspace_dir.join("packages/redirect");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), &redirect).expect("link redirect");
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(outside.path(), &redirect).expect("link redirect");
+    let local_manifest = PackageManifest::from_value(
+        local_dir.join("package.json"),
+        serde_json::json!({ "name": "lib" }),
     );
-    assert!(result.is_ok(), "resolution drops the optional child: {result:?}");
+    let target_manifest = PackageManifest::from_value(
+        target_dir.join("package.json"),
+        serde_json::json!({ "name": case.workspace_name, "version": case.workspace_version }),
+    );
+    let manifests_by_dir =
+        HashMap::from([(pnpm_fs::lexical_normalize(&target_dir), &target_manifest)]);
+    let catalogs = Catalogs::new();
+    let registries = pnpm_lockfile::RegistryContext::default();
+    let mut config = pnpm_config::Config::new();
+    config.workspace_dir = Some(workspace_dir.to_path_buf());
+    config.inject_workspace_packages = case.inject_workspace_packages;
+    let ignored = pnpm_matcher::create_matcher(&[]);
+    let lockfile: pnpm_lockfile::Lockfile =
+        serde_saphyr::from_str("lockfileVersion: '9.0'\nimporters: {}\n").expect("parse lockfile");
+    let canonical_paths = Box::leak(Box::default());
+    let check = crate::install::lockfile_freshness::ImporterSatisfactionCheck {
+        lockfile: &lockfile,
+        lockfile_dir: workspace_dir,
+        manifest: &local_manifest,
+        importer_id: ".",
+        config: &config,
+        workspace: crate::install::lockfile_freshness::WorkspaceProjects {
+            peer_children: &super::RecordedPeerChildren::default(),
+            packages: None,
+            manifests_by_dir: &manifests_by_dir,
+            directory_manifests: crate::install::DirectoryManifests::none(),
+            catalogs: &catalogs,
+            canonical_paths,
+            registries: &registries,
+        },
+        optional_exclusions: crate::install::lockfile_freshness::OptionalDependencyExclusions {
+            ignored: &ignored,
+            frozen_lockfile: true,
+        },
+        overrider: None,
+    };
+    let dep = LocalDepContext {
+        name: "lib",
+        rel_path: "packages/lib",
+        dir: &local_dir,
+        dirs: SpecDirs {
+            workspace_root: workspace_dir,
+            lockfile_dir: workspace_dir,
+            manifests_by_dir: &manifests_by_dir,
+            canonical_paths,
+            registries: &registries,
+        },
+        catalogs: &catalogs,
+    };
+    let snapshot: pnpm_lockfile::SnapshotEntry = serde_json::from_value(serde_json::json!({
+        "dependencies": { "child": case.recorded_ref },
+    }))
+    .expect("parse snapshot");
+    let child = pnpm_resolving_deps_resolver::DependencySpec {
+        alias: "child".to_string(),
+        bare_specifier: case.bare_specifier.to_string(),
+        optional: false,
+        injected: case.dep_injected,
+    };
+
+    catalog_child_is_fresh(&check, &dep, &snapshot, &child)
+}
+
+#[test]
+fn recorded_inputs_accept_unchanged_sources_without_interpreting_registry_resolutions() {
+    for specifier in [
+        "^1.0.0",
+        "npm:original@^1.0.0",
+        "https://example.invalid/archive.tgz",
+        "github:example/repository#commit",
+    ] {
+        let manifest = serde_json::json!({ "dependencies": { "child": specifier } });
+        let result = check_directory_dep(&recorded_case(manifest.clone(), manifest));
+        assert!(result.is_ok(), "{specifier}: {result:?}");
+    }
+}
+
+#[test]
+fn recorded_inputs_check_optional_peer_declarations_even_without_a_binding() {
+    let mut case = recorded_case(
+        serde_json::json!({ "peerDependencies": { "peer": "^1" },
+            "peerDependenciesMeta": { "peer": { "optional": true } }
+        }),
+        serde_json::json!({}),
+    );
+    case.metadata["peerDependencies"] = serde_json::json!({ "peer": "^1" });
+    case.metadata["peerDependenciesMeta"] = serde_json::json!({ "peer": { "optional": true } });
+    let unchanged = check_directory_dep(&case);
+    assert!(unchanged.is_ok(), "{unchanged:?}");
+    case.manifest["peerDependenciesMeta"] = serde_json::json!({});
+    let changed = check_directory_dep(&case);
+    assert!(changed.is_err(), "{changed:?}");
 }

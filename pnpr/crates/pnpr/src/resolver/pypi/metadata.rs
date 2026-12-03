@@ -1,4 +1,10 @@
-use super::{BTreeMap, Offered, Target, WheelMetadata, candidates_from_page};
+use super::{
+    BTreeMap,
+    Offered,
+    Target,
+    WheelMetadata,
+    candidates_from_page,
+};
 use pnpm_python_resolver::matches_published_digest;
 
 /// What a project page offers, refusing a page that is not one. The
@@ -45,8 +51,8 @@ pub(super) fn project_page_url(index: &url::Url, canonical_name: &str) -> Result
 /// page's links resolve against where it landed, not where it was asked
 /// for.
 ///
-/// The body is text, which is what both cached documents are — a Simple
-/// API page and a `METADATA` file — and what keeps the cache entry the
+/// The body is text, which is what both cached documents are (a Simple
+/// API page and a `METADATA` file) and what keeps the cache entry the
 /// size of the document rather than the decimal array JSON would make of
 /// its bytes.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -81,10 +87,4 @@ pub(super) fn verify_digest(
         ));
     }
     Ok(())
-}
-
-/// The `METADATA` inside a wheel, for an index that publishes no metadata
-/// file of its own.
-pub(super) fn metadata_from_wheel(wheel: &[u8], filename: &str) -> Result<Vec<u8>, String> {
-    pnpr_pypi::archive::metadata_from_zip(wheel, filename, pnpr_pypi::DistributionKind::Wheel)
 }

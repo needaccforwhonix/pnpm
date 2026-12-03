@@ -1,9 +1,36 @@
 use super::{
-    Algorithm, Arc, ArchiveStoreProjection, AtomicU8, AuthHeaders, BTreeMap, CARGO_CHECKSUM_FILE,
-    CafsFileInfo, Config, Deserialize, ImportIndexedDirOpts, IngestTarballToStore, Integrity,
-    IntoDiagnostic, LockedCrate, Path, PathBuf, Reporter, Result, RetryOpts, Serialize,
-    SharedReadonlyStoreIndex, SharedVerifiedFilesCache, StoreDir, StoreIndex, StoreIndexWriter,
-    StreamExt, ThrottledClient, checksum_cache, import_indexed_dir, registry_download_config,
+    Algorithm,
+    Arc,
+    ArchiveStoreProjection,
+    AtomicU8,
+    AuthHeaders,
+    BTreeMap,
+    CARGO_CHECKSUM_FILE,
+    CafsFileInfo,
+    Config,
+    CreatedSlots,
+    Deserialize,
+    ImportIndexedDirOpts,
+    IngestTarballToStore,
+    Integrity,
+    IntoDiagnostic,
+    LockedCrate,
+    Path,
+    PathBuf,
+    Reporter,
+    Result,
+    RetryOpts,
+    Serialize,
+    SharedReadonlyStoreIndex,
+    SharedVerifiedFilesCache,
+    StoreDir,
+    StoreIndex,
+    StoreIndexWriter,
+    StreamExt,
+    ThrottledClient,
+    checksum_cache,
+    import_indexed_dir,
+    registry_download_config,
     stream,
 };
 use miette::WrapErr;
@@ -13,7 +40,7 @@ use rayon::prelude::*;
 struct CargoChecksum<'a> {
     files: BTreeMap<String, String>,
     /// The registry checksum of the `.crate` archive the files came from.
-    /// Null for a package vendored from a git checkout, which has none —
+    /// Null for a package vendored from a git checkout, which has none,
     /// the same value `cargo vendor` writes for one.
     package: Option<&'a str>,
 }
@@ -29,6 +56,7 @@ pub(super) struct DownloadOptions {
     pub(super) http_client: Arc<ThrottledClient>,
     pub(super) logged_methods: Arc<AtomicU8>,
     pub(super) requester: String,
+    pub(super) created_slots: CreatedSlots,
 }
 
 /// Download every registry crate the lockfile pins into its store slot.
@@ -39,12 +67,12 @@ pub(super) struct DownloadOptions {
 pub(super) async fn download_crates<Reporter: self::Reporter + 'static>(
     mut options: DownloadOptions,
 ) -> Result<Vec<(String, PathBuf)>> {
-    let store_root = options.config.store_dir.root();
+    let store_dir = &options.config.store_dir;
     let packages = std::mem::take(&mut options.packages);
     let (mut slots, pending) = if options.config.force {
         (Vec::new(), packages)
     } else {
-        tokio::task::spawn_blocking(move || partition_complete_slots(packages, store_root))
+        tokio::task::spawn_blocking(move || partition_complete_slots(packages, store_dir))
             .await
             .into_diagnostic()
             .wrap_err("join Cargo crate slot probe task")?
@@ -52,22 +80,27 @@ pub(super) async fn download_crates<Reporter: self::Reporter + 'static>(
     if pending.is_empty() {
         return Ok(slots);
     }
+    options.created_slots.record_missing(
+        pending
+            .iter()
+            .map(|package| package.store_slot(store_dir)),
+    );
     slots.extend(download_pending_crates::<Reporter>(&options, pending).await?);
     Ok(slots)
 }
 
 fn partition_complete_slots(
     packages: Vec<LockedCrate>,
-    store_root: &Path,
+    store_dir: &StoreDir,
 ) -> (Vec<(String, PathBuf)>, Vec<LockedCrate>) {
     let (complete, pending): (Vec<LockedCrate>, Vec<LockedCrate>) = packages
         .into_par_iter()
         .partition(|package| {
-            slot_is_complete(&package.store_slot(store_root), Some(&package.checksum))
+            slot_is_complete(&package.store_slot(store_dir), Some(&package.checksum))
         });
     let slots = complete
         .into_iter()
-        .map(|package| (package.link_name(), package.store_slot(store_root)))
+        .map(|package| (package.link_name(), package.store_slot(store_dir)))
         .collect();
     (slots, pending)
 }
@@ -134,7 +167,7 @@ async fn create_crate_download(options: &DownloadOptions) -> Result<CrateDownloa
         download_template: registry_config.dl,
         retry_opts: options.config.retry_opts(),
         offline: options.config.offline,
-        tar_limits: options.config.tar_limits(),
+        tar_limits: pnpm_tarball::TarLimits::new(options.config.max_tarball_unpacked_size),
         requester: options.requester.clone(),
     })
 }
@@ -172,7 +205,7 @@ pub(super) async fn materialize<Reporter: self::Reporter + 'static>(
     options: MaterializeOptions,
 ) -> Result<(String, PathBuf)> {
     let link_name = options.package.link_name();
-    let slot = options.package.store_slot(options.store.dir.root());
+    let slot = options.package.store_slot(options.store.dir);
     let mut cas_paths = ingest_crate::<Reporter>(&options).await?;
 
     let slot_for_import = slot.clone();
@@ -286,7 +319,7 @@ impl CrateDownload {
 impl CrateStore {
     fn archive_context(&self) -> pnpm_tarball::ArchiveStoreContext<'_> {
         pnpm_tarball::ArchiveStoreContext {
-            dir: self.dir,
+            dir: std::borrow::Cow::Borrowed(self.dir),
             index: self.index.as_ref().map(Arc::clone),
             index_writer: Some(Arc::clone(&self.index_writer)),
             verify_integrity: self.verify_integrity,

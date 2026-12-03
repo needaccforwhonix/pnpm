@@ -1,13 +1,26 @@
 //! Whether the manifests on disk still agree with the lockfile.
 
 use super::{
-    Config, DependencyGroup, ImporterDepVersion, Lockfile, OptimisticRepeatInstallCheck,
-    PackageManifest, Path, ProjectSnapshot, WorkspaceState,
+    Config,
+    DependencyGroup,
+    ImporterDepVersion,
+    Lockfile,
+    OptimisticRepeatInstallCheck,
+    PackageManifest,
+    Path,
+    ProjectSnapshot,
+    WorkspaceState,
     current_lockfile::{
-        CurrentLockfile, OUTDATED_DEPS, current_records_importer, selection_has_dependencies,
+        CurrentLockfile,
+        OUTDATED_DEPS,
+        current_records_importer,
+        selection_has_dependencies,
         selection_matches_wanted_lockfile,
     },
-    freshness::{ProjectStatus, Stale},
+    freshness::{
+        ProjectStatus,
+        Stale,
+    },
     validation::manifest_digest,
 };
 use rayon::prelude::*;
@@ -38,7 +51,8 @@ pub(crate) fn manifest_stats(
         .map(|(root_dir, manifest)| {
             let digest = project_manifests
                 .recorded_digest(root_dir)
-                .map_or_else(|| manifest_digest(manifest), str::to_string);
+                .map(str::to_string)
+                .unwrap_or_else(|| manifest_digest(manifest));
             ManifestStat { root_dir, manifest, status: status(root_dir, manifest, digest) }
         })
         .collect()
@@ -54,6 +68,7 @@ pub(crate) fn held_projects_match_lockfile(
     held: &[&ManifestStat<'_>],
     current: &CurrentLockfile<'_>,
 ) -> Result<(), Stale> {
+    require_recorded_registry_routes(state, held)?;
     let lockfile = check.lockfile
         .get()
         .map_err(|_| Stale::Content("the wanted lockfile cannot be read or parsed"))?;
@@ -90,6 +105,24 @@ pub(crate) fn held_projects_match_lockfile(
         }
     };
     check_projects_content(check, wanted, held).map_err(Stale::Content)
+}
+
+fn require_recorded_registry_routes(
+    state: &WorkspaceState,
+    held: &[&ManifestStat<'_>],
+) -> Result<(), Stale> {
+    // A plain lockfile key cannot prove which registry an unrecorded project used.
+    if state.settings.installed_registry_routes.is_some()
+        && held
+            .iter()
+            .any(|stat| {
+                stat.status == ProjectStatus::Unrecorded
+                    && super::manifest_has_runtime_deps(stat.manifest)
+            })
+    {
+        return Err(Stale::SettingChanged("registryRoutes"));
+    }
+    Ok(())
 }
 
 /// The current lockfile records what `wanted` materializes for each `held`
@@ -188,6 +221,7 @@ pub(super) fn check_projects_content(
         wanted,
         linked_ctx: &linked_ctx,
         workspace: crate::install::WorkspaceProjects {
+            peer_children: &crate::install::RecordedPeerChildren::default(),
             packages: workspace_packages.as_ref(),
             manifests_by_dir: &project_manifests,
             directory_manifests: &directory_manifests,
@@ -227,7 +261,7 @@ struct ProjectContentCheck<'a> {
     linked_ctx: &'a LinkedPackagesContext<'a>,
     workspace: crate::install::WorkspaceProjects<'a>,
     ignored_optional_matcher: &'a pnpm_matcher::Matcher,
-    transforms: ManifestTransforms<'a>,
+    transforms: ManifestTransforms,
 }
 
 fn project_content_check(
@@ -248,7 +282,7 @@ fn project_content_check(
                 ignored: context.ignored_optional_matcher,
                 frozen_lockfile: false,
             },
-            parsed_overrides: context.transforms.parsed_overrides,
+            overrider: context.transforms.overrider.as_deref(),
         })
     {
         if is_outdated_linked_package(context, (root_dir, manifest), importer, &error) {
@@ -356,7 +390,7 @@ fn linked_dep_is_up_to_date(
     dep: &pnpm_lockfile::ResolvedDependencySpec,
     current_spec: &str,
 ) -> bool {
-    if matches!(dep.version, ImporterDepVersion::File(_)) {
+    if dep.version.is_file() {
         // A `file:` directory dependency or an injected workspace project: a
         // copy, not a link. Its own dependencies were compared with its
         // snapshot by the directory freshness check `check_importer_satisfies`
@@ -366,7 +400,7 @@ fn linked_dep_is_up_to_date(
     if crate::install::is_declared_local_directory(&dep.specifier) {
         // A `file:` specifier that resolved to `link:` (e.g. an
         // injected self-reference) is a local link with no
-        // `packages:` entry — up to date by construction.
+        // `packages:` entry, up to date by construction.
         return matches!(dep.version, ImporterDepVersion::Link(_));
     }
     let link_target = dep.version.as_link_target();
@@ -436,4 +470,28 @@ pub(crate) fn spec_is_distribution_tag(spec: &str) -> bool {
 /// pick-the-highest tokens.
 fn workspace_version_satisfies(version: String, range: &str) -> bool {
     pnpm_workspace_range_resolver::resolve_workspace_range(range, &[version]).is_some()
+}
+
+pub(super) fn recorded_directories_are_current(check: &OptimisticRepeatInstallCheck<'_>) -> bool {
+    if check.config.lockfile_format != pnpm_lockfile::LockfileFormat::V13 {
+        return false;
+    }
+    let Ok(Some(lockfile)) = crate::install_state::local_file_deps::recorded_lockfile(check) else {
+        return false;
+    };
+    if !lockfile.packages
+        .as_ref()
+        .is_some_and(|packages| {
+            packages
+                .values()
+                .all(|metadata| {
+                    !matches!(metadata.resolution, pnpm_lockfile::LockfileResolution::Directory(_))
+                        || metadata.specifiers.is_some()
+                })
+        })
+    {
+        return false;
+    }
+    let projects = manifest_stats(check.project_manifests, |_, _, _| ProjectStatus::Proven);
+    check_projects_content(check, &lockfile, &projects.iter().collect::<Vec<_>>()).is_ok()
 }

@@ -1,6 +1,22 @@
 use super::{
-    AuthState, Body, JSON, Request, ServiceExt, StatusCode, TempDir, Value, body_bytes, common,
-    get, header, issue_token, json, pypi_config, router_with_auth, upload_form, upload_request,
+    AuthState,
+    Body,
+    JSON,
+    Request,
+    ServiceExt,
+    StatusCode,
+    TempDir,
+    Value,
+    body_bytes,
+    common,
+    get,
+    header,
+    issue_token,
+    json,
+    pypi_config,
+    router_with_auth,
+    upload_form,
+    upload_request,
     wheel_upload,
 };
 
@@ -213,6 +229,14 @@ async fn publishers_yank_and_admins_delete_files() {
         .unwrap();
     let page: Value = serde_json::from_slice(&body_bytes(response.into_body()).await).unwrap();
     assert_eq!(page["files"], json!([]));
+    assert_eq!(
+        app.clone()
+            .oneshot(get(&format!("{file}.metadata"), None))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND,
+    );
     let corrected = common::python_wheel_with_metadata(
         "demo-pkg",
         "1.0.0",

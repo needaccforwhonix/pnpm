@@ -3,16 +3,26 @@
 //! locked children again from the new registry, so a version the new
 //! registry does not serve is not pinned from the old one.
 
-use crate::_utils::{append_workspace_yaml_key, pacquet_in, read_lockfile};
+use crate::_utils::{
+    append_workspace_yaml_key,
+    pacquet_in,
+    read_lockfile,
+};
 use assert_cmd::prelude::*;
 use command_extra::CommandExtra;
 use pnpm_lockfile::Lockfile;
-use pnpm_testing_utils::{
-    bin::{AddMockedRegistry, CommandTempCwd},
+use pnpm_testing_utils_registry::{
+    bin::{
+        AddMockedRegistry,
+        CommandTempCwd,
+    },
     registry::TestRegistry,
 };
 use pretty_assertions::assert_eq;
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::Path,
+};
 use tempfile::TempDir;
 
 /// `@pnpm.e2e/foobar@100.0.0` declares `@pnpm.e2e/foo: ^100.0.0`, a plain
@@ -113,7 +123,7 @@ fn moving_a_scope_re_resolves_its_plain_keyed_packages_from_the_new_registry() {
 fn a_frozen_install_keeps_the_moved_packages_and_the_recorded_routes() {
     let (root, workspace, anchor) = setup();
     let old = anchor.mock_instance.url().to_string();
-    let new = TestRegistry::start_with_own_storage(root.path());
+    let new = TestRegistry::start_with_public_url(anchor.mock_instance.server_url());
     route_scope(&workspace, &old);
     fs::write(
         workspace.join("package.json"),
@@ -132,6 +142,12 @@ fn a_frozen_install_keeps_the_moved_packages_and_the_recorded_routes() {
         .assert()
         .success();
 
+    pacquet_in(&workspace)
+        .with_env("PNPM_CONFIG_CI", "true")
+        .with_args(["--config.verify-deps-before-run=error", "exec", "node", "--version"])
+        .assert()
+        .success();
+
     assert_eq!(
         fs::read_to_string(workspace.join(Lockfile::FILE_NAME)).expect("read lockfile"),
         written,
@@ -144,5 +160,61 @@ fn a_frozen_install_keeps_the_moved_packages_and_the_recorded_routes() {
         "the plain keys still come from the old registry",
     );
 
+    drop((root, anchor, new));
+}
+
+#[test]
+fn a_filtered_install_handles_moved_routes_for_its_selected_project() {
+    let (root, workspace, anchor) = setup();
+    append_workspace_yaml_key(&workspace, "packages", "['projects/*']");
+    let new = TestRegistry::start_with_public_url(anchor.mock_instance.server_url());
+    route_scope(&workspace, anchor.mock_instance.url());
+    fs::write(workspace.join("package.json"), "{}").unwrap();
+    for project in ["first", "second"] {
+        let dir = workspace.join("projects").join(project);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            format!(r#"{{"name":"{project}","dependencies":{{"{PARENT}":"100.0.0"}}}}"#),
+        )
+        .unwrap();
+    }
+    pacquet_in(&workspace)
+        .with_arg("install")
+        .assert()
+        .success();
+    route_scope(&workspace, new.url());
+    let check = |project: &str| {
+        pacquet_in(&workspace)
+            .with_args([
+                "--filter",
+                project,
+                "--config.verify-deps-before-run=error",
+                "exec",
+                "node",
+                "--version",
+            ])
+            .assert()
+    };
+    check("first").failure();
+    pacquet_in(&workspace)
+        .with_args(["--filter", "first", "install"])
+        .assert()
+        .success();
+    check("first").success();
+    check("second").failure();
+    pacquet_in(&workspace)
+        .with_args([
+            "--filter",
+            "second",
+            "--config.verify-deps-before-run=install",
+            "exec",
+            "node",
+            "--version",
+        ])
+        .assert()
+        .success();
+    check("second").success();
+    check("first").success();
     drop((root, anchor, new));
 }

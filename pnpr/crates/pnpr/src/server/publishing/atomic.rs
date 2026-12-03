@@ -1,30 +1,54 @@
 //! Committing a publish as one metadata transaction: every archive is
 //! promoted first, then every document of the request commits under one
-//! generation of its organization's catalog, or none does. Readers see the
+//! generation of its hosted namespace, or none does. Readers see the
 //! whole request or nothing of it.
 //!
 //! The request's outcome commits with it. A retry of the same request by the
 //! same principal gets that outcome back instead of a conflict, whether or not
 //! the client sent an idempotency key: without one, the digest of the whole
-//! request is the key. Unpublishing an npm version invalidates its outcome.
+//! request is the key. Unpublishing an npm version or deleting an OCI manifest
+//! by digest invalidates its outcome.
 //! A retry is authorized against current permissions
 //! like any publish before its outcome is looked up.
 
-use super::{RegistryError, StagedPublish, Value, promotion::promote_fenced};
-use crate::server::{AppState, Identity};
+use super::{
+    RegistryError,
+    StagedPublish,
+    Value,
+    promotion::promote_fenced,
+};
+use crate::server::{
+    AppState,
+    Identity,
+};
 use axum::{
     body::Body,
-    http::{StatusCode, header},
+    http::{
+        StatusCode,
+        header,
+    },
     response::Response,
 };
 use pnpr_package_name::CanonicalPackageName;
 use pnpr_storage::{
-    metadata::{BatchDocument, Generation, PublicationCommit, PublicationRequest, PublishNotes},
+    database::{
+        BatchDocument,
+        Generation,
+        PublicationCommit,
+        PublicationRequest,
+        PublishNotes,
+    },
     transparency_log::LogId,
 };
 use serde_json::json;
-use ssri::{Algorithm, IntegrityOpts};
-use std::io::{self, Write as _};
+use ssri::{
+    Algorithm,
+    IntegrityOpts,
+};
+use std::io::{
+    self,
+    Write as _,
+};
 
 /// What a publish committed, as its response reports it.
 #[derive(Debug, Default)]
@@ -60,7 +84,9 @@ pub(in super::super) fn publication_request(
 ) -> Option<PublicationRequest> {
     let principal = identity.user_id()?.to_string();
     let request_digest = request_digest(body, target.map(CanonicalPackageName::as_str));
-    let idempotency_key = key.map_or_else(|| format!("request:{request_digest}"), str::to_string);
+    let idempotency_key = key
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("request:{request_digest}"));
     let name = name.map(str::to_string);
     Some(PublicationRequest { principal, idempotency_key, request_digest, name })
 }
@@ -69,7 +95,7 @@ pub(in super::super) fn publication_request(
 const MAX_PUBLICATION_NAME: usize = 214;
 
 /// The publication name a batch body gives in its top-level `name`. A name
-/// is never a decimal number, so `/-/publications/<org>/<id-or-name>` reads
+/// is never a decimal number, so `/-/publications/<namespace>/<id-or-name>` reads
 /// a segment as one or the other.
 pub(in super::super) fn publication_name(body: &Value) -> Result<Option<&str>, RegistryError> {
     // An empty name names nothing.
@@ -98,20 +124,20 @@ pub(in super::super) fn publication_name(body: &Value) -> Result<Option<&str>, R
 }
 
 /// The response a retry of an already committed request gets: the outcome
-/// that request recorded in `catalog`, the one the retry targets. The caller
+/// that request recorded in `namespace`, the one the retry targets. The caller
 /// authorizes the retry as a publish first.
 pub(in super::super) async fn replayed_outcome(
     state: &AppState,
-    catalog: &str,
+    namespace: &str,
     request: Option<&PublicationRequest>,
 ) -> Result<Option<Response>, RegistryError> {
     let Some(request) = request else { return Ok(None) };
-    let database = state.inner.storage.sql_metadata();
-    let Some(outcome) = database.recorded_outcome(catalog, request).await? else {
+    let database = state.inner.storage.sql_database();
+    let Some(outcome) = database.recorded_outcome(namespace, request).await? else {
         return Ok(None);
     };
     let receipt = PublishReceipt {
-        generation: Some(Generation { catalog: outcome.catalog, value: outcome.generation }),
+        generation: Some(Generation { namespace: outcome.namespace, value: outcome.generation }),
         publication: outcome.publication,
         notices: Vec::new(),
     };
@@ -140,11 +166,8 @@ async fn commit_staged(
     notes: PublishNotes,
     request: Option<PublicationRequest>,
 ) -> Result<PublishReceipt, RegistryError> {
-    let orgs = staged
-        .iter()
-        .map(|stage| stage.org.as_deref().unwrap_or_default());
-    let catalog = match single_catalog(orgs) {
-        Ok(catalog) => catalog,
+    let namespace = match prepare_staged_namespace(state, &staged).await {
+        Ok(namespace) => namespace,
         Err(err) => {
             for stage in staged {
                 super::cleanup_tmp_slots(stage.slots).await;
@@ -154,9 +177,9 @@ async fn commit_staged(
     };
     let promoted = promote_fenced(state, &mut staged).await?;
     let rebases = super::rebase::rebase_bases(&mut staged);
-    let (documents, logged) = batch_documents(staged);
+    let (documents, committed) = batch_documents(staged);
     let publication = super::rebase::Publication {
-        catalog: &catalog,
+        namespace: &namespace,
         artifacts: promoted.artifacts.clone(),
         notes,
         request,
@@ -171,47 +194,130 @@ async fn commit_staged(
         }
     };
     if !commit.replayed {
-        for ecosystem in logged {
-            let log = LogId { catalog: catalog.clone(), ecosystem };
-            super::super::release_record_logs::integrate_in_background(state, log);
-        }
+        committed.announce(state, &namespace);
     }
     Ok(commit.into())
 }
 
-/// The documents a commit writes, and the ecosystems whose logs the records
-/// they bring are sequenced in.
-fn batch_documents(
-    staged: Vec<StagedPublish>,
-) -> (Vec<BatchDocument>, std::collections::BTreeSet<pnpr_package_name::Ecosystem>) {
+/// What follows a commit that is not a replay.
+struct Committed {
+    /// The ecosystems whose logs the records the commit brings are sequenced in.
+    logged: std::collections::BTreeSet<pnpr_package_name::Ecosystem>,
+    publishes: Vec<PublishAudit>,
+}
+
+impl Committed {
+    /// Audit each publish and integrate the logs it extends.
+    fn announce(self, state: &AppState, namespace: &str) {
+        for publish in &self.publishes {
+            publish.record(namespace);
+        }
+        for ecosystem in self.logged {
+            let log = LogId { namespace: namespace.to_string(), ecosystem };
+            super::super::release_record_logs::integrate_in_background(state, log);
+        }
+    }
+}
+
+/// What the `package.publish` audit record of a committed publish names.
+struct PublishAudit {
+    publisher: Identity,
+    ecosystem: pnpr_package_name::Ecosystem,
+    name: String,
+    /// What the publish introduces, comma-separated.
+    releases: String,
+}
+
+impl PublishAudit {
+    fn of(stage: &StagedPublish) -> Self {
+        PublishAudit {
+            publisher: stage.publisher.clone(),
+            ecosystem: stage.ecosystem,
+            name: stage.name.as_str().to_string(),
+            releases: stage.verification.releases.join(","),
+        }
+    }
+
+    fn record(&self, namespace: &str) {
+        let actor = crate::audit::Actor::of(&self.publisher);
+        crate::audit!(
+            actor,
+            "package.publish",
+            package = %self.name,
+            ecosystem = %self.ecosystem,
+            releases = %self.releases,
+            namespace = %namespace,
+            "package published",
+        );
+    }
+}
+
+/// Resolve the single namespace of `staged` and reconcile every ecosystem's
+/// log it touches before committing, so entries in `.transparency-log/` from a
+/// newer store snapshot are re-imported (and their versions fenced off) before
+/// new entries are sequenced.
+async fn prepare_staged_namespace(
+    state: &AppState,
+    staged: &[StagedPublish],
+) -> Result<String, RegistryError> {
+    let namespaces = staged
+        .iter()
+        .map(|stage| stage.namespace.as_deref().unwrap_or_default());
+    let namespace = single_namespace(namespaces)?;
+    let ecosystems: std::collections::BTreeSet<_> = staged
+        .iter()
+        .map(|stage| stage.ecosystem)
+        .collect();
+    for ecosystem in ecosystems {
+        let log = LogId { namespace: namespace.clone(), ecosystem };
+        super::super::release_record_logs::ensure_reconciled(state, &log).await?;
+    }
+    Ok(namespace)
+}
+
+/// The documents a commit writes, and what follows it.
+fn batch_documents(staged: Vec<StagedPublish>) -> (Vec<BatchDocument>, Committed) {
     let logged = staged
         .iter()
         .filter(|stage| !stage.verification.records.is_empty())
         .map(|stage| stage.ecosystem)
         .collect();
+    let publishes = staged
+        .iter()
+        .map(PublishAudit::of)
+        .collect();
     let documents = staged
         .into_iter()
         .map(|stage| BatchDocument {
+            principal: dist_tag_principal(&stage),
             ecosystem: stage.ecosystem,
             name: stage.name.as_str().to_string(),
             bytes: stage.document,
             expected: stage.base.version,
-            principal: stage.publisher,
             records: stage.verification.records,
         })
         .collect();
-    (documents, logged)
+    (documents, Committed { logged, publishes })
 }
 
-/// The one organization every package of a publish belongs to. A
-/// transaction never spans organizations.
-pub(in super::super) fn single_catalog<'org>(
-    mut orgs: impl Iterator<Item = &'org str>,
+/// Who a document records with every dist-tag it moves. Only an npm
+/// document has dist-tags.
+fn dist_tag_principal(stage: &StagedPublish) -> Option<String> {
+    if stage.ecosystem != pnpr_package_name::Ecosystem::Npm {
+        return None;
+    }
+    stage.publisher.user_id().map(str::to_string)
+}
+
+/// The one hosted namespace every package of a publish belongs to. A
+/// transaction never spans namespaces.
+pub(in super::super) fn single_namespace<'ns>(
+    mut namespaces: impl Iterator<Item = &'ns str>,
 ) -> Result<String, RegistryError> {
-    let first = orgs.next().unwrap_or_default();
-    if orgs.any(|org| org != first) {
+    let first = namespaces.next().unwrap_or_default();
+    if namespaces.any(|namespace| namespace != first) {
         return Err(RegistryError::BadRequest {
-            reason: "a publish spans more than one organization; publish each one separately"
+            reason: "a publish spans more than one namespace; publish each one separately"
                 .to_string(),
         });
     }

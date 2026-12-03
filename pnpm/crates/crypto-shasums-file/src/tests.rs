@@ -1,15 +1,29 @@
 use pretty_assertions::assert_eq;
 
 use super::{
-    FetchShasumsFileError, FetchVerifiedNodeShasumsError, MAX_CACHED_SHASUMS_LEN,
-    PickFileChecksumError, ShasumsFileItem, ShasumsTrust, fetch_shasums_file_cached,
-    fetch_shasums_file_cached_with_auth_headers, fetch_shasums_file_cached_with_retry,
-    fetch_verified_node_shasums, fetch_verified_node_shasums_file_cached,
+    FetchShasumsFileError,
+    FetchVerifiedNodeShasumsError,
+    MAX_CACHED_SHASUMS_LEN,
+    PickFileChecksumError,
+    ShasumsFileItem,
+    ShasumsTrust,
+    fetch_shasums_file_cached,
+    fetch_shasums_file_cached_with_auth_headers,
+    fetch_shasums_file_cached_with_retry,
+    fetch_verified_node_shasums,
+    fetch_verified_node_shasums_file_cached,
     fetch_verified_node_shasums_file_cached_with_auth_headers,
-    is_signed_by_trusted_node_release_key, parse_shasums_file,
-    pick_file_checksum_from_shasums_file, read_cached_shasums, write_cached_shasums,
+    is_signed_by_trusted_node_release_key,
+    parse_shasums_file,
+    pick_file_checksum_from_shasums_file,
+    read_cached_shasums,
+    write_cached_shasums,
 };
-use pnpm_network::{AuthHeaders, RetryOpts, nerf_dart};
+use pnpm_network::{
+    AuthHeaders,
+    RetryOpts,
+    nerf_dart,
+};
 
 #[test]
 fn parses_rows_into_sri_encoded_integrities() {
@@ -35,13 +49,28 @@ be127be1d98cad94c56f46245d0f2de89934d300028694456861a6d5ac558bf3  foo.msi
 
 #[test]
 fn skips_empty_lines() {
-    let body = "\n\nabc def\n";
-    // The hash isn't valid hex, so this is just exercising the line
-    // split. We rely on the upstream contract that the body has a
-    // proper hash; the picker is the validator.
+    let body = "\n\ned52239294ad517fbe91a268146d5d2aa8a17d2d62d64873e43219078ba71c4e  def\n";
     let items = parse_shasums_file(body);
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].file_name, "def");
+}
+
+#[test]
+fn skips_rows_whose_hash_is_not_64_hex_digits() {
+    let rows = [
+        format!("{}  signed.tar.gz", "+f".repeat(32)),
+        format!("{}  not-hex.tar.gz", "zz".repeat(32)),
+        format!("{}  short.tar.gz", "ab".repeat(16)),
+        format!("{}  upper.tar.gz", "AB".repeat(32)),
+    ];
+    let items = parse_shasums_file(&rows.join("\n"));
+    assert_eq!(
+        items,
+        vec![ShasumsFileItem {
+            integrity: "sha256-q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=".to_string(),
+            file_name: "upper.tar.gz".to_string(),
+        }],
+    );
 }
 
 #[test]
@@ -581,7 +610,10 @@ async fn auth_aware_plain_fetch_bypasses_cache_before_authenticated_redirect() {
 /// read. The refetched genuine pair then replaces the seeded one.
 #[tokio::test]
 async fn seeded_verified_cache_without_valid_signature_is_refetched() {
-    use crate::disk_cache::{ShasumsTrust, write_cached_shasums};
+    use crate::disk_cache::{
+        ShasumsTrust,
+        write_cached_shasums,
+    };
 
     let mut server = mockito::Server::new_async().await;
     let shasums = server
@@ -632,7 +664,10 @@ async fn seeded_verified_cache_without_valid_signature_is_refetched() {
 }
 
 fn node_22_11_0_signature() -> Vec<u8> {
-    use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
+    use base64::{
+        Engine,
+        engine::general_purpose::STANDARD as BASE64_STANDARD,
+    };
 
     BASE64_STANDARD.decode(NODE_22_11_0_SIGNATURE_B64).expect("valid base64")
 }

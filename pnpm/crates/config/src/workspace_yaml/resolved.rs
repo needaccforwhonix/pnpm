@@ -1,9 +1,27 @@
 use super::{
-    AllowBuild, Config, MachineSettings, MacosBackupSettings, NodePackageMapSettings,
-    PackageConfigsSetting, PackagePermissions, PnpmfileSetting, SkillsSettings, TrustedSettings,
-    WorkspaceSettings, as_set, global_shims_setting, opt_path, path, side_effects_cache_setting,
+    AllowBuild,
+    Config,
+    MachineSettings,
+    MacosBackupSettings,
+    NodePackageMapSettings,
+    PackageConfigsSetting,
+    PackagePermissions,
+    PnpmfileSetting,
+    SkillsSettings,
+    TrustedSettings,
+    WorkspaceSettings,
+    as_set,
+    global_shims_setting,
+    opt_path,
+    path,
+    side_effects_cache_setting,
 };
 use indexmap::IndexMap;
+use pnpm_workspace::map_settings::{
+    RuleSettings,
+    Rules,
+    WarningPolicy,
+};
 
 impl TrustedSettings {
     /// Every setting at the value `config` resolved it to. See
@@ -41,6 +59,10 @@ impl MachineSettings {
                     .map(|dir| path(dir))
                     .collect(),
             ),
+            global_packages_config: config.global_packages_config
+                .as_deref()
+                .cloned()
+                .map(Box::new),
         }
     }
 }
@@ -52,7 +74,7 @@ impl WorkspaceSettings {
     ///
     /// The inverse of [`Self::apply_to`]: applying the result to a default
     /// [`Config`] reproduces `config`'s settings. Defaults are therefore
-    /// present as values, not as `None` — `None` here means "pnpm has no
+    /// present as values, not as `None`. `None` here means "pnpm has no
     /// such setting to report", which is true of exactly two groups:
     ///
     /// - Keys that name a shape only a file has, whose resolved form
@@ -147,6 +169,7 @@ impl WorkspaceSettings {
 
             frozen_lockfile: config.frozen_lockfile,
             provenance: config.provenance,
+            access: config.access.clone(),
             git_branch_lockfile: Some(config.use_git_branch_lockfile),
             registry: Some(config.registry.clone()),
             pnpr_server: config.pnpr_server.clone(),
@@ -185,8 +208,9 @@ impl WorkspaceSettings {
             unsafe_perm: Some(config.unsafe_perm),
             supported_architectures: config.supported_architectures.clone(),
             ignored_optional_dependencies: config.ignored_optional_dependencies.clone(),
-            overrides: config.overrides.clone(),
+            overrides: config.overrides.clone().map(pnpm_workspace::map_settings::Rules::Flat),
             package_extensions: config.package_extensions.clone(),
+            gh_release_tools: config.gh_release_tools.clone(),
             // The flattened lookup, which is the by-name form of the setting
             // whichever of the two forms the file wrote it in.
             package_configs: config.package_configs.clone().map(PackageConfigsSetting::ByName),
@@ -201,6 +225,7 @@ impl WorkspaceSettings {
             minimum_release_age_ignore_missing_time: Some(
                 config.minimum_release_age_ignore_missing_time,
             ),
+            reference_time: config.reference_time.map(|time| time.to_string()),
             minimum_release_age_strict: config.minimum_release_age_strict,
             trust_lockfile: Some(config.trust_lockfile),
             trust_policy: Some(config.trust_policy),
@@ -249,6 +274,21 @@ impl WorkspaceSettings {
             })
             .collect();
         permissions.sort_unstable_keys();
+        let structured = !config.warn_unused_permissions
+            || config.explicit_settings
+                .get("permissions")
+                .and_then(|value| value.get("unused"))
+                .is_some_and(serde_json::Value::is_string);
+        let permissions = if structured {
+            let unused = if config.warn_unused_permissions {
+                WarningPolicy::Warn
+            } else {
+                WarningPolicy::Ignore
+            };
+            Rules::Section(RuleSettings { rules: permissions, unused: Some(unused) })
+        } else {
+            Rules::Flat(permissions)
+        };
         Self {
             permissions: Some(permissions),
             skills: Some(SkillsSettings { dirs: config.skills_dirs.clone() }),

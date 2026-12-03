@@ -2,18 +2,47 @@
 
 use std::sync::Arc;
 
-use derive_more::{Display, Error};
-use miette::Diagnostic;
-use pnpm_lockfile::VariationsResolution;
-use pnpm_network::{ThrottledClient, redact_and_sanitize};
-use pnpm_resolving_resolver_base::{
-    LatestInfo, LatestQuery, ResolveError, ResolveFuture, ResolveLatestFuture, ResolveOptions,
-    ResolveResult, Resolver, UpdateBehavior, WantedDependency,
+use derive_more::{
+    Display,
+    Error,
 };
-use pnpm_tool_protocol::{RUNTIME_PROTOCOL, strip_tool_protocol};
+use miette::Diagnostic;
+use pnpm_github_releases::{
+    GITHUB_API_URL,
+    GitHubAuth,
+    GithubApi,
+    SystemEnv,
+};
+use pnpm_lockfile::{
+    LockfileResolution,
+    VariationsResolution,
+};
+use pnpm_network::{
+    ThrottledClient,
+    redact_and_sanitize,
+};
+use pnpm_resolving_resolver_base::{
+    LatestInfo,
+    LatestQuery,
+    ResolveError,
+    ResolveFuture,
+    ResolveLatestFuture,
+    ResolveOptions,
+    ResolveResult,
+    Resolver,
+    UpdateBehavior,
+    WantedDependency,
+};
+use pnpm_tool_protocol::{
+    RUNTIME_PROTOCOL,
+    strip_tool_protocol,
+};
 
 use crate::read_yarn_releases::{
-    ReadYarnReleasesError, YarnRelease, asset_variants, fetch_yarn_releases,
+    ReadYarnReleasesError,
+    YarnRelease,
+    asset_variants,
+    fetch_yarn_releases,
 };
 
 const RESOLVED_VIA: &str = "github.com/yarnpkg/zpm";
@@ -36,28 +65,29 @@ pub enum YarnResolverError {
 /// nothing here goes through a registry.
 pub struct YarnResolver {
     pub http_client: Arc<ThrottledClient>,
-    /// Whether the release fetch may carry a GitHub token. Turned off when
-    /// the project relaxed certificate verification: `strict-ssl` is aimed at
-    /// the registry it installs from, and spending it on a credential for
-    /// GitHub would take the setting somewhere it was never pointed.
-    pub authenticate: bool,
+    github: GithubApi,
     /// The release list, fetched at most once per resolver. One command
-    /// can resolve Yarn more than once — a resolve and a latest probe, or
-    /// several importers pinning it — and the list is one unconditional
+    /// can resolve Yarn more than once (a resolve and a latest probe, or
+    /// several importers pinning it) and the list is one unconditional
     /// GitHub API request, which is rate-limited for an unauthenticated
     /// caller.
     releases: tokio::sync::OnceCell<Arc<Vec<YarnRelease>>>,
 }
 
 impl YarnResolver {
-    pub fn new(http_client: Arc<ThrottledClient>, authenticate: bool) -> Self {
-        Self { http_client, authenticate, releases: tokio::sync::OnceCell::new() }
+    #[must_use]
+    pub fn new(http_client: Arc<ThrottledClient>, auth: GitHubAuth) -> Self {
+        Self {
+            http_client,
+            github: GithubApi::new::<SystemEnv>(GITHUB_API_URL, auth),
+            releases: tokio::sync::OnceCell::new(),
+        }
     }
 
     async fn releases(&self) -> Result<&[YarnRelease], ReadYarnReleasesError> {
         self.releases
             .get_or_try_init(|| async {
-                fetch_yarn_releases(&self.http_client, self.authenticate).await.map(Arc::new)
+                fetch_yarn_releases(&self.http_client, &self.github).await.map(Arc::new)
             })
             .await
             .map(|releases| releases.as_slice())
@@ -100,7 +130,7 @@ impl YarnResolver {
         let release = pick_release(releases, lookup_spec)
             .ok_or_else(|| {
                 // The specifier comes from a manifest, so it can carry
-                // credentials — the message a user sees must not.
+                // credentials, the message a user sees must not.
                 let spec = redact_and_sanitize(version_spec);
                 Box::new(YarnResolverError::ResolutionFailure { spec }) as ResolveError
             })?;
@@ -121,7 +151,7 @@ impl YarnResolver {
         });
         Ok(Some(ResolveResult {
             id: format!("yarn@runtime:{version}").into(),
-            resolution: VariationsResolution::new(variants).into(),
+            resolution: LockfileResolution::Variations(VariationsResolution { variants }),
             resolved_via: RESOLVED_VIA.to_string(),
             normalized_bare_specifier: Some(format!("{RUNTIME_PROTOCOL}{normalized_spec}")),
             alias: wanted_dependency.alias.clone(),
@@ -187,10 +217,11 @@ fn normalized_yarn_spec(
 pub async fn resolve_yarn_version(
     http_client: &ThrottledClient,
     version_spec: &str,
-    authenticate: bool,
+    auth: GitHubAuth,
 ) -> Result<String, YarnResolverError> {
-    let releases = fetch_yarn_releases(http_client, authenticate).await
-        .map_err(YarnResolverError::ReadReleases)?;
+    let github = GithubApi::new::<SystemEnv>(GITHUB_API_URL, auth);
+    let releases =
+        fetch_yarn_releases(http_client, &github).await.map_err(YarnResolverError::ReadReleases)?;
     pick_release(&releases, version_spec)
         .map(|release| release.version.clone())
         .ok_or_else(|| YarnResolverError::ResolutionFailure {
@@ -204,7 +235,7 @@ pub async fn resolve_yarn_version(
 /// matches nothing under semver's prerelease rule. Rather than refuse to
 /// install the only Yarn 6 that exists, an unsatisfied range is retried
 /// against each candidate's release version with its prerelease tag
-/// dropped — the same allowance the `packageManager` version check makes.
+/// dropped, the same allowance the `packageManager` version check makes.
 pub(crate) fn pick_release<'a>(
     releases: &'a [YarnRelease],
     version_spec: &str,

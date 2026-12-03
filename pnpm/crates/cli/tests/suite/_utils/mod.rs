@@ -1,41 +1,76 @@
-pub mod console;
-#[cfg(target_os = "linux")]
-pub mod inotify;
-pub mod terminal;
+#[cfg(windows)]
+pub use pnpm_testing_utils_registry::console;
+#[cfg(unix)]
+pub use pnpm_testing_utils_registry::terminal;
 
-pub use pnpm_testing_utils::bin::read_v11_bundle_path;
+pub use pnpm_testing_utils_registry::bin::read_v11_bundle_path;
 
 use assert_cmd::prelude::*;
 use command_extra::CommandExtra;
-use pnpm_lockfile::{Lockfile, PkgName, ProjectSnapshot, SnapshotEntry};
-use pnpm_modules_yaml::{Host as ModulesHost, Modules, read_modules_manifest};
-use pnpm_store_dir::{CafsFileInfo, StoreDir, StoreIndex};
-use pnpm_testing_utils::{
-    bin::{AddMockedRegistry, CommandTempCwd},
+use pnpm_lockfile::{
+    Lockfile,
+    PkgName,
+    ProjectSnapshot,
+    SnapshotEntry,
+};
+use pnpm_modules_yaml::{
+    Host as ModulesHost,
+    Modules,
+    read_modules_manifest,
+};
+use pnpm_store_dir::{
+    CafsFileInfo,
+    StoreDir,
+    StoreIndex,
+};
+use pnpm_testing_utils_registry::{
+    bin::{
+        AddMockedRegistry,
+        CommandTempCwd,
+    },
     command_env::CommandTestExt,
     fs::is_symlink_or_junction,
 };
 use pnpm_workspace_state::WorkspaceState;
-use serde_json::{Map, Value, json};
+use serde_json::{
+    Map,
+    Value,
+    json,
+};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{
+        BTreeMap,
+        BTreeSet,
+        HashMap,
+    },
     ffi::OsStr,
     fmt::Write as _,
     fs,
     io::Write as _,
-    path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Output},
+    path::{
+        Path,
+        PathBuf,
+    },
+    process::{
+        Child,
+        Command,
+        ExitStatus,
+        Output,
+    },
     thread,
-    time::{Duration, Instant},
+    time::{
+        Duration,
+        Instant,
+    },
 };
 use tempfile::TempDir;
+use text_block_macros::text_block;
 
 /// Fresh `node <bundle>` invocation anchored in `workspace` with ambient pnpm
 /// config cleared.
 #[must_use]
 pub fn v11_in(bundle: &OsStr, workspace: &Path) -> Command {
-    let mut command = Command::new("node");
-    command.arg(bundle);
+    let command = Command::new("node").with_arg(bundle);
     command.with_current_dir(workspace).without_ambient_pnpm_config()
 }
 
@@ -66,6 +101,12 @@ pub fn pacquet_in(workspace: &Path) -> Command {
         .expect("find the pnpm binary")
         .with_current_dir(workspace)
         .without_ambient_pnpm_config()
+}
+
+pub fn init_registry_workspace(workspace: &Path, registry: &str) {
+    // An .npmrc alone does not stop project discovery above the fixture.
+    fs::write(workspace.join("pnpm-workspace.yaml"), "{}\n").expect("write workspace marker");
+    fs::write(workspace.join(".npmrc"), format!("registry={registry}\n")).expect("write registry");
 }
 
 /// How long [`wait_for_child`] and [`wait_for_child_output`] give a child
@@ -139,8 +180,7 @@ pub fn assert_child_output_stays_absent(child: &mut Child, path: &Path, unexpect
 /// asserts on the styling. [`without_colors`] is the counterpart.
 #[must_use]
 pub fn with_colors(mut command: Command) -> Command {
-    command.env_remove("NO_COLOR");
-    command.env("FORCE_COLOR", "1");
+    command = command.without_env("NO_COLOR").with_env("FORCE_COLOR", "1");
     command
 }
 
@@ -148,9 +188,10 @@ pub fn with_colors(mut command: Command) -> Command {
 /// [`with_colors`] for why a test pins this.
 #[must_use]
 pub fn without_colors(mut command: Command) -> Command {
-    command.env_remove("FORCE_COLOR");
-    command.env_remove("CLICOLOR_FORCE");
-    command.env("NO_COLOR", "1");
+    command = command
+        .without_env("FORCE_COLOR")
+        .without_env("CLICOLOR_FORCE")
+        .with_env("NO_COLOR", "1");
     command
 }
 
@@ -161,12 +202,13 @@ pub fn without_colors(mut command: Command) -> Command {
 pub fn flatten_report(report: &str) -> String {
     report
         .chars()
-        .filter(|ch| !ch.is_whitespace() && !matches!(ch, '│' | '├' | '╰' | '─' | '▶' | '×'))
+        .filter(|ch| !ch.is_whitespace())
+        .filter(|ch| !matches!(ch, '│' | '├' | '╰' | '─' | '▶' | '×'))
         .collect()
 }
 
 /// Flip the `enableGlobalVirtualStore` key in the `pnpm-workspace.yaml`
-/// that [`pnpm_testing_utils::bin::CommandTempCwd::add_mocked_registry`]
+/// that [`pnpm_testing_utils_registry::bin::CommandTempCwd::add_mocked_registry`]
 /// populated with `storeDir` / `cacheDir` / `enableGlobalVirtualStore: false`.
 /// The replacement is in-place rather than appended so the file stays
 /// valid YAML (pnpm rejects duplicate top-level mapping keys).
@@ -177,7 +219,7 @@ pub fn enable_gvs_in_workspace_yaml(workspace: &Path, extra_yaml: &str) {
     assert_ne!(
         flipped, yaml,
         "expected the default `enableGlobalVirtualStore: false` line written by \
-         `CommandTempCwd::add_mocked_registry` — has the helper changed?",
+         `CommandTempCwd::add_mocked_registry`: has the helper changed?",
     );
     let mut yaml = flipped;
     if !yaml.ends_with('\n') {
@@ -191,8 +233,8 @@ pub fn enable_gvs_in_workspace_yaml(workspace: &Path, extra_yaml: &str) {
 ///
 /// The mocked registry publishes `@pnpm.e2e/bravo-dep` at 1.0.0
 /// (2022-02-01), 1.0.1 (2022-02-22), and 1.1.0 (2022-05-01, the `latest`
-/// tag) — see `version_publish_time` in `pnpr/crates/pnpr-fixtures/src/lib.rs`
-/// — so this cutoff makes 1.1.0 the only immature version.
+/// tag) (see `version_publish_time` in `pnpr/crates/pnpr-fixtures/src/lib.rs`)
+/// so this cutoff makes 1.1.0 the only immature version.
 #[must_use]
 pub fn bravo_dep_mature_up_to_1_0_1_minimum_release_age() -> u64 {
     minutes_since(1_646_092_800) // 2022-03-01T00:00:00Z
@@ -228,7 +270,7 @@ pub fn append_workspace_yaml_key(workspace: &Path, key: &str, value: impl std::f
         !yaml
             .lines()
             .any(|line| line.starts_with(&key_prefix)),
-        "pnpm-workspace.yaml already has a `{key}:` key — update this helper",
+        "pnpm-workspace.yaml already has a `{key}:` key, update this helper",
     );
     if !yaml.ends_with('\n') {
         yaml.push('\n');
@@ -237,7 +279,7 @@ pub fn append_workspace_yaml_key(workspace: &Path, key: &str, value: impl std::f
     fs::write(&yaml_path, yaml).expect("write pnpm-workspace.yaml");
 }
 
-/// The sorted `packages:` keys of the lockfile in `dir` — what the
+/// The sorted `packages:` keys of the lockfile in `dir`, what the
 /// upstream tests read as `lockfile.packages['<name>@<version>']`.
 #[must_use]
 pub fn lockfile_package_keys(dir: &Path) -> Vec<String> {
@@ -255,11 +297,11 @@ pub fn lockfile_package_keys(dir: &Path) -> Vec<String> {
 pub fn set_ignore_dependencies(workspace: &Path, names: &[&str]) {
     let yaml_path = workspace.join("pnpm-workspace.yaml");
     let mut yaml = fs::read_to_string(&yaml_path).expect("read pnpm-workspace.yaml");
-    // Fail loudly if the harness ever starts writing `updateConfig` —
+    // Fail loudly if the harness ever starts writing `updateConfig`,
     // appending a second top-level mapping key produces invalid YAML.
     assert!(
         !yaml.contains("updateConfig:"),
-        "pnpm-workspace.yaml already has an `updateConfig:` key — update this helper",
+        "pnpm-workspace.yaml already has an `updateConfig:` key, update this helper",
     );
     if !yaml.ends_with('\n') {
         yaml.push('\n');
@@ -279,7 +321,7 @@ pub fn set_minimum_release_age(workspace: &Path, minutes: u64) {
 /// Snapshot-friendly view of every row in `<store>/v11/index.db`.
 ///
 /// The outer key is the `SQLite` key (`"{integrity}\t{pkgId}"`). The inner
-/// map is the package's files — one entry per path inside the tarball.
+/// map is the package's files; one entry per path inside the tarball.
 /// `checked_at` is scrubbed because its value depends on install time.
 #[must_use]
 pub fn index_file_contents(store_dir: &Path) -> BTreeMap<String, BTreeMap<String, CafsFileInfo>> {
@@ -306,7 +348,7 @@ pub fn index_file_contents(store_dir: &Path) -> BTreeMap<String, BTreeMap<String
     out
 }
 
-/// Parse `<workspace>/node_modules/.pnpm/lock.yaml` — the current
+/// Parse `<workspace>/node_modules/.pnpm/lock.yaml`, the current
 /// lockfile describing what the last install materialized.
 #[must_use]
 pub fn read_current_lockfile(workspace: &Path) -> pnpm_lockfile::Lockfile {
@@ -345,6 +387,21 @@ impl WorkspaceFixture {
         fixture
     }
 
+    #[must_use]
+    pub fn with_lockfile_verification() -> Self {
+        let fixture = Self::new();
+        fixture.append_workspace_yaml("blockExoticSubdeps: true\ntrustLockfile: false\n");
+        fixture
+    }
+
+    /// A newly written lockfile can already have a successful verification record.
+    pub fn clear_lockfile_verification(&self) {
+        let record = self.registry.cache_dir.join(pnpm_lockfile_verification::CACHE_FILE_NAME);
+        if record.exists() {
+            fs::remove_file(record).expect("remove lockfile verification record");
+        }
+    }
+
     pub fn append_workspace_yaml(&self, text: &str) {
         let path = self.workspace.join("pnpm-workspace.yaml");
         let mut yaml = fs::read_to_string(&path).expect("read pnpm-workspace.yaml");
@@ -374,9 +431,10 @@ impl WorkspaceFixture {
             .expect("find the pnpm binary")
             .with_current_dir(cwd)
             .without_ambient_pnpm_config()
-            .env("PNPM_CONFIG_REGISTRY", self.registry.mock_instance.url())
-            .arg("--reporter=ndjson")
-            .args(args)
+            .with_env("PNPM_CONFIG_REGISTRY", self.registry.mock_instance.url())
+            .with_env("XDG_CONFIG_HOME", self.workspace.with_file_name("xdg-config"))
+            .with_arg("--reporter=ndjson")
+            .with_args(args)
             .output()
             .expect("run pacquet")
     }
@@ -387,11 +445,11 @@ impl WorkspaceFixture {
         Arg: AsRef<OsStr>,
     {
         v11_in(bundle, cwd)
-            .env("PNPM_CONFIG_REGISTRY", self.registry.mock_instance.url())
-            .env("XDG_CONFIG_HOME", self.workspace.with_file_name("xdg-config"))
-            .arg("--config.confirm-modules-purge=false")
-            .arg("--reporter=ndjson")
-            .args(args)
+            .with_env("PNPM_CONFIG_REGISTRY", self.registry.mock_instance.url())
+            .with_env("XDG_CONFIG_HOME", self.workspace.with_file_name("xdg-config"))
+            .with_arg("--config.confirm-modules-purge=false")
+            .with_arg("--reporter=ndjson")
+            .with_args(args)
             .output()
             .expect("run the pnpm v11 bundle")
     }
@@ -579,7 +637,7 @@ pub fn read_lockfile(path: &Path) -> Lockfile {
 }
 
 /// Rewrite one snapshot's dependency pin in the lockfile at
-/// `lockfile_path` — the structured stand-in for the hand-written
+/// `lockfile_path`, the structured stand-in for the hand-written
 /// lockfiles the upstream tests use to stage wanted/current divergence.
 /// `new_ref` takes any `snapshots:` dependency shape (`100.0.0`,
 /// `link:packages/foo`, ...).
@@ -614,10 +672,109 @@ pub fn repin_snapshot_dependency(
 /// portable stand-in for `touch`, which Windows has no program for.
 ///
 /// The path is relative, so the marker lands in whatever directory the
-/// runner gave the script — which is what the recursive suites assert on.
+/// runner gave the script, which is what the recursive suites assert on.
 #[must_use]
 pub fn write_marker_script(relative_path: &str) -> String {
     format!(r#"node -e "require('fs').writeFileSync('{relative_path}', '')""#)
+}
+
+/// A package script that writes its pid to `started_marker` and then
+/// holds past [`CHILD_DEADLINE`], so a cancellation that never arrives
+/// fails on that deadline rather than on the script's own exit. Nothing
+/// ends the hold, so a run the test gave up on leaves the script behind.
+///
+/// The marker is renamed into place, so a sibling waiting for it never
+/// reads it half written. It carries the pid because a run's exit code
+/// does not say whether the script went with the run or was orphaned when
+/// pnpm killed the shell above it, and [`is_running`] does.
+#[must_use]
+pub fn hold_until_cancelled_script(project: &Path, started_marker: &str) -> String {
+    let hold = (CHILD_DEADLINE * 2).as_millis();
+    let fixture = write_node_fixture(
+        project,
+        "hold-until-cancelled.js",
+        text_block! {
+            "const fs = require('node:fs')"
+            "const [marker, hold] = process.argv.slice(2)"
+            "fs.writeFileSync(`${marker}.tmp`, String(process.pid))"
+            "fs.renameSync(`${marker}.tmp`, marker)"
+            "setTimeout(() => {}, Number(hold))"
+        },
+    );
+    format!("node {fixture} {started_marker} {hold}")
+}
+
+/// A package script that waits for `marker` to appear and then fails with
+/// `code`, so a sibling script's failure lands while that sibling is still
+/// running and the run has something in flight to cancel.
+#[must_use]
+pub fn exit_when_marked_script(project: &Path, marker: &str, code: i32) -> String {
+    let fixture = write_node_fixture(
+        project,
+        "exit-when-marked.js",
+        text_block! {
+            "const fs = require('node:fs')"
+            "const [marker, code] = process.argv.slice(2)"
+            "const wait = () => fs.existsSync(marker) ? process.exit(Number(code)) : setTimeout(wait, 10)"
+            "wait()"
+        },
+    );
+    format!("node {fixture} {marker} {code}")
+}
+
+/// Place `source` in `project` under `name` and return `name`, for a
+/// package script to run with `node`.
+///
+/// `project` is created first: a caller building a workspace manifest
+/// names its projects before `write_workspace` makes their directories.
+fn write_node_fixture(project: &Path, name: &str, source: &str) -> String {
+    fs::create_dir_all(project).expect("create the project directory");
+    fs::write(project.join(name), source).expect("write the node fixture");
+    name.to_string()
+}
+
+/// The process id a fixture script wrote to `path`. A marker that exists
+/// holds the whole id, since [`hold_until_cancelled_script`] renames it
+/// into place.
+#[cfg(unix)]
+pub fn read_pid(path: &Path) -> libc::pid_t {
+    fs::read_to_string(path)
+        .expect("read the recorded pid")
+        .trim()
+        .parse()
+        .expect("the fixture recorded its pid")
+}
+
+/// Whether `pid` still names a live process. One the kernel no longer
+/// knows is gone, and so is one that has exited and only waits to be
+/// reaped; one that refuses the probe is still there.
+#[cfg(unix)]
+#[must_use]
+pub fn is_running(pid: libc::pid_t) -> bool {
+    let Ok(target) = u32::try_from(pid) else { return false };
+    if !pnpm_ffi_signal::target_exists(pnpm_ffi_signal::Target::Process(target)) {
+        return false;
+    }
+    !has_exited(pid)
+}
+
+/// Whether `pid` has exited, whether or not anything has reaped it yet.
+///
+/// An orphan stays a zombie until init takes it over, which the probe in
+/// [`is_running`] cannot tell from a running process. `ps` names that
+/// state, and names nothing at all once init has been: a process reaped
+/// between the probe and this call is gone rather than running, which is
+/// the likeliest order for the script a test has just had cancelled.
+#[cfg(unix)]
+fn has_exited(pid: libc::pid_t) -> bool {
+    let state = std::process::Command::new("ps")
+        .with_args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("run ps");
+    state.stdout
+        .trim_ascii_start()
+        .first()
+        .is_none_or(|&flag| flag == b'Z')
 }
 
 /// How long [`wait_for_marker_script`] gives another project's script to
@@ -670,7 +827,7 @@ pub fn assert_bin_linked(shim: &Path) {
     assert!(shim.exists(), "the bin must be linked at {shim:?}");
     #[cfg(unix)]
     assert!(
-        pnpm_testing_utils::fs::is_path_executable(shim),
+        pnpm_testing_utils_registry::fs::is_path_executable(shim),
         "the bin shim at {shim:?} must be executable",
     );
     #[cfg(windows)]
@@ -689,6 +846,15 @@ pub fn assert_success(output: &Output) {
     assert!(
         output.status.success(),
         "command failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+pub fn assert_failure(output: &Output) {
+    assert!(
+        !output.status.success(),
+        "command succeeded\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
@@ -1043,6 +1209,12 @@ pub fn workspace_modules_manifests(workspace: &Path) -> BTreeMap<String, Modules
         .collect()
 }
 
+#[derive(Clone, Copy)]
+pub enum DependencyGroups {
+    All,
+    Production,
+}
+
 /// Resolves dependencies through `node_modules` the way Node.js does, from
 /// each package's real path, and spells the result without absolute paths.
 pub struct TreeView {
@@ -1057,12 +1229,11 @@ impl TreeView {
         Self { root, memo: HashMap::new() }
     }
 
-    pub fn project(&mut self, project_dir: &Path, with_dev: bool) -> String {
+    pub fn project(&mut self, project_dir: &Path, groups: DependencyGroups) -> String {
         let manifest = read_manifest_or_null(project_dir);
-        let groups: &[&str] = if with_dev {
-            &["dependencies", "optionalDependencies", "devDependencies"]
-        } else {
-            &["dependencies", "optionalDependencies"]
+        let groups: &[&str] = match groups {
+            DependencyGroups::All => &["dependencies", "optionalDependencies", "devDependencies"],
+            DependencyGroups::Production => &["dependencies", "optionalDependencies"],
         };
         let dependencies = declared_dependencies(&manifest, groups);
         self.dependencies(project_dir, &dependencies)
@@ -1141,7 +1312,8 @@ fn declared_dependencies(manifest: &Value, groups: &[&str]) -> Vec<String> {
     let mut names = groups
         .iter()
         .filter_map(|group| manifest[*group].as_object())
-        .flat_map(|deps| deps.keys().cloned())
+        .map(Map::keys)
+        .flat_map(std::iter::Iterator::cloned)
         .collect::<Vec<_>>();
     names.sort();
     names.dedup();
@@ -1149,12 +1321,43 @@ fn declared_dependencies(manifest: &Value, groups: &[&str]) -> Vec<String> {
 }
 
 /// Node.js's lookup of `name` from a package at `from`.
-fn resolve_node_modules_package(from: &Path, name: &str) -> Option<PathBuf> {
+#[must_use]
+pub fn resolve_node_modules_package(from: &Path, name: &str) -> Option<PathBuf> {
     from.ancestors()
         .filter(|dir| {
             dir.file_name()
                 .is_none_or(|base| base != "node_modules")
         })
-        .map(|dir| dir.join("node_modules").join(name))
+        .map(|dir| dir.join("node_modules"))
+        .map(|joined| joined.join(name))
         .find(|candidate| candidate.join("package.json").is_file())
+}
+
+/// Assert that a shim's text does not name `path` in any form a shim writes
+/// it: native, forward-slashed, or the `/mnt/<drive>` form Windows shims use.
+pub fn assert_shim_omits_path(shim: &str, path: &Path) {
+    let path = path.to_string_lossy().replace('\\', "/");
+    let without_drive = path
+        .split_once(':')
+        .map(|(_, rest)| rest)
+        .unwrap_or(path.as_str());
+    assert!(
+        !shim.replace('\\', "/").contains(without_drive),
+        "the shim must not contain {path:?}: {shim:?}",
+    );
+}
+
+pub fn is_summary_change_line(line: &str) -> bool {
+    ["+ ", "- ", "↑ ", "↓ ", "~ "]
+        .iter()
+        .any(|sign| line.starts_with(sign))
+}
+
+/// The body of a successful GET of `url`.
+pub fn http_get(url: &str) -> Vec<u8> {
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(async { reqwest::get(url).await?.error_for_status()?.bytes().await })
+        .unwrap()
+        .to_vec()
 }

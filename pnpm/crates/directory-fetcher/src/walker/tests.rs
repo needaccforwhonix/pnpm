@@ -1,6 +1,14 @@
-use super::super::walker::{Symlinks, walk_all_files, walk_package_files};
+use super::super::walker::{
+    Symlinks,
+    walk_all_files,
+    walk_package_files,
+};
 use pretty_assertions::assert_eq;
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::Path,
+};
 use tempfile::tempdir;
 
 fn touch(root: &Path, rel: &str) {
@@ -28,14 +36,12 @@ fn collect_rels(
             // the remainder. That keeps assertions deterministic.
             let stripped = abs
                 .strip_prefix(root)
-                .map_or_else(
-                    |_| abs.display().to_string(),
-                    |path| {
-                        path.display()
-                            .to_string()
-                            .replace('\\', "/")
-                    },
-                );
+                .map(|path| {
+                    path.display()
+                        .to_string()
+                        .replace('\\', "/")
+                })
+                .unwrap_or_else(|_| abs.display().to_string());
             (rel, stripped)
         })
         .collect()
@@ -48,6 +54,7 @@ fn walk_all_files_recurses_and_returns_relative_paths() {
     touch(root, "package.json");
     touch(root, "index.js");
     touch(root, ".pnpm-lock.yaml.123.0.tmp");
+    touch(root, ".pnpm-lock.yaml.123.5f0e2c1a-7a3b-4c8d-9e0f-1a2b3c4d5e6f.tmp");
     touch(root, "lib/inner.js");
     touch(root, "lib/nested/deep.js");
 
@@ -305,6 +312,7 @@ fn walk_package_files_skips_lockfile_staging_files() {
     fs::write(root.join("package.json"), "{}").unwrap();
     touch(root, "index.js");
     touch(root, ".pnpm-lock.yaml.123.0.tmp");
+    touch(root, ".pnpm-lock.yaml.123.5f0e2c1a-7a3b-4c8d-9e0f-1a2b3c4d5e6f.tmp");
 
     let out = walk_package_files(root).unwrap();
     let mut rels: Vec<_> = out.keys().cloned().collect();

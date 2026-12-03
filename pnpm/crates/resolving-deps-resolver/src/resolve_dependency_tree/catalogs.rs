@@ -3,12 +3,17 @@
 use std::path::Path;
 
 use pnpm_catalogs_resolver::{
-    CatalogAnchor, CatalogResolutionResult, WantedDependency as CatalogWantedDependency,
+    CatalogAnchor,
+    CatalogResolutionResult,
+    WantedDependency as CatalogWantedDependency,
     resolve_from_catalog,
 };
 use pnpm_catalogs_types::Catalogs;
 
-use super::{DependencySpec, ResolveDependencyTreeError};
+use super::{
+    DependencySpec,
+    ResolveDependencyTreeError,
+};
 
 /// The anchor for an entry the manifest in `consumer_dir` dereferences.
 /// An install with no `pnpm-workspace.yaml` declares no catalogs, so
@@ -47,6 +52,21 @@ pub(crate) fn resolve_catalog_specifiers(
                 })
         })
         .collect()
+}
+
+/// The catalog's entry for the `catalog:` reference `range` of the
+/// dependency `name`. `None` when the catalogs do not answer it.
+pub(super) fn catalog_entry(
+    name: String,
+    range: String,
+    catalogs: &Catalogs,
+    anchor: CatalogAnchor<'_>,
+) -> Option<String> {
+    let wanted = CatalogWantedDependency { alias: name, bare_specifier: range };
+    match resolve_from_catalog(catalogs, &wanted, anchor) {
+        CatalogResolutionResult::Found(found) => Some(found.resolution.specifier),
+        CatalogResolutionResult::Unused | CatalogResolutionResult::Misconfiguration(_) => None,
+    }
 }
 
 pub(super) fn resolve_catalog_specifier(

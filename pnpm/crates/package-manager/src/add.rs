@@ -1,8 +1,15 @@
 mod install;
-use install::{add_install, selected_add_seed, single_add_seed};
+use install::{
+    add_install,
+    selected_add_seed,
+    single_add_seed,
+};
 
 mod specifier;
-use specifier::{normalized_save_specifier, resolve_added_dependency};
+use specifier::{
+    normalized_save_specifier,
+    resolve_added_dependency,
+};
 
 mod alias;
 
@@ -22,36 +29,65 @@ mod types;
 mod aliasless;
 
 mod finish;
-use finish::{finish_selected_add, finish_single_add};
+use finish::{
+    finish_selected_add,
+    finish_single_add,
+};
 
 mod manifest;
-use manifest::{prepare_selected_add, prepare_single_add};
+mod prepared_manifest;
+use manifest::{
+    prepare_selected_add,
+    prepare_single_add,
+};
 
 mod source;
 
+mod tool;
+
 use crate::{
-    CatalogVersionMismatchError, CommandLockfile, InstallError, ResolvedPackages, SelectedProjects,
-    catalog_cleanup::WriteWorkspaceCatalogsError, defer_ignored_builds,
-    resolve_latest::LatestPicker, selected_project_indices,
+    CatalogVersionMismatchError,
+    CommandLockfile,
+    InstallError,
+    ResolvedPackages,
+    SelectedProjects,
+    catalog_cleanup::WriteWorkspaceCatalogsError,
+    defer_ignored_builds,
+    resolve_latest::LatestPicker,
+    selected_project_indices,
 };
-use derive_more::{Display, Error};
+use derive_more::{
+    Display,
+    Error,
+};
 use miette::Diagnostic;
 use pipe_trait::Pipe;
 use pnpm_catalogs_config::InvalidCatalogsConfigurationError;
 use pnpm_catalogs_types::Catalogs;
 use pnpm_config::Config;
+#[cfg(feature = "runtime-provisioning")]
 use pnpm_engine_runtime_node_resolver::NodeResolverError;
 use pnpm_network::ThrottledClient;
-use pnpm_package_manifest::{DependencyGroup, PackageManifest, PackageManifestError};
+use pnpm_package_manifest::{
+    DependencyGroup,
+    PackageManifest,
+    PackageManifestError,
+};
 use pnpm_registry::RangeSpecStyle;
 use pnpm_reporter::Reporter;
 use pnpm_resolving_jsr_specifier_parser::ParseJsrSpecifierError;
 use pnpm_resolving_local_resolver::ResolveLocalError;
 use pnpm_resolving_npm_resolver::{
-    InMemoryPackageMetaCache, OfflineStoreView, PackumentFetchLocker, PickPackageError,
+    InMemoryPackageMetaCache,
+    OfflineStoreView,
+    PackumentFetchLocker,
+    PickPackageError,
     shared_packument_fetch_locker,
 };
-use pnpm_resolving_resolver_base::{GitResolveError, WorkspacePackages};
+use pnpm_resolving_resolver_base::{
+    GitResolveError,
+    WorkspacePackages,
+};
 use pnpm_tarball::MemCache;
 
 #[must_use]
@@ -91,7 +127,7 @@ pub enum AddError {
     CatalogVersionMismatch(#[error(source)] CatalogVersionMismatchError),
 
     /// Writing the auto-cataloged entry back to `pnpm-workspace.yaml`
-    /// (or the `catalogPrune` pass it runs) failed.
+    /// (or the `catalog.unused: prune` pass it runs) failed.
     #[diagnostic(transparent)]
     WriteWorkspaceManifest(#[error(source)] WriteWorkspaceCatalogsError),
 
@@ -148,7 +184,7 @@ pub enum AddError {
     #[diagnostic(transparent)]
     TarballResolve(#[error(source)] Box<pnpm_tarball::TarballError>),
 
-    /// Anything else the tarball resolver raised — a malformed URL, a
+    /// Anything else the tarball resolver raised, a malformed URL, a
     /// transport failure the fetcher doesn't classify.
     ///
     /// The cause is carried as already-redacted text rather than as an
@@ -173,8 +209,14 @@ pub enum AddError {
 
     /// Resolving a `node@runtime:<spec>` selector against the Node.js
     /// release index (to pin the manifest to the picked version) failed.
+    #[cfg(feature = "runtime-provisioning")]
     #[diagnostic(transparent)]
     ResolveRuntimeSpec(#[error(source)] NodeResolverError),
+
+    #[cfg(not(feature = "runtime-provisioning"))]
+    #[display("Runtime provisioning is not enabled in this build")]
+    #[diagnostic(code(ERR_PNPM_RUNTIME_PROVISIONING_UNAVAILABLE))]
+    RuntimeProvisioningUnavailable,
 
     /// A `jsr:` add selector that names no package, an unscoped one, or
     /// one npm would reject. Kept as the diagnostic the parser raised, so
@@ -182,6 +224,25 @@ pub enum AddError {
     /// specifier does.
     #[diagnostic(transparent)]
     ParseJsrSpecifier(#[error(source)] ParseJsrSpecifierError),
+
+    /// Resolving a registry tool selector, to name the version `add` saves,
+    /// failed.
+    #[cfg(feature = "runtime-provisioning")]
+    #[display("{_0}")]
+    #[diagnostic(code(ERR_PNPM_TOOL_RESOLUTION_FAILURE))]
+    ResolveTool(#[error(source)] pnpm_resolving_resolver_base::ResolveError),
+
+    #[display("{name} is an aqua: or gh-release: tool, which can only be a development dependency")]
+    #[diagnostic(
+        code(ERR_PNPM_TOOL_OUTSIDE_DEV_DEPENDENCIES),
+        help(
+            "Add it without --save-prod, --save-optional or --save-peer. A package's consumers would install any other group, and npm and Yarn do not know the aqua: and gh-release: protocols."
+        )
+    )]
+    ToolOutsideDevDependencies {
+        #[error(not(source))]
+        name: String,
+    },
 
     /// `minimumReleaseAgeExclude` contained an invalid rule.
     #[display("Invalid value in minimumReleaseAgeExclude: {_0}")]
@@ -217,8 +278,9 @@ where
         begin::<Reporter>(add, &owned);
         let preparation = prepare_single_add::<Reporter>(add, &owned, manifest).await?;
         let (seed, workspace_dir) = single_add_seed(add, &owned, manifest, preparation);
-        let install_result = add_install(add, owned, manifest, seed)
-            .run::<Reporter>()
+        let (install, tool_resolver) = add_install(add, owned, manifest, seed);
+        let install_result = install
+            .run_with_tool_resolver::<Reporter>(tool_resolver)
             .await
             .pipe(defer_ignored_builds);
 
@@ -242,18 +304,18 @@ where
         let prepared =
             prepare_selected_add::<Reporter>(selected.projects, &selected_indices, add, &owned)
                 .await?;
-        let seed = selected_add_seed(
+        let (seed, workspace_dir) = selected_add_seed(
             add,
             &owned,
             manifest,
             (selected.projects, &selected_indices),
-            &prepared.picked_versions,
-            prepared.catalogs_override,
-            &prepared.catalogs,
+            prepared,
         );
-        let install_result = Box::pin(
-            add_install(add, owned, manifest, seed).run_selected::<Reporter>(selected.selection()),
-        )
+        let (install, tool_resolver) = add_install(add, owned, manifest, seed);
+        let install_result = Box::pin(install.run_selected_with_tool_resolver::<Reporter>(
+            selected.selection(),
+            tool_resolver,
+        ))
         .await
         .pipe(defer_ignored_builds);
 
@@ -262,7 +324,7 @@ where
             manifest,
             selected.projects,
             &selected_indices,
-            &prepared.workspace_dir,
+            &workspace_dir,
             install_result,
         )
     }
@@ -297,7 +359,7 @@ pub struct AddResources<DependencyGroupList> {
     pub http_client_arc: std::sync::Arc<ThrottledClient>,
     /// The manifest groups the added packages are saved into. `None`
     /// means pnpm's default: an already-declared package is updated in
-    /// the group it occupies (`guessDependencyType` — checked in
+    /// the group it occupies (`guessDependencyType`, checked in
     /// `optionalDependencies`, `dependencies`, `devDependencies`,
     /// `peerDependencies` order, with a peer-only entry left untouched),
     /// and a new package lands in `dependencies`.
@@ -329,21 +391,25 @@ fn begin<Reporter: self::Reporter>(add: AddOptions<'_>, owned: &AddOwned) {
 /// the packument cache, the fetch locker and the offline store view (opened
 /// on first use as well).
 struct AddResolution<'a> {
-    started_at: chrono::DateTime<chrono::Utc>,
+    started_at: jiff::Timestamp,
     latest_picker: tokio::sync::OnceCell<LatestPicker<'a>>,
     meta_cache: std::sync::Arc<InMemoryPackageMetaCache>,
     fetch_locker: PackumentFetchLocker,
     store_view: std::sync::OnceLock<Option<OfflineStoreView>>,
+    #[cfg(feature = "runtime-provisioning")]
+    tool_resolver: std::sync::OnceLock<pnpm_tool_registry_resolver::ToolRegistryResolver>,
 }
 
 impl AddResolution<'_> {
-    fn new() -> Self {
+    fn new(config: &Config) -> Self {
         Self {
-            started_at: chrono::Utc::now(),
+            started_at: config.resolved_reference_time(),
             latest_picker: tokio::sync::OnceCell::new(),
             meta_cache: std::sync::Arc::new(InMemoryPackageMetaCache::default()),
             fetch_locker: shared_packument_fetch_locker(),
             store_view: std::sync::OnceLock::new(),
+            #[cfg(feature = "runtime-provisioning")]
+            tool_resolver: std::sync::OnceLock::new(),
         }
     }
 
@@ -351,6 +417,45 @@ impl AddResolution<'_> {
         self.store_view
             .get_or_init(|| crate::resolution_policy::offline_store_view(config))
             .as_ref()
+    }
+
+    #[cfg(feature = "runtime-provisioning")]
+    fn tool_resolver(
+        &self,
+        config: &Config,
+        http_client: &std::sync::Arc<ThrottledClient>,
+        mem_cache: Option<&std::sync::Arc<MemCache>>,
+    ) -> &pnpm_tool_registry_resolver::ToolRegistryResolver {
+        self.tool_resolver.get_or_init(|| {
+            let (resolve, required) = config.tool_platforms();
+            let resolver = pnpm_tool_registry_resolver::ToolRegistryResolver::new(
+                std::sync::Arc::clone(http_client),
+                pnpm_tool_registry_resolver::GitHubAuth::from_strict_ssl(config.tls.strict_ssl),
+            )
+            .with_platforms(resolve, required)
+            .with_release_tools(config.gh_release_tools.clone().unwrap_or_default());
+            match mem_cache {
+                Some(mem_cache) => {
+                    let cache = std::sync::Arc::clone(mem_cache);
+                    resolver.with_download_cache(move |url, integrity, bytes| {
+                        cache.insert_binary_download(url, integrity, bytes);
+                    })
+                }
+                None => resolver,
+            }
+        })
+    }
+
+    fn into_tool_resolver(self) -> Option<crate::SharedToolResolver> {
+        #[cfg(feature = "runtime-provisioning")]
+        {
+            self.tool_resolver.into_inner().map(std::sync::Arc::new)
+        }
+        #[cfg(not(feature = "runtime-provisioning"))]
+        {
+            let _ = self;
+            None
+        }
     }
 }
 

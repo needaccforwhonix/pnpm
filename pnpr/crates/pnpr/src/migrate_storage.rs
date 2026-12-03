@@ -1,8 +1,16 @@
 use axum::body::to_bytes;
 use miette::IntoDiagnostic as _;
-use pnpr_config::{Config, HostedStoreConfig, MetadataBackend, S3Settings};
+use pnpr_config::{
+    Config,
+    DatabaseBackend,
+    HostedStoreConfig,
+    S3Settings,
+};
 use pnpr_package_name::Ecosystem;
-use pnpr_storage::{Storage, metadata::BlobRef};
+use pnpr_storage::{
+    Storage,
+    database::BlobRef,
+};
 use std::path::PathBuf;
 
 #[derive(Debug, Default)]
@@ -30,24 +38,42 @@ pub async fn migrate_local_to_s3(
 ) -> miette::Result<MigrateReport> {
     let (source, target) = init_source_and_target_storage(config, options)?;
     let mut report = MigrateReport { dry_run: options.dry_run, ..Default::default() };
-    source
+    let mut source_layout = source
         .check_hosted_layout()
         .await
         .map_err(|err| miette::miette!("source: {err}"))?;
     if !options.dry_run {
+        if matches!(source_layout, pnpr_storage::HostedLayout::Unmarked { has_data: false }) {
+            source
+                .ensure_hosted_layout()
+                .await
+                .map_err(|err| miette::miette!("source: {err}"))?;
+            source_layout = source
+                .check_hosted_layout()
+                .await
+                .map_err(|err| miette::miette!("source: {err}"))?;
+        }
         target
-            .ensure_hosted_layout()
+            .ensure_migration_target_layout(&source_layout)
             .await
             .map_err(|err| miette::miette!("target: {err}"))?;
     }
 
-    for org in crate::export::configured_hosted_namespaces(config) {
+    for namespace in crate::hosted_storage::configured_hosted_namespaces(config) {
         for ecosystem in Ecosystem::all() {
-            let src = source.for_hosted(&org, ecosystem);
-            let tgt = target.for_hosted(&org, ecosystem);
+            let src = source.for_hosted(&namespace, ecosystem);
+            let tgt = target.for_hosted(&namespace, ecosystem);
             migrate_namespace(&src, &tgt, options, &mut report).await?;
         }
     }
+    migrate_transparency_logs(
+        &source,
+        &target,
+        config.release_records.log_signing_key.as_deref(),
+        options,
+        &mut report,
+    )
+    .await?;
 
     Ok(report)
 }
@@ -66,12 +92,17 @@ fn init_source_and_target_storage(
         let display_source = source_dir.display();
         return Err(miette::miette!("source storage directory '{display_source}' does not exist"));
     }
-    if !options.dry_run && !matches!(config.storage.metadata, MetadataBackend::Libsql(_)) {
+    if !options.dry_run
+        && !matches!(
+            config.storage.database,
+            DatabaseBackend::Libsql(_) | DatabaseBackend::Postgres(_) | DatabaseBackend::Mysql(_),
+        )
+    {
         return Err(miette::miette!(
             "migrate-storage moves archives and leaves package metadata in its database, which \
-             an S3 deployment reads through a libSQL metadata.url. Move the metadata into the \
-             libSQL database the S3 deployment will use, such as by importing the SQLite file, \
-             and point metadata.url at it before migrating"
+             an S3 deployment reads through a shared storage.database.url. Move the metadata into the \
+             database the S3 deployment will use, such as by importing the SQLite file into Turso, \
+             and point storage.database.url at it before migrating"
         ));
     }
 
@@ -81,7 +112,7 @@ fn init_source_and_target_storage(
         &HostedStoreConfig::Fs,
         source_dir,
         config.storage.cache_dir.clone(),
-        &config.storage.metadata,
+        &config.storage.database,
     )
     .map_err(|err| miette::miette!("failed to initialize source storage: {err}"))?;
 
@@ -89,7 +120,7 @@ fn init_source_and_target_storage(
         &target_hosted_config,
         config.storage.hosted_dir.clone(),
         config.storage.cache_dir.clone(),
-        &config.storage.metadata,
+        &config.storage.database,
     )
     .map_err(|err| miette::miette!("failed to initialize target S3 storage: {err}"))?;
 
@@ -112,11 +143,14 @@ fn resolve_target_s3_config(
             allow_http: None,
         };
         Ok(HostedStoreConfig::S3(settings))
-    } else if let HostedStoreConfig::S3(s) = &config.storage.hosted_backend {
-        Ok(HostedStoreConfig::S3(s.clone()))
+    } else if matches!(
+        config.storage.hosted_backend,
+        HostedStoreConfig::S3(_) | HostedStoreConfig::ObjectStore { .. },
+    ) {
+        Ok(config.storage.hosted_backend.clone())
     } else {
         Err(miette::miette!(
-            "destination S3 storage must be configured via YAML 's3:' or CLI flag '--to-bucket'"
+            "destination S3 storage must be configured via YAML 'storage.s3' or CLI flag '--to-bucket'"
         ))
     }
 }
@@ -192,6 +226,82 @@ async fn verify_uploaded_archive(
     } else {
         Err(miette::miette!(
             "uploaded archive '{key}' content mismatch: target does not match source"
+        ))
+    }
+}
+
+/// Copy every `.transparency-log` tile, entry bundle, and checkpoint from
+/// `source` to `target`, uploading tiles and bundles before checkpoints.
+async fn migrate_transparency_logs(
+    source: &Storage,
+    target: &Storage,
+    signer: Option<&pnpm_transparency_log::NoteSigner>,
+    options: &MigrateStorageOptions,
+    report: &mut MigrateReport,
+) -> miette::Result<()> {
+    let keys = source
+        .stored_log_record_keys()
+        .await
+        .map_err(|err| miette::miette!("failed to list source transparency-log records: {err}"))?;
+    for key in keys {
+        migrate_log_record(source, target, &key, signer, options, report).await?;
+    }
+    Ok(())
+}
+
+async fn migrate_log_record(
+    source: &Storage,
+    target: &Storage,
+    key: &str,
+    signer: Option<&pnpm_transparency_log::NoteSigner>,
+    options: &MigrateStorageOptions,
+    report: &mut MigrateReport,
+) -> miette::Result<()> {
+    let opened = source
+        .read_log_record(key)
+        .await
+        .map_err(|err| {
+            miette::miette!("failed to read source transparency-log record '{key}': {err}")
+        })?;
+    let Some(bytes) = opened else { return Ok(()) };
+    report.blobs_transferred += 1;
+    report.bytes_transferred += bytes.len() as u64;
+    if options.dry_run {
+        return Ok(());
+    }
+    target
+        .store_log_record_copy(key, &bytes, signer)
+        .await
+        .map_err(|err| {
+            miette::miette!("failed to store transparency-log record '{key}' on target: {err}")
+        })?;
+    if options.verify {
+        verify_uploaded_log_record(target, key, &bytes).await?;
+    }
+    Ok(())
+}
+
+async fn verify_uploaded_log_record(
+    target: &Storage,
+    key: &str,
+    expected_bytes: &[u8],
+) -> miette::Result<()> {
+    let stored = target
+        .read_log_record(key)
+        .await
+        .map_err(|err| {
+            miette::miette!("failed to verify uploaded transparency-log record '{key}': {err}")
+        })?;
+    let Some(bytes) = stored else {
+        return Err(miette::miette!(
+            "uploaded transparency-log record '{key}' not found in target store"
+        ));
+    };
+    if bytes.as_slice() == expected_bytes {
+        Ok(())
+    } else {
+        Err(miette::miette!(
+            "uploaded transparency-log record '{key}' content mismatch: target does not match source"
         ))
     }
 }

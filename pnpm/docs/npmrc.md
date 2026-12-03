@@ -45,7 +45,8 @@ The global `<pnpm config>/config.yaml` holds the [`_auth`](#_auth) setting.
 
 The `<pnpm config>` directory is:
 
-* `$XDG_CONFIG_HOME/pnpm/`, if `XDG_CONFIG_HOME` is set
+* `$PNPM_CONFIG_HOME/`, if `PNPM_CONFIG_HOME` is non-empty
+* Otherwise, `$XDG_CONFIG_HOME/pnpm/`, if `XDG_CONFIG_HOME` is set
 * `~/AppData/Local/pnpm/config/` on Windows
 * `~/Library/Preferences/pnpm/` on macOS
 * `~/.config/pnpm/` on Linux
@@ -193,6 +194,7 @@ pnpm does not expand environment variables in the project `.npmrc` for:
 * keys that start with `//`
 * credentials: `_authToken`, `_auth`, `_password`, `username`, `tokenHelper`,
   `cert`, `key`
+* TLS file paths: `cafile`, `<URL>:cafile`, `<URL>:certfile`, `<URL>:keyfile`
 
 pnpm ignores such a setting and prints a warning. A `registry` or
 `@scope:registry` URL with a placeholder fails the command instead, because
@@ -259,6 +261,8 @@ not secret can be written out in the project `.npmrc`. For registries in
 [`registries`](./settings/dependency-resolution.md#registries).
 
 ## Certificate settings
+
+Relative TLS file paths resolve from the directory containing the file that declares them.
 
 Like the token settings, these go in `.npmrc` or `auth.ini`.
 
@@ -336,6 +340,8 @@ The client certificate to send to the given registry:
 ```ini
 //registry.example.com/:cert=-----BEGIN CERTIFICATE-----...-----END CERTIFICATE-----
 ```
+
+pnpm validates a registry-specific client identity when it selects that registry for a request. An invalid identity for an unused registry does not prevent package manager updates. If a command cannot switch TLS settings when it follows a redirect, it rejects redirects to a destination with different TLS settings.
 
 ### &lt;URL&gt;&#58;certfile
 

@@ -10,28 +10,63 @@
 #[cfg(target_family = "wasm")]
 extern crate pnpm_http as reqwest;
 
-pub use channel::{Channel, ChannelName};
+pub use channel::{
+    Channel,
+    ChannelName,
+};
+pub(crate) use deadline::{
+    DownloadDeadline,
+    with_download_deadline,
+};
+pub(crate) use download::install_for_host;
+pub use newer_release::newer_release;
+pub use rustup::{
+    InstalledRustup,
+    install_rustup,
+    rustup_bin_dir,
+    rustup_home,
+};
 pub use rustup_settings::rustup_settings_file;
 pub use toolchain_file::{
-    Profile, ToolchainRequest, Unmanaged, find_toolchain_file, read_toolchain_file, with_channel,
+    Profile,
+    ToolchainRequest,
+    Unmanaged,
+    find_toolchain_file,
+    read_toolchain_file,
+    with_channel,
 };
 
 mod channel;
+mod deadline;
+mod download;
 mod host;
 mod install;
 mod manifest;
+mod newer_release;
+mod rustup;
 mod rustup_settings;
 mod toolchain_file;
 
-use derive_more::{Display, Error};
+use derive_more::{
+    Display,
+    Error,
+};
 use miette::Diagnostic;
 use pnpm_config::Config;
 use pnpm_crypto_shasums_file::ReleaseSignatureError;
 use pnpm_network::ThrottledClient;
-use pnpm_reporter::{GlobalLog, LogEvent, LogLevel, Reporter};
+use pnpm_reporter::{
+    GlobalLog,
+    LogEvent,
+    LogLevel,
+    Reporter,
+};
 use std::{
     io,
-    path::{Path, PathBuf},
+    path::{
+        Path,
+        PathBuf,
+    },
     sync::Arc,
 };
 
@@ -75,37 +110,17 @@ pub async fn install_toolchain<Reporter: self::Reporter>(
     install_for_host::<Reporter>(config, client, request, &host).await
 }
 
-async fn install_for_host<Reporter: self::Reporter>(
-    config: &Config,
-    client: &ThrottledClient,
-    request: &ToolchainRequest,
+fn finish_install(
+    toolchains: &Path,
     host: &str,
-) -> Result<InstalledToolchain, RustToolchainError> {
-    let toolchains = toolchains_dir(config);
-    if let Some(dir) = installed_without_download(config, &toolchains, host, request) {
-        return Ok(InstalledToolchain { dir });
-    }
-    if config.offline {
-        return Err(RustToolchainError::Offline { channel: request.channel.to_string() });
-    }
-    let server = manifest::dist_server(config);
-    let manifest = match manifest::fetch(config, client, server, &request.channel).await {
-        Ok(manifest) => manifest,
-        Err(error) => {
-            return installed_after_failed_fetch::<Reporter>(&toolchains, host, request, error);
-        }
-    };
-    let pinned = manifest.pinned(&request.channel)?;
-    refuse_older_release(&toolchains, host, request, &pinned)?;
-    let dir = install::toolchain_dir(&toolchains, &pinned, host, request);
-    if !dir.is_dir() {
-        let archives = manifest.archives(server, &pinned, host, request)?;
-        install::install::<Reporter>(config, client, &pinned, host, &archives, &dir).await?;
-    }
+    request: &ToolchainRequest,
+    pinned: &Channel,
+    dir: PathBuf,
+) -> InstalledToolchain {
     if !request.channel.is_pinned() {
-        install::record_resolution(&toolchains, host, request, &pinned);
+        install::record_resolution(toolchains, host, request, pinned);
     }
-    Ok(InstalledToolchain { dir })
+    InstalledToolchain { dir }
 }
 
 /// The installed toolchain that answers `request` without asking the
@@ -145,7 +160,7 @@ fn installed_after_failed_fetch<Reporter: self::Reporter>(
     // a mirror refusing the credentials or missing the release, is a
     // misconfiguration to report rather than to cover.
     let unreachable = match &error {
-        RustToolchainError::Network { .. } => true,
+        RustToolchainError::Network { .. } | RustToolchainError::DownloadTimedOut { .. } => true,
         // The statuses the network client retries as transient.
         RustToolchainError::StatusNotOk { status, .. } => {
             *status >= 500 || matches!(status, 408 | 429)
@@ -329,12 +344,27 @@ pub enum RustToolchainError {
         channel: String,
     },
 
+    #[display("Cannot look up a newer Rust release than {pin} offline")]
+    #[diagnostic(code(ERR_PNPM_RUST_TOOLCHAIN_OFFLINE))]
+    OfflineUpdate {
+        #[error(not(source))]
+        pin: String,
+    },
+
     #[display("Failed to download {url}")]
     #[diagnostic(code(ERR_PNPM_RUST_TOOLCHAIN_FETCH_FAIL))]
     Network {
         url: String,
         #[error(source)]
         error: Arc<reqwest::Error>,
+    },
+
+    #[display("Timed out after {timeout:?} while downloading {url}")]
+    #[diagnostic(code(ERR_PNPM_RUST_TOOLCHAIN_FETCH_FAIL))]
+    DownloadTimedOut {
+        #[error(not(source))]
+        url: String,
+        timeout: std::time::Duration,
     },
 
     #[display("Failed to download {url} (status: {status})")]
@@ -411,6 +441,20 @@ pub enum RustToolchainError {
     IntegrityMismatch {
         #[error(not(source))]
         url: String,
+    },
+
+    #[display("{url} does not match the SHA-256 published beside it")]
+    #[diagnostic(code(ERR_PNPM_RUST_TOOLCHAIN_INTEGRITY))]
+    RustupChecksumMismatch {
+        #[error(not(source))]
+        url: String,
+    },
+
+    #[display("{version:?} is not a rustup version. A rustup version is written as 1.29.3")]
+    #[diagnostic(code(ERR_PNPM_RUSTUP_VERSION_INVALID))]
+    InvalidRustupVersion {
+        #[error(not(source))]
+        version: String,
     },
 
     #[display("Failed to unpack {url}: {reason}")]

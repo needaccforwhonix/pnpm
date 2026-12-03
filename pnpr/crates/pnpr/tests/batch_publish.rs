@@ -1,20 +1,45 @@
-//! Integration tests for `PUT /npm/-/pnpr/v0/publish` — the batch
+//! Integration tests for `PUT /npm/-/pnpr/v0/publish`, the batch
 //! publish endpoint `pnpm publish --batch` talks to. Static-mode (no
 //! upstream) to keep the tests hermetic.
 
 use crate::npm;
 
 use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
+    body::{
+        Body,
+        to_bytes,
+    },
+    http::{
+        Request,
+        StatusCode,
+    },
 };
-use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-use npm::{npm_tgz, publish_doc, sha1_hex, sri_sha512};
-use pnpr::{Config, MaxUsers, router};
+use base64::{
+    Engine,
+    engine::general_purpose::STANDARD as BASE64,
+};
+use npm::{
+    npm_tgz,
+    publish_doc,
+    sha1_hex,
+    sri_sha512,
+};
+use pnpr::{
+    Config,
+    MaxUsers,
+    router,
+};
 use pnpr_fixtures::MockConfigPresets;
-use serde_json::{Value, json};
+use serde_json::{
+    Value,
+    json,
+};
 use std::{
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{
+        Ipv4Addr,
+        SocketAddr,
+        SocketAddrV4,
+    },
     path::PathBuf,
 };
 use tempfile::TempDir;
@@ -23,7 +48,7 @@ use tower::ServiceExt;
 fn static_config(storage: PathBuf) -> Config {
     let listen = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4873));
     let mut config = Config::static_serve(listen, storage);
-    config.http.public_url = "http://example.test".to_string();
+    config.http.public_url = Some("http://example.test".to_string());
     config.identity.auth.users.max_users = MaxUsers::Unlimited;
     config
 }
@@ -78,7 +103,7 @@ async fn batch_publish_writes_every_package_in_one_request() {
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let token = add_user_and_get_token(app.clone(), "alice", "secret").await;
+    let token = add_user_and_get_token(app.clone(), "alice", "secret123").await;
 
     let bytes_a = &npm_tgz("batch-a", "1.0.0", b"tarball-a");
     let bytes_b = &npm_tgz("batch-b", "2.0.0", b"tarball-b");
@@ -134,7 +159,7 @@ async fn batch_publish_rejects_invalid_semver_versions_before_storing_them() {
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let token = add_user_and_get_token(app.clone(), "alice", "secret").await;
+    let token = add_user_and_get_token(app.clone(), "alice", "secret123").await;
     let archive = npm_tgz("invalid-batch", "banana", b"invalid");
     let body = json!({ "packages": [publish_doc("invalid-batch", "banana", &archive)] });
 
@@ -160,12 +185,12 @@ async fn batch_publish_supports_scoped_packages_with_libnpmpublish_attachment_na
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let token = add_user_and_get_token(app.clone(), "alice", "secret").await;
+    let token = add_user_and_get_token(app.clone(), "alice", "secret123").await;
 
     let bytes = &npm_tgz("@scope/wire-form", "1.0.0", b"scoped-batch-bytes");
     // `pnpm publish --batch` names attachments by the full scoped name
     // + version, same as libnpmpublish: `@scope/name-version.tgz`. The
-    // submitted `dist.tarball` uses that scoped filename too — the
+    // submitted `dist.tarball` uses that scoped filename too, the
     // 5-segment form every libnpmpublish-based client sends.
     let body = json!({
         "packages": [{
@@ -260,13 +285,13 @@ async fn anonymous_batch_publish_is_rejected() {
 
 /// The batch is all-or-nothing: when one package's tarball fails the
 /// integrity check, packages staged before it must not become
-/// visible — no packument, no tarball, no `*.tmp.*` leftovers.
+/// visible, no packument, no tarball, no `*.tmp.*` leftovers.
 #[tokio::test]
 async fn batch_publish_rolls_back_every_package_when_one_fails_integrity() {
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let token = add_user_and_get_token(app.clone(), "alice", "secret").await;
+    let token = add_user_and_get_token(app.clone(), "alice", "secret123").await;
 
     let good = publish_doc("rollback-good", "1.0.0", b"good-bytes");
     let mut bad = publish_doc("rollback-bad", "1.0.0", b"actual-bytes");
@@ -294,7 +319,7 @@ async fn batch_publish_rejects_duplicate_package_names() {
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let token = add_user_and_get_token(app.clone(), "alice", "secret").await;
+    let token = add_user_and_get_token(app.clone(), "alice", "secret123").await;
 
     let body = json!({
         "packages": [
@@ -319,7 +344,7 @@ async fn batch_publish_rejects_duplicate_package_names() {
 async fn batch_publish_rejects_bodies_without_a_packages_array() {
     let tmp = TempDir::new().unwrap();
     let app = router(static_config(tmp.path().to_path_buf()));
-    let token = add_user_and_get_token(app.clone(), "alice", "secret").await;
+    let token = add_user_and_get_token(app.clone(), "alice", "secret123").await;
 
     for body in [json!({}), json!({ "packages": [] }), json!({ "packages": "nope" }), json!([])] {
         let response = app
@@ -335,7 +360,7 @@ async fn batch_publish_rejects_bodies_without_a_packages_array() {
 async fn batch_publish_rejects_entries_without_a_name() {
     let tmp = TempDir::new().unwrap();
     let app = router(static_config(tmp.path().to_path_buf()));
-    let token = add_user_and_get_token(app.clone(), "alice", "secret").await;
+    let token = add_user_and_get_token(app.clone(), "alice", "secret123").await;
 
     let body = json!({ "packages": [{ "versions": {} }] });
     let response = app
@@ -352,7 +377,7 @@ async fn batch_publish_merges_with_previously_published_versions() {
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let token = add_user_and_get_token(app.clone(), "alice", "secret").await;
+    let token = add_user_and_get_token(app.clone(), "alice", "secret123").await;
 
     let first = json!({ "packages": [publish_doc("merge-pkg", "1.0.0", b"v1")] });
     let response = app

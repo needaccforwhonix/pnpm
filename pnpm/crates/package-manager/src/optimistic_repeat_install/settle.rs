@@ -1,13 +1,21 @@
 use super::{
-    OptimisticRepeatInstallCheck, current_lockfile::CurrentLockfile,
-    manifest_agreement::LinkedPackagesContext, manifest_string_field,
+    OptimisticRepeatInstallCheck,
+    current_lockfile::CurrentLockfile,
+    manifest_agreement::LinkedPackagesContext,
+    manifest_string_field,
 };
-use pnpm_config::{Config, LinkWorkspacePackages};
+use pnpm_config::{
+    Config,
+    LinkWorkspacePackages,
+};
 use pnpm_lockfile::Lockfile;
 use pnpm_package_manifest::PackageManifest;
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::{
+        Path,
+        PathBuf,
+    },
 };
 
 /// Restore a missing `pnpm-lock.yaml` from the current lockfile before
@@ -27,14 +35,17 @@ pub(super) fn regenerate_wanted_lockfile_if_missing(
     if check.lockfile.is_loaded_or_on_disk() || !check.config.lockfile {
         return Ok(false);
     }
-    let Some(current) = current.get().ok_or("the current lockfile cannot be loaded")? else {
+    let Some(current_lockfile) = current.get().ok_or("the current lockfile cannot be loaded")?
+    else {
         return Ok(false);
     };
-    current
-        .save_to_path(
-            &check.workspace_root.join(check.config.wanted_lockfile_name()),
-            check.config.symlinked_lockfile(),
-        )
+    let target = check.workspace_root.join(check.config.wanted_lockfile_name());
+    let symlinked = check.config.symlinked_lockfile();
+    let saved = match current.regenerated_text(check.config.lockfile_format) {
+        Some(text) => pnpm_lockfile::save_text_to_path(text.to_string(), &target, symlinked),
+        None => current_lockfile.save_to_path_as(check.config.lockfile_format, &target, symlinked),
+    };
+    saved
         .map(|()| true)
         .map_err(|_| "failed to regenerate the wanted lockfile from the current lockfile")
 }
@@ -87,7 +98,7 @@ impl<'a> LinkedPackagesContext<'a> {
             return Some(manifest_string_field(manifest, "version").unwrap_or_default());
         }
         let manifest =
-            pnpm_package_manifest::safe_read_package_json_from_dir(dir).ok().flatten()?;
+            pnpm_package_manifest::safe_read_project_manifest_from_dir(dir).ok().flatten()?;
         Some(
             manifest
                 .get("version")

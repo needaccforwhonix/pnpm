@@ -1,20 +1,37 @@
 //! What the resolver reads off an *importer's* manifest to seed a walk:
 //! which of its direct dependencies are optional or injected, and the
-//! wanted specs the walk starts from. The package side of the same job —
-//! what the walk reads off each resolved package — lives in
+//! wanted specs the walk starts from. The package side of the same job
+//! (what the walk reads off each resolved package) lives in
 //! [`super::manifest`].
 
-use std::path::Path;
+use std::{
+    borrow::Cow,
+    path::Path,
+};
 
+use pnpm_catalogs_resolver::CatalogAnchor;
 use pnpm_catalogs_types::Catalogs;
-use pnpm_package_manifest::{DependencyGroup, PackageManifest};
+use pnpm_package_manifest::{
+    DependencyGroup,
+    PackageManifest,
+};
 use pnpm_resolving_resolver_base::is_acceptable_peer_spec;
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use pnpm_tool_protocol::RegistryToolRequest;
+use rustc_hash::{
+    FxHashMap as HashMap,
+    FxHashSet as HashSet,
+};
 use serde_json::Value;
 
 use super::{
-    DependencySpec, ResolveDependencyTreeError, catalogs::catalog_anchor,
-    dependency_meta_is_injected, resolve_catalog_specifiers,
+    DependencySpec,
+    ResolveDependencyTreeError,
+    catalogs::{
+        catalog_anchor,
+        catalog_entry,
+    },
+    dependency_meta_is_injected,
+    resolve_catalog_specifiers,
 };
 
 /// Names the importer in a diagnostic by the directory of its manifest.
@@ -68,7 +85,7 @@ fn injected_dependency_names(manifest: &Value) -> HashSet<String> {
 /// spreading the groups in order: `peerDependencies` first (when
 /// `auto_install_peers`), then `devDependencies` < `dependencies` <
 /// `optionalDependencies`, a later group's range replacing an earlier
-/// one — matching `filterDependenciesByType` in
+/// one, matching `filterDependenciesByType` in
 /// `@pnpm/pkg-manifest.utils` (`{...dev, ...prod, ...optional}`), so a
 /// regular dep wins over a devDependency of the same alias, and either
 /// wins over its peer range.
@@ -76,7 +93,7 @@ fn injected_dependency_names(manifest: &Value) -> HashSet<String> {
 /// Shared by [`fn@crate::resolve_importer`] (which walks them) and the
 /// `time-based` cutoff pre-pass in [`fn@crate::resolve_workspace`]
 /// (which only needs the resolved direct-dep publish dates), so both
-/// see the identical direct-dep set — the importer-dep computation runs
+/// see the identical direct-dep set, the importer-dep computation runs
 /// once before resolving an importer's deps.
 ///
 /// Fails with
@@ -97,6 +114,8 @@ where
     DependencyGroupList: IntoIterator<Item = DependencyGroup>,
 {
     validate_peer_dependencies(manifest)?;
+    let anchor = catalog_anchor(workspace_dir, manifest.path().parent());
+    validate_registry_tools(manifest, catalogs, anchor)?;
     let included: Vec<DependencyGroup> = dependency_groups.into_iter().collect();
     let mut groups: Vec<DependencyGroup> = Vec::new();
     if auto_install_peers || included.contains(&DependencyGroup::Peer) {
@@ -131,8 +150,7 @@ where
             injected: injected_names.contains(name),
         })
         .collect();
-    let consumer_dir = manifest.path().parent();
-    resolve_catalog_specifiers(wanted, catalogs, catalog_anchor(workspace_dir, consumer_dir))
+    resolve_catalog_specifiers(wanted, catalogs, anchor)
 }
 
 /// Reject a `peerDependencies` value that is neither a peer range nor a
@@ -147,6 +165,42 @@ fn validate_peer_dependencies(
                 dep_name: dep_name.to_string(),
                 project_id: manifest_project_id(manifest),
                 specifier: specifier.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Reject a registry tool that a project lists outside `devDependencies`,
+/// directly or through a catalog. Any other field of a published package
+/// is installed by its consumers.
+fn validate_registry_tools(
+    manifest: &PackageManifest,
+    catalogs: &Catalogs,
+    anchor: CatalogAnchor<'_>,
+) -> Result<(), ResolveDependencyTreeError> {
+    for group in [DependencyGroup::Prod, DependencyGroup::Optional, DependencyGroup::Peer] {
+        let listed = manifest
+            .dependencies([group])
+            .map(|(alias, range)| {
+                let entry = range
+                    .contains("catalog:")
+                    .then(|| catalog_entry(alias.to_string(), range.to_string(), catalogs, anchor))
+                    .flatten();
+                (
+                    alias,
+                    entry
+                        .map(Cow::Owned)
+                        .unwrap_or(Cow::Borrowed(range)),
+                )
+            })
+            .find(|(_, specifier)| RegistryToolRequest::parse(specifier).is_some());
+        if let Some((dep_name, specifier)) = listed {
+            return Err(ResolveDependencyTreeError::RegistryToolOutsideDevDependencies {
+                dep_name: dep_name.to_string(),
+                project_id: manifest_project_id(manifest),
+                field: group.into(),
+                specifier: specifier.into_owned(),
             });
         }
     }

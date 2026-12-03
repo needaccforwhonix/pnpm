@@ -3,27 +3,51 @@
 //!
 //! The npm-resolver intercepts every `workspace:`-shaped wanted
 //! dependency *except* the path-relative forms (`workspace:./foo`,
-//! `workspace:../bar`) — those flow through unchanged so the
+//! `workspace:../bar`); those flow through unchanged so the
 //! local-resolver in the chain takes them as `link:`-shaped
 //! directory specs.
 
 use crate::{
-    calc_specifier_for_workspace_dep::{DeclaredSpecifiers, calc_specifier_for_workspace_dep},
+    calc_specifier_for_workspace_dep::{
+        DeclaredSpecifiers,
+        calc_specifier_for_workspace_dep,
+    },
     parse_bare_specifier::parse_bare_specifier,
-    pick_package_from_meta::{RegistryPackageSpec, RegistryPackageSpecType},
-    workspace_pref_to_npm::{InvalidWorkspaceSpecError, workspace_pref_to_npm},
+    pick_package_from_meta::{
+        RegistryPackageSpec,
+        RegistryPackageSpecType,
+    },
+    workspace_pref_to_npm::{
+        InvalidWorkspaceSpecError,
+        workspace_pref_to_npm,
+    },
 };
-use derive_more::{Display, Error};
+use derive_more::{
+    Display,
+    Error,
+};
 use miette::Diagnostic;
 use node_semver::Version;
-use pnpm_lockfile::{DirectoryResolution, LockfileResolution};
+use pnpm_lockfile::{
+    DirectoryResolution,
+    LockfileResolution,
+};
 use pnpm_registry::RangeSpecStyle;
 use pnpm_resolving_resolver_base::{
-    DependencyManifest, PkgResolutionId, ResolveResult, SaveWorkspaceProtocol, WantedDependency,
-    WorkspacePackage, WorkspacePackages, WorkspacePackagesByVersion,
+    DependencyManifest,
+    PkgResolutionId,
+    ResolveResult,
+    SaveWorkspaceProtocol,
+    WantedDependency,
+    WorkspacePackage,
+    WorkspacePackages,
+    WorkspacePackagesByVersion,
 };
 use pnpm_workspace_range_resolver::resolve_workspace_range;
-use std::path::{Path, PathBuf};
+use std::path::{
+    Path,
+    PathBuf,
+};
 
 /// Options threaded into [`try_resolve_from_workspace`].
 #[derive(Debug, Clone)]
@@ -65,7 +89,7 @@ pub struct ResolveFromWorkspaceOptions<'a> {
 /// options struct.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SavedSpecifierOptions {
-    /// `false` suppresses the computation entirely — nothing below an
+    /// `false` suppresses the computation entirely; nothing below an
     /// importer's direct dependencies is written to a manifest.
     pub calc_specifier: bool,
     /// Range operator to apply when the dependency declares none.
@@ -81,7 +105,7 @@ pub struct SavedSpecifierOptions {
 /// are part of the public contract.
 #[derive(Debug, Display, Error, Diagnostic)]
 pub enum ResolveFromWorkspaceError {
-    /// The translated workspace spec failed to parse — practically
+    /// The translated workspace spec failed to parse, practically
     /// unreachable since the caller checks the `workspace:` prefix
     /// before invoking this entry point.
     #[diagnostic(transparent)]
@@ -251,18 +275,18 @@ pub(crate) fn resolve_from_local_package(
 ) -> ResolveResult {
     let local_dir = resolve_workspace_package_dir(&local_package.root_dir, &local_package.manifest);
 
-    let (id_text, directory) = if hard_link_local_packages {
+    let (id, directory) = if hard_link_local_packages {
         let relative_to_lockfile = forward_slashes(relative_path(lockfile_dir, &local_dir));
-        let id = format!("file:{relative_to_lockfile}");
+        let id = PkgResolutionId::file_directory(&relative_to_lockfile);
         (id, relative_to_lockfile)
     } else {
         let relative_to_project = forward_slashes(relative_path(project_dir, &local_dir));
-        let id = format!("link:{relative_to_project}");
+        let id = PkgResolutionId::from(format!("link:{relative_to_project}"));
         (id, relative_to_project)
     };
 
     ResolveResult {
-        id: PkgResolutionId::from(id_text),
+        id,
         resolution: LockfileResolution::Directory(DirectoryResolution { directory }),
         resolved_via: "workspace".to_string(),
         normalized_bare_specifier: saved_specifier.calc_specifier
@@ -302,24 +326,16 @@ fn workspace_specifier(
     ))
 }
 
-/// Return the directory exposed when the workspace project at `root_dir` with
-/// `manifest` is linked.
-///
-/// Honors `publishConfig.directory` when `publishConfig.linkDirectory` is
-/// unset or `true`; otherwise returns the project's own root directory.
+/// The directory another project links or injects for the workspace project
+/// at `root_dir` with `manifest`: its
+/// [`linked_publish_directory`](pnpm_package_manifest::linked_publish_directory),
+/// else `root_dir`.
 #[must_use]
 pub fn resolve_workspace_package_dir(root_dir: &Path, manifest: &DependencyManifest) -> PathBuf {
-    let publish_config = manifest.get("publishConfig");
-    let publish_dir = publish_config
-        .and_then(|cfg| cfg.get("directory"))
-        .and_then(serde_json::Value::as_str);
-    let link_directory = publish_config
-        .and_then(|cfg| cfg.get("linkDirectory"))
-        .and_then(serde_json::Value::as_bool);
-    if publish_dir.is_none() || link_directory == Some(false) {
-        return root_dir.to_path_buf();
+    match pnpm_package_manifest::linked_publish_directory(manifest) {
+        Some(publish_dir) => root_dir.join(publish_dir),
+        None => root_dir.to_path_buf(),
     }
-    root_dir.join(publish_dir.expect("guard above"))
 }
 
 fn relative_path(base: &Path, target: &Path) -> String {

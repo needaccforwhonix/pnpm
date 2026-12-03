@@ -7,7 +7,10 @@
 
 use std::path::Path;
 
-use derive_more::{Display, Error};
+use derive_more::{
+    Display,
+    Error,
+};
 use miette::Diagnostic;
 use pnpm_catalogs_protocol_parser::parse_catalog_protocol;
 use pnpm_catalogs_types::Catalogs;
@@ -118,7 +121,7 @@ pub fn resolve_from_catalog(
     };
 
     if parse_catalog_protocol(catalog_lookup).is_some() {
-        return recursive_catalog_error(catalog_name, &wanted_dependency.alias);
+        return recursive_catalog_error(catalog_name, wanted_dependency.alias.clone());
     }
 
     CatalogResolutionResult::Found(CatalogResolutionFound {
@@ -146,17 +149,15 @@ fn anchored_specifier(catalog_lookup: &str, anchor: CatalogAnchor<'_>) -> String
         return spec.render(consumer_dir);
     }
     LocalSpec::parse_workspace_path(catalog_lookup, workspace_dir)
-        .map_or_else(
-            || catalog_lookup.to_string(),
-            |spec| spec.render(Some(consumer_dir.unwrap_or(workspace_dir))),
-        )
+        .map(|spec| spec.render(Some(consumer_dir.unwrap_or(workspace_dir))))
+        .unwrap_or_else(|| catalog_lookup.to_string())
 }
 
-fn recursive_catalog_error(catalog_name: &str, alias: &str) -> CatalogResolutionResult {
+fn recursive_catalog_error(catalog_name: &str, alias: String) -> CatalogResolutionResult {
     CatalogResolutionResult::Misconfiguration(CatalogResolutionMisconfiguration {
         catalog_name: catalog_name.to_string(),
         error: CatalogResolutionError::EntryInvalidRecursiveDefinition {
-            alias: alias.to_string(),
+            alias,
             catalog_name: catalog_name.to_string(),
         },
     })

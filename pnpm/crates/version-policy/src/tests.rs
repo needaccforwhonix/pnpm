@@ -1,5 +1,8 @@
 use crate::{
-    PolicyMatch, VersionPolicyError, create_package_version_policy, expand_package_version_specs,
+    PolicyMatch,
+    VersionPolicyError,
+    create_package_version_policy,
+    expand_package_version_specs,
     merge_package_version_specs,
 };
 use pretty_assertions::assert_eq;
@@ -201,8 +204,51 @@ fn create_policy_range_specifier_in_version_errors() {
 
 #[test]
 fn create_policy_wildcard_with_version_errors() {
-    let err = create_package_version_policy(["is-*@1.0.0"]).expect_err("must reject");
-    assert!(matches!(err, VersionPolicyError::NamePatternInVersionUnion { .. }), "got: {err:?}");
+    for spec in [
+        "is-*@1.0.0",
+        "@sc?pe/pkg@1.0.0",
+        "@*/pkg-*@1.0.0",
+        "@/pkg-*@1.0.0",
+        "@scope/nested/pkg-*@1.0.0",
+        "pkg-?@1.0.0 || 2.0.0",
+    ] {
+        let err = create_package_version_policy([spec]).expect_err("must reject");
+        assert!(
+            matches!(err, VersionPolicyError::NamePatternInVersionUnion { .. }),
+            "got: {err:?}",
+        );
+    }
+}
+
+#[test]
+fn scoped_name_patterns_match_only_the_listed_versions() {
+    let policy =
+        create_package_version_policy(["@scope/tool-*@1.0.0 || 2.0.0", "@scope/bin-?@3.0.0"])
+            .unwrap();
+    assert!(policy.matches_version("@scope/tool-linux", "2.0.0"));
+    assert!(!policy.matches_version("@scope/tool-linux", "2.0.1"));
+    assert!(!policy.matches_version("@other/tool-linux", "2.0.0"));
+    assert!(policy.matches_version("@scope/bin-a", "3.0.0"));
+    assert!(!policy.matches_version("@scope/bin-ab", "3.0.0"));
+    assert!(matches!(policy.matches("@scope/tool-linux"), PolicyMatch::ExactVersions(_)));
+    assert!(create_package_version_policy(["@scope/tool-*@^1.0.0"]).is_err());
+}
+
+#[test]
+fn literal_expansion_rejects_versioned_scoped_patterns() {
+    assert!(matches!(
+        expand_package_version_specs(["@scope/tool-*@1.0.0"]),
+        Err(VersionPolicyError::NamePatternInVersionUnion { .. }),
+    ));
+}
+
+#[test]
+fn merge_and_prune_preserve_versioned_scoped_patterns() {
+    let merged =
+        merge_package_version_specs(["@scope/tool-*@2.0.0", "@scope/tool-*@1.0.0"]).unwrap();
+    assert_eq!(merged, ["@scope/tool-*@1.0.0 || 2.0.0"]);
+    let resolved = crate::ResolvedPackageVersions::new();
+    assert_eq!(crate::drop_unresolved_package_version_specs(&merged, &resolved), merged);
 }
 
 #[test]
@@ -264,4 +310,43 @@ fn merge_bare_name_absorbs_version_specific_entries() {
 fn merge_handles_union_and_separate_entries_for_the_same_package() {
     let merged = merge_package_version_specs(["foo@1.0.0 || 2.0.0", "foo@1.5.0"]).unwrap();
     assert_eq!(merged, vec!["foo@1.0.0 || 1.5.0 || 2.0.0".to_string()]);
+}
+
+#[test]
+fn prune_keeps_a_resolved_prerelease_with_build_metadata() {
+    let specs = ["fixture@1.2.0-rc.1+build.7".to_string()];
+    let resolved = [("fixture".to_string(), ["1.2.0-rc.1".to_string()].into())].into();
+    assert_eq!(crate::drop_unresolved_package_version_specs(&specs, &resolved), specs);
+}
+
+#[test]
+fn merge_deduplicates_build_metadata_within_and_across_rules() {
+    let merged =
+        merge_package_version_specs(["fixture@1.0.0+a || 1.0.0+b", "fixture@1.0.0"]).unwrap();
+    assert_eq!(merged, ["fixture@1.0.0"]);
+}
+
+#[test]
+fn policy_matches_prerelease_versions_without_build_metadata() {
+    let policy = create_package_version_policy(["fixture@2.0.0-rc.1+ci.4"]).unwrap();
+    assert_eq!(policy.matches("fixture"), PolicyMatch::ExactVersions(vec!["2.0.0-rc.1".into()]));
+}
+
+#[test]
+fn prune_matches_resolved_versions_that_retain_metadata() {
+    let specs = ["fixture@1.0.0+requested".to_string(), "fixture@2.0.0".to_string()];
+    let resolved = [(
+        "fixture".to_string(),
+        ["1.0.0+registry".to_string(), "2.0.0+invalid!".to_string()].into(),
+    )]
+    .into();
+    assert_eq!(crate::drop_unresolved_package_version_specs(&specs, &resolved), specs[..1]);
+}
+
+#[test]
+fn policy_compares_metadata_on_both_sides_and_keeps_prereleases_distinct() {
+    let policy = create_package_version_policy(["fixture@1.0.0-rc.1+requested"]).unwrap();
+    assert!(policy.matches_version("fixture", "1.0.0-rc.1+registry"));
+    assert!(!policy.matches_version("fixture", "1.0.0+registry"));
+    assert!(!policy.matches_version("fixture", "1.0.0-rc.1+invalid!"));
 }

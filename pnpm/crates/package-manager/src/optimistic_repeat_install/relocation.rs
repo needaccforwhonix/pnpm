@@ -3,15 +3,29 @@
 //! tree still works where it is now.
 
 use super::{
-    Catalogs, Config, Host, Lockfile, OptimisticRepeatInstallCheck, PackageManifest, Path, PathBuf,
+    Catalogs,
+    Config,
+    Host,
+    Lockfile,
+    OptimisticRepeatInstallCheck,
+    PackageManifest,
+    Path,
+    PathBuf,
     WorkspaceState,
     current_lockfile::assert_loaded_current_lockfile_records,
     current_pnpmfiles,
-    freshness::{InputDrift, validation_now},
+    freshness::{
+        InputDrift,
+        validation_now,
+    },
     manifest_agreement::check_projects_content,
-    project_structure_matches, recorded_elsewhere,
+    project_structure_matches,
+    recorded_elsewhere,
 };
-use std::{collections::BTreeSet, path::Component};
+use std::{
+    collections::BTreeSet,
+    path::Component,
+};
 
 /// `state` re-keyed onto `workspace_root` when it records these same
 /// projects under one other root, or `None` when it records them in place or
@@ -178,12 +192,7 @@ fn validated_moved_lockfile<'a>(
         .map_err(|_| "the wanted lockfile cannot be read or parsed")?
         .ok_or("a moved tree has no wanted lockfile to compare against")?;
     assert_loaded_current_lockfile_records(wanted, current.as_ref(), |current| {
-        super::materialized_shape_matches(
-            wanted,
-            current,
-            (modules.included, check.layout.supported_architectures),
-            config,
-        )
+        super::materialized_shape_matches(wanted, current, modules.included, config)
     })?;
     if let Some(current) = current.as_ref()
         && !crate::install::frozen_tree_intact(

@@ -1,21 +1,51 @@
 use super::{
-    AddError, AddOptions, AddOwned, AddResolution, AddResolveInputs, resolve_added_dependency,
+    AddError,
+    AddOptions,
+    AddOwned,
+    AddResolution,
+    AddResolveInputs,
+    prepared_manifest::{
+        PickedVersion,
+        PreparedManifest,
+    },
+    resolve_added_dependency,
     workspace_projects_for_add,
 };
 use crate::{
-    CatalogDecision, DIRECT_GROUPS, DiscoveredWorkspace,
-    catalog_cleanup::{write_workspace_catalogs, write_workspace_catalogs_selected},
+    CatalogDecision,
+    DIRECT_GROUPS,
+    DiscoveredWorkspace,
+    catalog_cleanup::{
+        write_workspace_catalogs,
+        write_workspace_catalogs_selected,
+    },
     emit_initial_package_manifest,
 };
-use futures_util::{StreamExt, stream::FuturesOrdered};
+use futures_util::{
+    StreamExt,
+    stream::FuturesOrdered,
+};
 use pnpm_catalogs_config::get_catalogs_from_workspace_manifest;
 use pnpm_catalogs_types::Catalogs;
-use pnpm_config::{Config, SaveWorkspaceProtocol};
+use pnpm_config::{
+    Config,
+    SaveWorkspaceProtocol,
+};
 use pnpm_lockfile::Lockfile;
-use pnpm_package_manifest::{DependencyGroup, PackageManifest};
+use pnpm_package_manifest::{
+    DependencyGroup,
+    PackageManifest,
+};
 use pnpm_reporter::Reporter;
 use pnpm_resolving_resolver_base::PreferredVersions;
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{
+    collections::{
+        BTreeSet,
+        HashSet,
+    },
+    path::PathBuf,
+    sync::Arc,
+};
 
 pub(super) async fn prepare_selected_add<Reporter: self::Reporter>(
     projects: &mut [pnpm_workspace::Project],
@@ -39,7 +69,7 @@ pub(super) async fn prepare_single_add<Reporter: self::Reporter>(
     owned: &AddOwned,
     manifest: &mut PackageManifest,
 ) -> Result<SingleAddPreparation, AddError> {
-    let resolution = AddResolution::new();
+    let resolution = AddResolution::new(add.config);
     let catalog_ctx = read_catalog_ctx(manifest, add.config)?;
     let mut workspace_projects =
         walk_workspace_for_add(add, owned, &catalog_ctx.catalogs, manifest);
@@ -64,7 +94,7 @@ pub(super) async fn prepare_single_add<Reporter: self::Reporter>(
     // Write the new catalog entry to `pnpm-workspace.yaml` before the
     // install so the resolver reads it back and the lockfile's
     // `catalogs:` snapshot records the resolved version. The same
-    // write runs the `catalogPrune` pass when configured.
+    // write runs the `catalog.unused: prune` pass when configured.
     write_workspace_catalogs(
         add.config,
         Some(&catalog_ctx.workspace_dir),
@@ -77,7 +107,12 @@ pub(super) async fn prepare_single_add<Reporter: self::Reporter>(
         crate::install::replace_project_manifest(projects, manifest);
     }
     let workspace = workspace_projects.map(DiscoveredWorkspace::new);
-    Ok(SingleAddPreparation { catalog_ctx, prepared, workspace })
+    Ok(SingleAddPreparation {
+        catalog_ctx,
+        prepared,
+        workspace,
+        tool_resolver: resolution.into_tool_resolver(),
+    })
 }
 /// The workspace projects, walked only when resolving the selectors reads them.
 fn walk_workspace_for_add(
@@ -166,19 +201,22 @@ pub(super) struct SingleAddPreparation {
     /// The workspace projects the add walked, with the manifest it
     /// rewrote, for the install to read instead of walking them again.
     pub(super) workspace: Option<DiscoveredWorkspace>,
+    pub(super) tool_resolver: Option<crate::SharedToolResolver>,
 }
 pub(super) struct AddCatalogCtx {
     pub(super) catalogs: Catalogs,
     pub(super) workspace_dir: PathBuf,
-    prefix: String,
+    pub(super) prefix: String,
 }
 pub(super) struct SelectedAddPreparation {
     pub(super) catalogs: Catalogs,
     pub(super) updated_catalogs: Catalogs,
     /// One list per selected project, in selection order.
     pub(super) picked_versions: Vec<Vec<PickedVersion>>,
+    pub(super) requested_aliases: Vec<BTreeSet<String>>,
     pub(super) catalogs_override: Option<Catalogs>,
     pub(super) workspace_dir: PathBuf,
+    pub(super) tool_resolver: Option<crate::SharedToolResolver>,
 }
 pub(super) async fn prepare_selected_manifests<Reporter: self::Reporter>(
     projects: &mut [pnpm_workspace::Project],
@@ -191,11 +229,12 @@ pub(super) async fn prepare_selected_manifests<Reporter: self::Reporter>(
     let mut catalogs = catalog_ctx.catalogs;
     let mut updated_catalogs = Catalogs::new();
     let mut picked_versions = Vec::with_capacity(selected_indices.len());
+    let mut requested_aliases = Vec::with_capacity(selected_indices.len());
     // One resolution across every selected
     // project: the picker is created on first use (a selection that resolves
     // no `latest` tag never builds one), and the shared caches keep the same
     // package from being fetched once per project.
-    let resolution = AddResolution::new();
+    let resolution = AddResolution::new(add.config);
     // Indexed once, before the loop mutates any manifest: a
     // `workspace:` request saved into project A resolves against the
     // versions the projects declared on entry, not against a sibling
@@ -222,6 +261,7 @@ pub(super) async fn prepare_selected_manifests<Reporter: self::Reporter>(
         merge_catalogs(&mut catalogs, &prepared.updated_catalogs);
         merge_catalogs(&mut updated_catalogs, &prepared.updated_catalogs);
         picked_versions.push(prepared.picked_versions);
+        requested_aliases.push(prepared.requested_aliases);
     }
 
     let catalogs_override = (!updated_catalogs.is_empty()).then_some(catalogs.clone());
@@ -229,8 +269,10 @@ pub(super) async fn prepare_selected_manifests<Reporter: self::Reporter>(
         catalogs,
         updated_catalogs,
         picked_versions,
+        requested_aliases,
         catalogs_override,
         workspace_dir: catalog_ctx.workspace_dir,
+        tool_resolver: resolution.into_tool_resolver(),
     })
 }
 /// The manifest group `name` already occupies, in pnpm's
@@ -246,20 +288,6 @@ pub(super) fn guess_dependency_group(
                 .dependencies([group])
                 .any(|(dep, _)| dep == name)
         })
-}
-/// What [`prepare_manifest`] decided beyond the manifest it rewrote.
-pub(super) struct PreparedManifest {
-    pub(super) updated_catalogs: Catalogs,
-    pub(super) picked_versions: Vec<PickedVersion>,
-}
-/// The version an explicit registry specifier for `alias` resolved to, and
-/// the specifier the manifest saves for it.
-pub(super) struct PickedVersion {
-    pub(super) alias: String,
-    /// The registry name the version belongs to.
-    pub(super) name: String,
-    pub(super) version: String,
-    pub(super) specifier: String,
 }
 /// Resolve every selector against `catalogs` concurrently, then apply them
 /// to `manifest`.
@@ -288,8 +316,11 @@ pub(super) async fn prepare_manifest<Reporter: self::Reporter>(
     emit_initial_package_manifest::<Reporter>(manifest);
 
     for dependency in &resolved_dependencies {
-        let groups =
-            target_dependency_groups(dependency_groups, manifest, &dependency.package_name);
+        let groups = if dependency.is_tool {
+            super::tool::tool_dependency_groups(dependency_groups, &dependency.package_name)?
+        } else {
+            target_dependency_groups(dependency_groups, manifest, &dependency.package_name)
+        };
         for dependency_group in groups {
             manifest
                 .add_dependency(
@@ -311,30 +342,6 @@ pub(super) async fn prepare_manifest<Reporter: self::Reporter>(
             .map_err(AddError::AddDependencyToManifest)?;
     }
     Ok(PreparedManifest::collect(resolved_dependencies.into_iter().chain(types_dependencies)))
-}
-impl PreparedManifest {
-    /// An exact saved specifier already names the picked version, so it needs
-    /// no seed.
-    fn collect(
-        dependencies: impl IntoIterator<Item = super::specifier::ResolvedAddedDependency>,
-    ) -> Self {
-        let mut updated_catalogs = Catalogs::new();
-        let mut picked_versions = Vec::new();
-        for dependency in dependencies {
-            merge_catalogs(&mut updated_catalogs, &dependency.updated_catalogs);
-            if let Some(picked) = dependency.picked
-                && dependency.manifest_specifier != picked.version
-            {
-                picked_versions.push(PickedVersion {
-                    alias: dependency.package_name,
-                    name: picked.name,
-                    version: picked.version,
-                    specifier: dependency.manifest_specifier,
-                });
-            }
-        }
-        Self { updated_catalogs, picked_versions }
-    }
 }
 async fn resolve_dependencies<'s, Reporter: self::Reporter>(
     manifest: &PackageManifest,

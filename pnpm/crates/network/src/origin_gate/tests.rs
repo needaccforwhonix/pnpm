@@ -1,5 +1,14 @@
-use super::{OriginGates, OriginPermit};
-use crate::{NetworkSettings, PerRegistryTls, ProxyConfig, ThrottledClient, TlsConfig};
+use super::{
+    OriginGates,
+    OriginPermit,
+};
+use crate::{
+    NetworkSettings,
+    PerRegistryTls,
+    ProxyConfig,
+    ThrottledClient,
+    TlsConfig,
+};
 use std::time::Duration;
 
 const SLOW_ORIGIN: &str = "https://a.example";
@@ -72,12 +81,12 @@ async fn a_request_waiting_for_a_global_slot_is_not_a_peer_of_a_timed_out_one() 
     )
     .expect("client builds");
     let url = "https://registry.example/pkg";
-    let active = client.acquire_for_url(url).await;
+    let active = client.acquire_for_url(url).await.expect("registry client");
     let queued = client.acquire_for_url(url);
     tokio::pin!(queued);
     let waiting = tokio::time::timeout(Duration::from_millis(50), &mut queued).await;
     assert!(waiting.is_err(), "the only global slot is taken");
     assert!(!client.downscale_while_peers_active(url));
     drop(active);
-    drop(queued.await);
+    drop(queued.await.expect("registry client"));
 }

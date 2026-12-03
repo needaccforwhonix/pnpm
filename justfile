@@ -1,5 +1,8 @@
 #!/usr/bin/env -S just --justfile
 
+# The tools `pnpm install:tools` installs from `.config/tools`.
+export PATH := join(justfile_directory(), ".config", "tools", "node_modules", ".bin") + (if os_family() == "windows" { ";" } else { ":" }) + env("PATH")
+
 _default:
   just --list -u
 
@@ -12,11 +15,28 @@ alias t := test
 # You can download the pre-compiled binary from <https://github.com/cargo-bins/cargo-binstall#installation>
 # or install via `cargo install cargo-binstall`
 init:
-  cargo binstall cargo-nextest cargo-watch cargo-insta typos-cli taplo-cli wasm-pack cargo-llvm-cov sccache@0.17.0 -y
+  # Fails on a platform that a tool has no download for; the tools are optional.
+  -pnpm install:tools
+  cargo binstall cargo-nextest cargo-watch cargo-insta taplo-cli wasm-pack cargo-llvm-cov sccache@0.17.0 -y
   # `cargo-fixit` has no prebuilt binaries, so install it from source
   # with `cargo install` (pinned) instead of `cargo binstall`.
   cargo install cargo-fixit@0.1.15 --locked
+  just _install-dylint
   node pnpm/scripts/rustfmt.mjs --install
+
+# pnpm builds both from source and runs `cargo-dylint` with a rustup of its
+# own. A copy in Cargo's bin directory would shadow them, so remove it.
+[unix]
+_install-dylint:
+  -cargo uninstall cargo-dylint dylint-link 2>/dev/null
+  pnpm add -g crate:cargo-dylint@6.3.0,rustup crate:dylint-link@6.3.0
+
+# rustc starts `dylint-link` as its linker, and on Windows pnpm links it as a
+# `.cmd` file, which rustc cannot start. The prebuilt `cargo-dylint` binaries
+# fail to build the driver locally, so both are built from source.
+[windows]
+_install-dylint:
+  cargo install cargo-dylint@6.3.0 dylint-link@6.3.0 --locked --force
 
 # When ready, run the same CI commands
 ready:
@@ -110,14 +130,19 @@ test-pnpr:
   # child, and this is the selection that puts that binary in `target/`.
   cargo nextest run {{ if shared_test_build == "1" { "--workspace -E '" + pnpr_tests + "'" } else { "-p pnpm-registry-mock -p pnpr -p pnpr-auth -p pnpr-cargo -p pnpr-config -p pnpr-error -p pnpr-fixtures -p pnpr-libsql -p pnpr-oci -p pnpr-osv -p pnpr-package-name -p pnpr-pipeline-runs -p pnpr-policy -p pnpr-pypi -p pnpr-registry -p pnpr-route -p pnpr-search -p pnpr-shared-artifacts -p pnpr-storage -p pnpr-upstream" } }}
 
-# List expected-failing test ports
+# List expected-failing test ports. The build runs on its own line so a
+# workspace that doesn't compile fails the recipe with cargo's diagnostics;
+# the listing line then tolerates `rg`'s exit 1, so an empty list reads as
+# "nothing stubbed" rather than as a failure.
 [unix]
 known-failures:
-  @cargo test --workspace known_failures -- --list 2>/dev/null | rg '^known_failures::'
+  cargo test --workspace --no-run --quiet
+  -@cargo test --workspace known_failures -- --list 2>/dev/null | rg '(^|::)known_failures::'
 
 [windows]
 known-failures:
-  @cargo test --workspace known_failures -- --list 2>nul | rg '^known_failures::'
+  cargo test --workspace --no-run --quiet
+  -@cargo test --workspace known_failures -- --list 2>nul | rg '(^|::)known_failures::'
 # Lint the whole project
 lint:
   cargo clippy --locked --workspace --all-targets -- --deny warnings
@@ -131,10 +156,8 @@ lint:
 fix:
   cargo fixit --clippy --workspace --all-targets --allow-dirty --allow-staged
 
-# Run perfectionist dylint rules. Requires `cargo-dylint` and `dylint-link`
-# (install from source with `cargo install cargo-dylint dylint-link`; the
-# prebuilt binstall binaries fail to build the driver locally). The lint
-# library is pinned in `dylint.toml`.
+# Run perfectionist dylint rules. `just init` installs `cargo-dylint` and
+# `dylint-link`. The lint library is pinned in `dylint.toml`.
 dylint:
   env RUSTFLAGS="-D warnings" cargo dylint --all -- --all-targets --workspace
 
@@ -170,7 +193,7 @@ registry-mock +args:
   cargo run --bin=pnpm-registry-mock -- {{args}}
 
 # Check crate dependencies against the layers, ratchets, and budgets in
-# crate-layers.toml, or list the edges the working tree adds or removes:
+# .config/crate-layers.toml, or list the edges the working tree adds or removes:
 # `just crate-layers diff origin/main`.
 crate-layers +args:
   cargo run --quiet --bin=crate-layers -- {{args}}

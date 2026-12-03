@@ -2,10 +2,20 @@
 
 use super::{
     super::{
-        Arc, AtomicU8, IncludedDependencies, PackageManifest, PathBuf, RebuildOptions,
-        prior_hoisted_dependencies, prior_hoisted_locations,
+        Arc,
+        AtomicU8,
+        IncludedDependencies,
+        PackageManifest,
+        PathBuf,
+        RebuildOptions,
+        prior_hoisted_dependencies,
+        prior_hoisted_locations,
     },
-    Dispatched, InstallScope, Loaded, Lockfiles, Verification,
+    Dispatched,
+    InstallScope,
+    Loaded,
+    Lockfiles,
+    Verification,
 };
 
 /// The install's borrowed and `Copy` inputs, as one value every phase reads.
@@ -45,12 +55,10 @@ impl super::InstallWorkspace<'_> {
             lockfile_specifier_project_manifests,
             workspace_packages: self.loaded_workspace
                 .packages_of(workspace_projects)
-                .map_or(
-                    crate::install::materialize::WorkspacePackageSource::Projects(
-                        workspace_projects,
-                    ),
-                    crate::install::materialize::WorkspacePackageSource::Shared,
-                ),
+                .map(crate::install::materialize::WorkspacePackageSource::Shared)
+                .unwrap_or(crate::install::materialize::WorkspacePackageSource::Projects(
+                    workspace_projects,
+                )),
             requested_importer_ids: scope.importers.requested_importer_ids.as_ref(),
             real_importer_ids: &scope.importers.real_importer_ids,
             workspace_root: &self.dirs.workspace_root,
@@ -74,7 +82,7 @@ impl Dispatched<'_> {
             prior_hoisted_dependencies: prior_hoisted_dependencies(prior_modules),
             prior_hoisted_locations: prior_hoisted_locations(prior_modules),
             prune,
-            relink_every_slot_bin: self.modules.tree_moved,
+            prior_changes: self.modules.prior_changes,
             logged_methods,
         }
     }
@@ -110,6 +118,7 @@ impl From<&super::InstallOwned> for crate::install::materialize::Materialization
             store_verification: None,
             http_client_arc: Arc::clone(&owned.http_client_arc),
             fetch_caches: owned.shared_caches().map(|caches| caches.fetch.clone()),
+            tool_resolver: owned.tool_resolver.clone(),
         }
     }
 }
@@ -154,7 +163,8 @@ impl super::RunExecution<'_> {
             layout: modules.old_modules,
             metadata: modules.previous_modules_metadata,
             is_inconsistent: modules.is_inconsistent,
-            tree_moved: modules.tree_moved,
+            tree_moved: modules.prior_changes.moved,
+            proven_importer_ids: modules.proven_importer_ids,
             prune_direct_dependencies: self.prune_direct_dependencies(),
         }
     }

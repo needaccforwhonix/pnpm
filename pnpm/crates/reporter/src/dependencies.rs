@@ -1,7 +1,10 @@
-use super::{LogLevel, Serialize};
+use super::{
+    LogLevel,
+    Serialize,
+};
 
 /// `pnpm:package-manifest` payload. The bunyan-envelope `level` is a
-/// fixed outer field; the rest is a presence-tagged union — pnpm
+/// fixed outer field; the rest is a presence-tagged union, pnpm
 /// keys on whether `initial` or `updated` is present rather than
 /// using a `status` discriminator. `#[serde(untagged)]` matches
 /// that shape; `#[serde(flatten)]` keeps `prefix` adjacent to
@@ -14,7 +17,7 @@ pub struct PackageManifestLog {
 }
 
 /// `pnpm:package-manifest` discriminated payload. The `Value` carries
-/// the entire on-disk `package.json` body — pnpm's reporter doesn't
+/// the entire on-disk `package.json` body, pnpm's reporter doesn't
 /// pick fields out, it threads the manifest through to consumers
 /// like the audit pipeline that need the full thing.
 #[derive(Debug, Clone, Serialize)]
@@ -63,6 +66,13 @@ pub struct AddedRoot {
     pub latest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub linked_from: Option<String>,
+    /// The registry package the dependency resolved to: an alias's target,
+    /// or the dependency itself. `None` for a `link:`, `file:`, tarball or
+    /// Git dependency, and when the emitter does not know. The summary
+    /// folds a removal and an addition into one update only when both name
+    /// the same registry package.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registry_package: Option<String>,
 }
 
 /// `removed` payload on a [`RootMessage::Removed`] event. Optional
@@ -75,6 +85,13 @@ pub struct RemovedRoot {
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dependency_type: Option<DependencyType>,
+    /// The registry package the dependency resolved to: an alias's target,
+    /// or the dependency itself. `None` for a `link:`, `file:`, tarball or
+    /// Git dependency, and when the emitter does not know. The summary
+    /// folds a removal and an addition into one update only when both name
+    /// the same registry package.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registry_package: Option<String>,
 }
 
 /// Direct-dependency category. Mirrors pnpm's three-value union;
@@ -132,16 +149,16 @@ pub struct SkippedOptionalParent {
 /// Package identifier carried on a [`SkippedOptionalDependencyLog`].
 /// Two shapes, depending on `reason`:
 ///
-/// - [`SkippedOptionalPackage::Installed`] — `{ id, name, version }`
+/// - [`SkippedOptionalPackage::Installed`], `{ id, name, version }`
 ///   for `build_failure` / `fetch_failure` / `unsupported_engine` /
 ///   `unsupported_platform`.
-/// - [`SkippedOptionalPackage::ResolutionFailure`] —
+/// - [`SkippedOptionalPackage::ResolutionFailure`],
 ///   `{ name?, version?, bareSpecifier }` for `resolution_failure`.
 ///   Emitted by the deps resolver's skipped-optional sink when an
 ///   optional dependency's resolution failure drops the edge.
 ///
 /// `#[serde(untagged)]` so each variant serializes as its own object
-/// shape — a union of two `package: { ... }` types.
+/// shape, a union of two `package: { ... }` types.
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum SkippedOptionalPackage {
@@ -175,4 +192,64 @@ pub enum SkippedOptionalReason {
     UnsupportedEngine,
     UnsupportedPlatform,
     ResolutionFailure,
+}
+
+/// `pnpm:install-check` payload: a dependency that does not support the
+/// host. `message` is the whole warning. `unsupported` names the failed
+/// check, and is absent when the check could not run, such as on an
+/// invalid `nodeVersion`.
+#[derive(Debug, Clone, Serialize)]
+pub struct InstallCheckLog {
+    pub level: LogLevel,
+    pub message: String,
+    pub prefix: String,
+    #[serde(flatten)]
+    pub unsupported: Option<UnsupportedPackage>,
+}
+
+/// The installability check a package failed, keyed by its error code.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "code")]
+pub enum UnsupportedPackage {
+    #[serde(rename = "ERR_PNPM_UNSUPPORTED_ENGINE", rename_all = "camelCase")]
+    Engine {
+        pkg_id: String,
+        /// Only the ranges the host does not satisfy.
+        wanted: EngineVersions,
+        current: EngineVersions,
+    },
+    #[serde(rename = "ERR_PNPM_UNSUPPORTED_PLATFORM", rename_all = "camelCase")]
+    Platform { pkg_id: String, wanted: WantedPlatform },
+}
+
+/// The `os`, `cpu`, and `libc` lists of a package's manifest.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct WantedPlatform {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub libc: Option<Vec<String>>,
+}
+
+/// Versions, or version ranges, of the engines in a package's `engines`.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct EngineVersions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pnpm: Option<String>,
+}
+
+/// `pnpm:side-effects-cache-hit` payload. `prefix` is the lockfile
+/// directory; `depPath` is the package's lockfile key.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SideEffectsCacheHitLog {
+    pub level: LogLevel,
+    pub prefix: String,
+    pub dep_path: String,
+    pub pkg_name: String,
+    pub pkg_version: String,
 }

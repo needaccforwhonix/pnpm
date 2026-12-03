@@ -1,4 +1,7 @@
-use std::{io, path::Path};
+use std::{
+    io,
+    path::Path,
+};
 
 pub(super) fn publish(_source: &Path, executable: &Path) -> io::Result<()> {
     let runtime = std::env::var("PNPM_WASM_RUNTIME").map_err(io::Error::other)?;
@@ -16,5 +19,5 @@ pub(super) fn publish(_source: &Path, executable: &Path) -> io::Result<()> {
 }})().catch(error => {{ console.error(error); process.exitCode = 1; }});
 "
     );
-    crate::executable_link::replace_script(script.as_bytes(), executable)
+    pnpm_cmd_shim::replace_script(script.as_bytes(), executable)
 }

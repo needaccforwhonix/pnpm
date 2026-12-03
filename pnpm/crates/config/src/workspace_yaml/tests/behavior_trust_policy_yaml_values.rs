@@ -1,9 +1,28 @@
 use super::{
-    AuditLevel, BTreeMap, Config, GetHomeDir, LoadWorkspaceYamlError, NodeLinker, Path, PathBuf,
-    RegistryDeclaration, RegistryEntry, RegistryOptions, RegistryServerType, ResolutionMode,
-    TrustPolicy, WORKSPACE_MANIFEST_FILENAME, WorkspaceSettings, assert_eq, fs,
+    AuditLevel,
+    BTreeMap,
+    Config,
+    GetHomeDir,
+    LoadWorkspaceYamlError,
+    NodeLinker,
+    Path,
+    PathBuf,
+    RegistryDeclaration,
+    RegistryEntry,
+    RegistryOptions,
+    RegistryServerType,
+    ResolutionMode,
+    TrustPolicy,
+    WORKSPACE_MANIFEST_FILENAME,
+    WorkspaceSettings,
+    assert_eq,
+    fs,
 };
-use crate::{MachineSettings, RegistryPrefixes, TrustedSettings};
+use crate::{
+    MachineSettings,
+    RegistryPrefixes,
+    TrustedSettings,
+};
 
 /// `trustPolicy` accepts the two upstream string values; an absent
 /// key leaves the [`TrustPolicy::Off`] default in place.
@@ -353,7 +372,7 @@ fn rebuilds_the_declarations_from_the_lookups() {
 }
 
 /// The resolved view declares every route: the default registry appears as
-/// the bare `@` scope — first in the scope list it shares with real scopes —
+/// the bare `@` scope (first in the scope list it shares with real scopes)
 /// and the built-in `@jsr` scope and `gh` / `npmjs` prefixes are declared
 /// unless the user pointed them elsewhere.
 #[test]
@@ -593,7 +612,7 @@ fn parses_a_valid_tasks_section_and_applies_it() {
             .as_deref(),
         Some(&["build".to_string()][..]),
     );
-    // `lint: {}` declares an explicitly empty dependency list — a different
+    // `lint: {}` declares an explicitly empty dependency list, a different
     // statement from omitting the entry.
     assert_eq!(config.tasks.get("lint").unwrap().depends_on, None);
 }
@@ -673,6 +692,7 @@ fn expanding_a_home_prefix_joins_the_way_pnpm_does() {
         let mut settings = TrustedSettings {
             settings: WorkspaceSettings {
                 store_dir: Some(configured.to_string()),
+                cache_dir: Some(configured.to_string()),
                 ..WorkspaceSettings::default()
             },
             machine: MachineSettings {
@@ -687,6 +707,11 @@ fn expanding_a_home_prefix_joins_the_way_pnpm_does() {
             settings.settings.store_dir.as_deref().map(Path::new),
             expected,
             "storeDir {configured}",
+        );
+        assert_eq!(
+            settings.settings.cache_dir.as_deref().map(Path::new),
+            expected,
+            "cacheDir {configured}",
         );
         assert_eq!(
             settings.machine.global_dir.as_deref().map(Path::new),
@@ -715,6 +740,7 @@ fn a_tilde_without_a_separator_is_left_alone() {
     let mut settings = TrustedSettings {
         settings: WorkspaceSettings {
             store_dir: Some("~backup/store".to_string()),
+            cache_dir: Some("cache/~/nested".to_string()),
             ..WorkspaceSettings::default()
         },
         machine: MachineSettings {
@@ -725,6 +751,7 @@ fn a_tilde_without_a_separator_is_left_alone() {
     };
     settings.expand_home_prefixes::<FakeHome>();
     assert_eq!(settings.settings.store_dir.as_deref(), Some("~backup/store"));
+    assert_eq!(settings.settings.cache_dir.as_deref(), Some("cache/~/nested"));
     assert_eq!(settings.machine.global_dir.as_deref(), Some("~backup/global"));
     assert_eq!(settings.machine.global_bin_dir.as_deref(), Some("bin/~/nested"));
 }

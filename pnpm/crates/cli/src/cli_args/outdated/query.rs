@@ -1,21 +1,54 @@
 pub(super) use candidates::current_versions_from_importer;
 
 use super::{
-    Arc, CatalogAnchor, CatalogResolutionResult, CatalogWantedDependency, Catalogs, Config, Cow,
-    DefaultResolver, DependencyGroup, HashMap, LatestQuery, Lockfile, Matcher, PackageManifest,
-    PickPolicy, ResolveOptions, ResolverWantedDependency, ThrottledClient, Version,
-    VersionsOverrider, configured_catalogs, create_configured_registry_resolver, create_matcher,
-    github_actions, parse_catalog_protocol as dereference_catalog_protocol, parse_overrides_iter,
-    project_dir, resolve_from_catalog,
+    Arc,
+    CatalogAnchor,
+    CatalogResolutionResult,
+    CatalogWantedDependency,
+    Catalogs,
+    Config,
+    Cow,
+    DefaultResolver,
+    DependencyGroup,
+    HashMap,
+    LatestQuery,
+    Lockfile,
+    Matcher,
+    PackageManifest,
+    PickPolicy,
+    ResolveOptions,
+    ResolverWantedDependency,
+    ThrottledClient,
+    Version,
+    VersionsOverrider,
+    configured_catalogs,
+    create_configured_registry_resolver,
+    create_matcher,
+    github_actions,
+    parse_catalog_protocol as dereference_catalog_protocol,
+    parse_overrides_iter,
+    project_dir,
+    resolve_from_catalog,
 };
 use crate::cli_args::{
     ecosystem_deps::{
-        EcosystemFilterKind, collect_ecosystem_outdated, ecosystem_project_name,
+        EcosystemFilterKind,
+        collect_ecosystem_outdated,
+        ecosystem_project_name,
         patterns_for_ecosystem,
     },
-    engine_deps::{DeclaredEngineDep, declared_engine_deps, min_version_of_spec},
+    engine_deps::{
+        DeclaredEngineDep,
+        declared_engine_deps,
+        min_version_of_spec,
+    },
 };
-use candidates::{collect_importer_candidates, outdated_dependency};
+use candidates::{
+    collect_importer_candidates,
+    outdated_dependency,
+};
+use pnpm_config::TrustPolicy;
+use pnpm_resolving_npm_resolver::TrustEvidence;
 
 mod candidates;
 
@@ -27,9 +60,35 @@ pub(crate) struct OutdatedRun {
     pub(crate) config: Box<Config>,
     pub(crate) http_client: Arc<ThrottledClient>,
     pub(crate) raw_packages: Vec<String>,
+    pub(crate) python_index_cache: pnpm_python_installer::PythonIndexCache,
+    pub(crate) rust_releases: crate::cli_args::ecosystem_deps::NewerRustReleases,
     pub(super) resolver: DefaultResolver,
     pub(super) resolve_options: ResolveOptions,
     pub(super) catalogs: Catalogs,
+}
+
+/// The `trustPolicy` gate `pnpm update` resolves under, when `query`
+/// applies it.
+fn trust_gate(
+    config: &Config,
+    query: &OutdatedQuery<'_>,
+) -> miette::Result<pnpm_resolving_resolver_base::ResolutionPolicyOptions> {
+    if !query.apply_trust_policy || config.trust_policy == TrustPolicy::Off {
+        return Ok(pnpm_resolving_resolver_base::ResolutionPolicyOptions::default());
+    }
+    Ok(pnpm_resolving_resolver_base::ResolutionPolicyOptions {
+        trust_policy: Some(config.trust_policy),
+        trust_policy_exclude: config.trust_policy_exclude
+            .as_deref()
+            .filter(|patterns| !patterns.is_empty())
+            .map(pnpm_config::version_policy::create_package_version_policy)
+            .transpose()
+            .map_err(miette::Report::new)?,
+        trust_policy_ignore_after: config.trust_policy_ignore_after.map(|minutes| {
+            pnpm_resolving_resolver_base::TrustIgnoreAfter { minutes, now: config.reference_time }
+        }),
+        ..Default::default()
+    })
 }
 
 impl OutdatedRun {
@@ -49,6 +108,8 @@ impl OutdatedRun {
             config: Box::new(config.clone()),
             http_client,
             raw_packages: Vec::new(),
+            python_index_cache: pnpm_python_installer::PythonIndexCache::default(),
+            rust_releases: crate::cli_args::ecosystem_deps::NewerRustReleases::default(),
             resolver,
             resolve_options: ResolveOptions {
                 version: pnpm_resolving_resolver_base::VersionSelectionOptions {
@@ -58,7 +119,7 @@ impl OutdatedRun {
                 policy: pnpm_resolving_resolver_base::ResolutionPolicyOptions {
                     published_by: policy.published_by,
                     published_by_exclude: policy.published_by_exclude,
-                    ..Default::default()
+                    ..trust_gate(config, query)?
                 },
                 ..ResolveOptions::default()
             },
@@ -93,7 +154,9 @@ impl OutdatedRun {
         // override resolves against does not matter here.
         let project_dir = project_dir(manifest);
         let mut overridden = manifest.clone();
-        VersionsOverrider::new(&overrides, project_dir).apply(&mut overridden, Some(project_dir));
+        VersionsOverrider::new(&overrides, project_dir)
+            .with_catalogs(&self.catalogs)
+            .apply(&mut overridden, Some(project_dir));
         Ok(Cow::Owned(overridden))
     }
 
@@ -158,13 +221,29 @@ impl OutdatedRun {
 /// Which registry version a dependency is compared against to decide
 /// whether it is outdated.
 #[derive(Debug, Clone, Copy)]
-pub enum TargetVersion {
-    /// The `latest` dist-tag — the absolute newest published version.
+pub enum TargetVersion<'a> {
+    /// The `latest` dist-tag, the absolute newest published version. An
+    /// installed prerelease also follows the dist-tag of its prerelease
+    /// channel when that tag is newer.
     Latest,
+    /// The version behind the given dist-tag. `update --tag <tag>`'s target.
+    Tag(&'a str),
     /// The highest version satisfying the manifest range. pnpm's
     /// `outdated --compatible`, and the version an in-range `update`
     /// would move to.
     WithinRange,
+}
+
+impl<'a> TargetVersion<'a> {
+    /// The target `update --latest` / `update --tag <tag>` selects. clap
+    /// rejects the two flags together, so at most one is set.
+    pub(crate) const fn from_update_flags(latest: bool, tag: Option<&'a str>) -> Self {
+        match tag {
+            Some(tag) => Self::Tag(tag),
+            None if latest => Self::Latest,
+            None => Self::WithinRange,
+        }
+    }
 }
 
 /// A direct dependency with a newer (or deprecated) registry version.
@@ -194,30 +273,24 @@ impl OutdatedPackage {
     pub fn current_str(&self) -> Cow<'_, str> {
         self.metadata.display_versions
             .as_ref()
-            .map_or_else(
-                || Cow::Owned(self.current.to_string()),
-                |versions| Cow::Borrowed(versions.current.as_str()),
-            )
+            .map(|versions| Cow::Borrowed(versions.current.as_str()))
+            .unwrap_or_else(|| Cow::Owned(self.current.to_string()))
     }
 
     #[must_use]
     pub fn target_str(&self) -> Cow<'_, str> {
         self.metadata.display_versions
             .as_ref()
-            .map_or_else(
-                || Cow::Owned(self.target.to_string()),
-                |versions| Cow::Borrowed(versions.target.as_str()),
-            )
+            .map(|versions| Cow::Borrowed(versions.target.as_str()))
+            .unwrap_or_else(|| Cow::Owned(self.target.to_string()))
     }
 
     #[must_use]
     pub fn wanted_str(&self) -> Cow<'_, str> {
         self.metadata.display_versions
             .as_ref()
-            .map_or_else(
-                || Cow::Owned(self.wanted.to_string()),
-                |versions| Cow::Borrowed(versions.wanted.as_str()),
-            )
+            .map(|versions| Cow::Borrowed(versions.wanted.as_str()))
+            .unwrap_or_else(|| Cow::Owned(self.wanted.to_string()))
     }
 }
 
@@ -230,12 +303,14 @@ pub(crate) struct OutdatedDisplayVersions {
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct OutdatedMetadata {
+    pub update_prefix: &'static str,
     /// Deprecation reason of the `target` version, when the registry
     /// marked it deprecated.
     pub deprecated: Option<String>,
     /// `homepage` of the package, shown in the `--long` details column
     /// when the registry serves it.
     pub homepage: Option<String>,
+    pub repository: Option<String>,
     /// Name of the workspace project this dependency was found in, shown
     /// in the interactive update list's `Workspace` column. `None` for a
     /// project without a `name`, and for entries that belong to no
@@ -244,6 +319,17 @@ pub(crate) struct OutdatedMetadata {
     /// Exact version strings to display when the ecosystem's version format
     /// differs from 3-component semver (e.g. PEP 440 `"1.0"`).
     pub display_versions: Option<Box<OutdatedDisplayVersions>>,
+    /// The trust evidence of `current` and `target`, set only when the
+    /// query asked for it with [`OutdatedQuery::apply_trust_policy`].
+    pub trust: Option<TrustChange>,
+}
+
+/// The supply-chain evidence of the installed version and of the version
+/// an update moves to. `None` stands for no evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrustChange {
+    pub current: Option<TrustEvidence>,
+    pub target: Option<TrustEvidence>,
 }
 
 impl From<github_actions::OutdatedGitHubAction> for OutdatedPackage {
@@ -257,25 +343,28 @@ impl From<github_actions::OutdatedGitHubAction> for OutdatedPackage {
             wanted: action.wanted,
             github_action: true,
             metadata: OutdatedMetadata {
+                update_prefix: "",
                 deprecated: None,
                 homepage: Some(action.homepage),
+                repository: None,
                 workspace: None,
                 display_versions: None,
+                trust: None,
             },
         }
     }
 }
 
-/// What counts as outdated for a [`collect_outdated`] run.
+/// Which dependencies an outdated query includes.
 pub struct OutdatedQuery<'a> {
     /// The registry version each dependency is compared against.
-    pub target_version: TargetVersion,
+    pub target_version: TargetVersion<'a>,
     /// Dependency groups to inspect.
     pub include_direct: &'a [DependencyGroup],
     /// When present, restricts the walk to dependency keys the matcher
     /// accepts (pnpm's `outdated <pattern>` arguments).
     pub match_names: Option<&'a Matcher>,
-    /// When present, drops the dependency keys the matcher accepts —
+    /// When present, drops the dependency keys the matcher accepts,
     /// `updateConfig.ignoreDependencies`, which takes a dependency out of
     /// both the report and the interactive update list.
     pub ignore_names: Option<&'a Matcher>,
@@ -288,6 +377,15 @@ pub struct OutdatedQuery<'a> {
     /// metadata. The full document is the only source of `homepage`,
     /// which the `--long` details column renders.
     pub full_metadata: bool,
+    /// Pick targets under the configured `trustPolicy`, as `pnpm update`
+    /// does, and record the trust evidence of each registry dependency's
+    /// current and target versions for the interactive update list's
+    /// `Trust` column.
+    pub apply_trust_policy: bool,
+    /// Compare an installed prerelease with the dist-tag of its prerelease
+    /// channel too. `outdated` sets this; `update` does not, because it
+    /// installs only what `latest` and the declared range resolve to.
+    pub follow_prerelease_channels: bool,
 }
 
 impl OutdatedQuery<'_> {
@@ -312,24 +410,6 @@ pub(crate) fn ignored_dependencies_matcher(config: &Config) -> Option<Matcher> {
 ///
 /// Registry failures abort the query with package context; dependencies whose
 /// metadata has no compatible target are omitted from the result.
-pub async fn collect_outdated(
-    manifest: &PackageManifest,
-    lockfile: Option<&Lockfile>,
-    config: &Config,
-    http_client: &Arc<ThrottledClient>,
-    query: &OutdatedQuery<'_>,
-) -> miette::Result<Vec<OutdatedPackage>> {
-    collect_outdated_for_importer(
-        manifest,
-        lockfile,
-        Lockfile::ROOT_IMPORTER_KEY,
-        config,
-        http_client,
-        query,
-    )
-    .await
-}
-
 pub(crate) async fn collect_outdated_for_importer(
     manifest: &PackageManifest,
     lockfile: Option<&Lockfile>,
@@ -384,12 +464,21 @@ async fn collect_node_outdated_for_importer(
     run: &OutdatedRun,
 ) -> miette::Result<Vec<OutdatedPackage>> {
     let node_patterns = patterns_for_ecosystem(&run.raw_packages, EcosystemFilterKind::Node)?;
-    if !run.raw_packages.is_empty() && node_patterns.is_empty() {
+    if !run.raw_packages.is_empty()
+        && !crate::cli_args::ecosystem_deps::excludes_only(&run.raw_packages)
+        && node_patterns.is_empty()
+    {
         return Ok(Vec::new());
     }
     let node_matcher = (!node_patterns.is_empty()).then(|| create_matcher(&node_patterns));
-    let node_query =
-        OutdatedQuery { match_names: node_matcher.as_ref().or(query.match_names), ..*query };
+    let match_names = if node_patterns.is_empty()
+        && crate::cli_args::ecosystem_deps::excludes_only(&run.raw_packages)
+    {
+        None
+    } else {
+        node_matcher.as_ref().or(query.match_names)
+    };
+    let node_query = OutdatedQuery { match_names, ..*query };
     let current_versions =
         current_versions_from_importer(lockfile, importer_id, node_query.include_direct);
     let engine_deps = declared_engine_deps(manifest, &run.config, node_query.include_direct);

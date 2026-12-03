@@ -1,14 +1,28 @@
 //! Phase 1 of the hoisted linker: clearing the directories the new plan
 //! does not place.
 
-use super::{LinkHoistedModulesError, LinkHoistedModulesOpts, containing_modules_dir};
-use crate::{DepHierarchy, prune_direct_deps::remove_dep_bins};
-use pnpm_fs::{read_modules_dir, rename_to_free_name};
+use super::{
+    LinkHoistedModulesError,
+    LinkHoistedModulesOpts,
+    containing_modules_dir,
+};
+use crate::{
+    DepHierarchy,
+    prune_direct_deps::remove_dep_bins,
+};
+use pnpm_fs::{
+    read_modules_dir,
+    rename_to_free_name,
+};
 use rayon::prelude::*;
 use std::{
     collections::BTreeSet,
-    fs, io,
-    path::{Path, PathBuf},
+    fs,
+    io,
+    path::{
+        Path,
+        PathBuf,
+    },
 };
 
 /// A package directory on disk that the hoisting plan does not place.
@@ -27,23 +41,27 @@ struct UnplannedDir {
 /// never cleared: `.modules.yaml` can record any path.
 ///
 /// A directory the previous install recorded is pnpm's to delete. One
-/// that only the on-disk scan found is not — pnpm has no record of
+/// that only the on-disk scan found is not, pnpm has no record of
 /// putting it there, so it is quarantined under `.ignored` instead, the
 /// way an alien package directory already is. Both are best-effort with
 /// the same `EPERM`/`EBUSY` tolerance: a directory we cannot clear right
 /// now is no worse than leaving a stale entry, and the next install will
-/// retry. Returns the count attempted, not necessarily cleared — the
-/// same number pnpm reports.
+/// retry. Paths known to be missing are excluded from the attempted removal count.
 pub(super) fn remove_orphans(
     opts: &LinkHoistedModulesOpts<'_>,
 ) -> Result<u64, LinkHoistedModulesError> {
-    let lockfile_dir = opts.modules_dirs.lockfile_dir();
-    let recorded_dirs: BTreeSet<&PathBuf> = opts.previous_dirs
+    let recorded_dirs = opts.previous_dirs
         .iter()
         .filter(|dir| !opts.graph.contains_key(*dir))
         .filter(|dir| !holds_importer(opts, dir))
-        .filter(|dir| confined(dir, lockfile_dir))
-        .collect();
+        .filter(|dir| confined(dir, opts.modules_dirs.removal_bound(dir)))
+        .collect::<BTreeSet<_>>();
+    // Probe every candidate before deleting a parent that may contain another candidate.
+    let recorded_dirs = recorded_dirs
+        .par_iter()
+        .filter(|dir| orphan_path_may_exist(dir))
+        .copied()
+        .collect::<BTreeSet<_>>();
     let unplanned_dirs = unplanned_dirs(opts, &recorded_dirs)?;
     recorded_dirs
         .par_iter()
@@ -57,6 +75,22 @@ pub(super) fn remove_orphans(
         });
     unplanned_dirs.par_iter().for_each(quarantine_dir);
     Ok((recorded_dirs.len() + unplanned_dirs.len()) as u64)
+}
+
+fn orphan_path_may_exist(dir: &Path) -> bool {
+    match fs::symlink_metadata(dir) {
+        Ok(_) => true,
+        Err(error)
+            if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) =>
+        {
+            false
+        }
+        // Metadata failures must not make best-effort orphan cleanup fatal.
+        Err(error) => {
+            tracing::debug!(?dir, %error, "failed to inspect an orphan package");
+            true
+        }
+    }
 }
 
 /// The package directories in the importers' modules directories that
@@ -100,12 +134,15 @@ fn is_strictly_inside(dir: &Path, parent: &Path) -> bool {
         .is_ok_and(|relative| relative.components().next().is_some())
 }
 
-/// Whether `dir` sits lexically inside `confine_root`.
+/// Whether `dir` sits inside `confine_root`, both as spelled and once its
+/// parent is resolved, so a symlinked scope container cannot redirect the
+/// removal.
 fn confined(dir: &Path, confine_root: &Path) -> bool {
     let confined = dir.starts_with(confine_root)
         && dir
             .components()
-            .all(|part| !matches!(part, std::path::Component::ParentDir));
+            .all(|part| !matches!(part, std::path::Component::ParentDir))
+        && resolves_inside(dir, confine_root);
     if !confined {
         tracing::warn!(
             ?dir,
@@ -114,6 +151,13 @@ fn confined(dir: &Path, confine_root: &Path) -> bool {
         );
     }
     confined
+}
+
+fn resolves_inside(dir: &Path, confine_root: &Path) -> bool {
+    let (Some(parent), Ok(root)) = (dir.parent(), std::fs::canonicalize(confine_root)) else {
+        return false;
+    };
+    std::fs::canonicalize(parent).is_ok_and(|parent| parent.starts_with(root))
 }
 
 /// Move a package directory pnpm has no record of installing into the
@@ -232,7 +276,7 @@ fn find_unplanned_dirs(
 /// Single-directory rimraf with error-swallowing semantics.
 /// `NotFound` is a no-op (someone else already removed it);
 /// everything else (`PermissionDenied`, `Other`) is silently
-/// dropped — a stale directory is less bad than a panicked install.
+/// dropped, a stale directory is less bad than a panicked install.
 fn try_remove_dir(dir: &Path) -> io::Result<()> {
     match fs::remove_dir_all(dir) {
         Ok(()) => Ok(()),

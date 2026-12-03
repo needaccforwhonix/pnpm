@@ -1,36 +1,80 @@
-pub use discovery::collect_packages_in_modules_dir;
-pub use options::LinkBinsOptions;
-pub use prepared::{PreparedPackageBins, link_bins_of_packages_precomputed};
-pub use refresh::{DirectoryBinPlan, prune_stale_bins, prune_stale_bins_with};
+pub use discovery::{
+    collect_packages_in_modules_dir,
+    read_package,
+    read_package_manifest,
+};
+pub use options::{
+    CustomModulesDir,
+    LinkBinsOptions,
+    OwnNodePaths,
+};
+pub use prepared::{
+    PreparedPackageBins,
+    link_bins_of_packages_precomputed,
+};
+pub use refresh::{
+    DirectoryBinPlan,
+    prune_stale_bins,
+    prune_stale_bins_with,
+};
 pub use relocatable::bin_dir_is_relocatable;
 pub use selection::choose_bins;
 pub use shim_writer::remove_bin;
-pub use source::{BinOrigin, PackageBinSource};
+pub use source::{
+    BinOrigin,
+    PackageBinSource,
+};
 
 use crate::{
     bin_resolver::{
-        Command, PackageBin, commands_from_precalculated_bins, get_bins_from_package_manifest,
+        Command,
+        PackageBin,
+        commands_from_precalculated_bins,
+        get_bins_from_package_manifest,
     },
     capabilities::{
-        DirCreation, FsCreateDirAll, FsEnsureExecutableBits, FsReadDir, FsReadFile, FsReadHead,
-        FsReadToString, FsSetExecutable, FsWalkFiles, FsWrite,
+        DirCreation,
+        FsCreateDirAll,
+        FsEnsureExecutableBits,
+        FsReadDir,
+        FsReadFile,
+        FsReadHead,
+        FsReadToString,
+        FsSetExecutable,
+        FsWalkFiles,
+        FsWrite,
     },
     shim::{
-        ScriptRuntime, generate_cmd_shim, generate_pwsh_shim, is_sh_shim_basedir_anchor_current,
-        is_sh_shim_hardened, is_sh_shim_msys_cmd_switch_doubled, is_shim_pointing_at,
+        ScriptRuntime,
+        is_sh_shim_basedir_anchor_current,
+        is_sh_shim_hardened,
+        is_sh_shim_msys_cmd_switch_doubled,
+        is_shim_pointing_at,
         search_script_runtime,
     },
 };
-use derive_more::{Display, Error};
+use derive_more::{
+    Display,
+    Error,
+};
 use miette::Diagnostic;
-use pnpm_package_manifest::parse_manifest_bytes;
 use rayon::prelude::*;
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{
+        BTreeMap,
+        HashMap,
+        HashSet,
+    },
     io,
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    path::{
+        Path,
+        PathBuf,
+    },
+    sync::{
+        Arc,
+        Mutex,
+    },
 };
 
 /// Error type for [`link_bins_of_packages`].
@@ -138,7 +182,7 @@ pub enum LinkBinsError {
 /// shares a cache and pays each probe once.
 ///
 /// The memo assumes the targets' contents and permissions do not change
-/// while it is alive. Scope a cache to a single linking pass — in
+/// while it is alive. Scope a cache to a single linking pass, in
 /// particular, do not carry one across a lifecycle-script (build) phase,
 /// which may rewrite target files.
 #[derive(Debug, Default, Clone)]
@@ -156,8 +200,8 @@ impl ShimTargetCache {
     /// not poison later lookups.
     ///
     /// Concurrency note: the lock is not held across the probe, so two
-    /// workers racing on one key may both probe. That's benign — the
-    /// probe is idempotent and the memo converges — and it keeps a slow
+    /// workers racing on one key may both probe. That's benign (the
+    /// probe is idempotent and the memo converges) and it keeps a slow
     /// read from serializing every other target's probe behind it. Same
     /// trade as the store's `verifiedFilesCache`.
     fn runtime_for<Sys: FsReadHead>(&self, probe_path: &Path) -> io::Result<Option<ScriptRuntime>> {
@@ -378,51 +422,87 @@ where
     // file I/O serialised across the whole `chosen` map.
     to_link
         .par_iter()
-        .try_for_each(|(command, pkg)| {
-            // On Unix the symlink branch never writes a shim, so no bin
-            // needs a NODE_PATH — skip `shim_node_path`'s per-package
-            // canonicalize entirely.
-            let node_path =
-                if options.prefer_symlinked_executables && cfg!(any(unix, target_os = "wasi")) {
-                    Vec::new()
-                } else {
-                    shim_node_path(pkg, paths.project_node_path.as_deref(), &paths.extra_node_paths)
-                };
-            let pkg_name = package_name(pkg);
-            write_shim::<Sys>(
-                ShimSpec {
-                    target_path: &paths.target(&command.path, options.relocatable_root.as_deref())?,
-                    probe_path: &target_probe_path(pkg, &command.path),
-                    shim_path: &paths.bins_dir.join(&command.name),
-                    node_path: &node_path,
-                    options,
-                    windows: WindowsShimPolicy::for_package(pkg_name),
-                    paths: &paths,
-                    precalculated_runtime: command.precalculated_runtime
-                        .as_ref()
-                        .filter(|_| !pkg.build_pending),
-                },
-                cache,
-            )
-        })?;
+        .try_for_each(|(command, pkg)| link_bin::<Sys>(command, pkg, &paths, options, cache))?;
+
+    if cfg!(windows)
+        && let Some(native_shim_source) = &options.native_shim_source
+    {
+        sync_native_executables(&to_link, &paths, options, native_shim_source)?;
+    }
 
     Ok(to_link.len() < chosen_count)
+}
+
+/// Write the shims of one bin.
+fn link_bin<Sys>(
+    command: &Command,
+    pkg: &PackageBinSource,
+    paths: &linking_paths::LinkingPaths<'_>,
+    options: &LinkBinsOptions,
+    cache: &ShimTargetCache,
+) -> Result<(), LinkBinsError>
+where
+    Sys: FsReadToString + FsReadHead + FsWrite + FsSetExecutable + FsEnsureExecutableBits,
+{
+    // On Unix the symlink branch never writes a shim, so no bin
+    // needs a NODE_PATH, skip `shim_node_path`'s per-package
+    // canonicalize entirely.
+    let node_path = if options.prefer_symlinked_executables && cfg!(any(unix, target_os = "wasi")) {
+        Vec::new()
+    } else {
+        shim_node_path(
+            pkg,
+            paths.project_node_path.as_deref(),
+            &paths.extra_node_paths,
+            options.own_node_paths,
+        )
+    };
+    let pkg_name = package_name(pkg);
+    let spec = ShimSpec {
+        target_path: &paths.target(&command.path, options.relocatable_root.as_deref())?,
+        probe_path: &target_probe_path(pkg, &command.path),
+        shim_path: &paths.bins_dir.join(&command.name),
+        node_path: &node_path,
+        options,
+        windows: WindowsShimPolicy::for_package(pkg_name),
+        paths,
+        precalculated_runtime: command.precalculated_runtime
+            .as_ref()
+            .filter(|_| !pkg.build_pending),
+    };
+    write_shim::<Sys>(spec, cache)
 }
 
 #[cfg(test)]
 mod tests;
 
 mod shim_writer;
-use shim_writer::{ShimSpec, remove_stale_bin, write_shim};
+use shim_writer::{
+    ShimSpec,
+    remove_stale_bin,
+    write_shim,
+};
 
 mod executable;
 use executable::{
-    bin_node_paths, chmod_tolerating_removal, ensure_target_executable, is_node_bin_name,
-    link_node_bin, link_symlinked_executable, symlink_already_points_at, target_requires_shim,
+    bin_node_paths,
+    chmod_tolerating_removal,
+    ensure_target_executable,
+    is_node_bin_name,
+    link_node_bin,
+    link_symlinked_executable,
+    symlink_already_points_at,
+    target_requires_shim,
 };
 
+mod native_executable;
+use native_executable::sync_native_executables;
+
 mod conflicts;
-use conflicts::{package_name, pick_winner};
+use conflicts::{
+    package_name,
+    pick_winner,
+};
 
 mod discovery;
 mod options;
@@ -435,7 +515,11 @@ mod exclusions;
 use exclusions::ExcludedBins;
 
 mod linking_paths;
-use linking_paths::{remove_bins_awaiting_target, shim_node_path, target_probe_path};
+use linking_paths::{
+    remove_bins_awaiting_target,
+    shim_node_path,
+    target_probe_path,
+};
 
 mod relocatable;
 mod source;

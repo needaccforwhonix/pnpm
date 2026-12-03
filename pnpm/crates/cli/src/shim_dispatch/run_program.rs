@@ -3,16 +3,30 @@
 //! child this process waits for.
 
 use super::{
-    ShimInvocation, ShimTarget,
-    rust_toolchain::{RUST_SHIM_PACKAGE, run_next_on_path},
+    ShimInvocation,
+    ShimTarget,
+    rust_toolchain::{
+        RUST_SHIM_PACKAGE,
+        run_next_on_path,
+    },
     unmark_preparation,
 };
 use crate::process::Command;
-use pnpm_cmd_shim::{Host as CmdShimHost, ScriptRuntime, search_script_runtime};
+use pnpm_cmd_shim::{
+    Host as CmdShimHost,
+    ScriptRuntime,
+    search_script_runtime,
+};
 use pnpm_store_dir::PrivateInstall;
 use std::{
-    ffi::{OsStr, OsString},
-    path::{Path, PathBuf},
+    ffi::{
+        OsStr,
+        OsString,
+    },
+    path::{
+        Path,
+        PathBuf,
+    },
 };
 
 /// Run the global target the way a direct cmd-shim would: a script runs
@@ -23,6 +37,10 @@ use std::{
 pub(super) fn run_global_target(shim: &ShimInvocation<'_>, args: &[OsString]) -> i32 {
     let target = match shim.target {
         ShimTarget::Installed(target) => target,
+        ShimTarget::Executable(target) => {
+            return exec_program(&pnpm_fs::lexical_normalize(&shim.bin_dir.join(target)), args);
+        }
+        ShimTarget::WithRustup { rustup, target } => return exec_with_rustup(rustup, target, args),
         // The Rust shims stand in front of the toolchains on `PATH`, so
         // switched off they give way to those.
         ShimTarget::Virtual(package) if package == RUST_SHIM_PACKAGE => {
@@ -54,6 +72,26 @@ pub(super) fn run_global_target(shim: &ShimInvocation<'_>, args: &[OsString]) ->
             126
         }
     }
+}
+
+/// What a Rust tool sets for the programs it runs, each naming the toolchain
+/// that tool belongs to. A target that runs with rustup leaves the choice of
+/// toolchain to rustup.
+const TOOLCHAIN_ENV: [&str; 4] = ["RUSTUP_TOOLCHAIN", "CARGO", "RUSTC", "RUSTDOC"];
+
+/// Run `target` with the proxies of the rustup installed in `rustup` first
+/// on `PATH`, and with that rustup's home.
+fn exec_with_rustup(rustup: &Path, target: &Path, args: &[OsString]) -> i32 {
+    let bin_dirs = [pnpm_rust_toolchain::rustup_bin_dir(rustup)];
+    let mut command = match program_command(target, args, &bin_dirs) {
+        Ok(command) => command,
+        Err(code) => return code,
+    };
+    command.env("RUSTUP_HOME", pnpm_rust_toolchain::rustup_home(rustup));
+    for name in TOOLCHAIN_ENV {
+        command.env_remove(name);
+    }
+    exec_command(target, command)
 }
 
 /// Where the shebang's interpreter comes from: the bin dir's own entry
@@ -194,7 +232,7 @@ fn exec_command(program: &Path, mut command: Command) -> i32 {
     // `.cmd`/`.bat` targets go to `Command::new` directly: the standard
     // library spawns them through `cmd.exe` itself with the
     // CVE-2024-24576 argument escaping, and rejects arguments it cannot
-    // pass safely — a hand-rolled `cmd /c` would reintroduce that bug.
+    // pass safely, a hand-rolled `cmd /c` would reintroduce that bug.
     match command.status() {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => {

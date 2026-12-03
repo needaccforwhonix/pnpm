@@ -10,8 +10,18 @@
 //! injected package sees each write.
 
 pub use dir_patcher::{
-    Change, DirDiff, DirPatcher, FileId, InodeMap, PatchError, PublishSource, Value, apply_patch,
-    diff_dir, extend_files_map, publish_edits,
+    Change,
+    DirDiff,
+    DirPatcher,
+    FileId,
+    InodeMap,
+    PatchError,
+    PublishSource,
+    Value,
+    apply_patch,
+    diff_dir,
+    extend_files_map,
+    publish_edits,
 };
 pub use injection_records::ProjectModulesDir;
 pub use pnpm_directory_fetcher::CopyFiles;
@@ -23,20 +33,46 @@ mod injection_records;
 #[cfg(test)]
 mod tests;
 
-use bin_links::{SyncBinLinks, bin_names, sync_bin_links};
-use derive_more::{Display, Error};
-use injection_records::{InjectionRecord, copies_of_source, injection_records};
+use bin_links::{
+    SyncBinLinks,
+    bin_names,
+    sync_bin_links,
+};
+use derive_more::{
+    Display,
+    Error,
+};
+use injection_records::{
+    InjectionRecord,
+    copies_of_source,
+    injection_records,
+};
 use miette::Diagnostic;
 use pnpm_cmd_shim::LinkBinsError;
-use pnpm_modules_yaml::{ReadModulesError, read_modules_manifest};
+use pnpm_modules_yaml::{
+    ReadModulesError,
+    read_modules_manifest,
+};
 use pnpm_package_manifest::PackageManifestError;
 use pnpm_workspace::FindWorkspaceProjectsError;
 use std::{
     collections::HashSet,
-    path::{Path, PathBuf},
-    sync::mpsc::{self, RecvTimeoutError},
-    thread::{self, JoinHandle},
-    time::{Duration, SystemTime},
+    path::{
+        Path,
+        PathBuf,
+    },
+    sync::mpsc::{
+        self,
+        RecvTimeoutError,
+    },
+    thread::{
+        self,
+        JoinHandle,
+    },
+    time::{
+        Duration,
+        SystemTime,
+    },
 };
 
 /// Error type for [`sync_injected_deps`].
@@ -112,12 +148,8 @@ pub struct BinLinkSettings<'a> {
     /// The name of the workspace's modules directories, `node_modules`
     /// unless `modulesDir` says otherwise.
     pub modules_dir_name: &'a std::ffi::OsStr,
-    /// pnpm's `extendNodePath`: the relinked shims put a custom modules
-    /// directory on `NODE_PATH`, as the install's shims do.
-    pub extend_node_path: bool,
-    /// Passed to [`pnpm_workspace::FindWorkspaceProjectsOpts::ignored_directories`] when
-    /// discovering the projects whose bins are relinked.
-    pub ignored_directories: Vec<PathBuf>,
+    pub link_options: pnpm_cmd_shim::LinkBinsOptions,
+    pub projects: pnpm_workspace::FindWorkspaceProjectsOpts,
 }
 
 /// Bring every injected copy of `pkg_root_dir` back in step with it.
@@ -419,16 +451,9 @@ pub(crate) fn hoisted_bin_path(
 /// output of that directory, not its project root, so a copy is patched
 /// from there once the script that builds it has run.
 pub fn publish_source_dir(pkg_root_dir: &Path, manifest: Option<&serde_json::Value>) -> PathBuf {
-    let publish_config = manifest.and_then(|manifest| manifest.get("publishConfig"));
-    let publish_dir = publish_config
-        .and_then(|config| config.get("directory"))
-        .and_then(serde_json::Value::as_str);
-    let link_directory = publish_config
-        .and_then(|config| config.get("linkDirectory"))
-        .and_then(serde_json::Value::as_bool);
-    match publish_dir {
-        Some(publish_dir) if link_directory != Some(false) => pkg_root_dir.join(publish_dir),
-        _ => pkg_root_dir.to_path_buf(),
+    match manifest.and_then(pnpm_package_manifest::linked_publish_directory) {
+        Some(publish_dir) => pkg_root_dir.join(publish_dir),
+        None => pkg_root_dir.to_path_buf(),
     }
 }
 

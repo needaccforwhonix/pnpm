@@ -1,9 +1,20 @@
 use super::{
-    Delegation, INCLUDE_KEY, Include, IncludeError, IncludeSource, SETTINGS_FORBIDDEN_TO_PACKAGES,
+    Delegation,
+    INCLUDE_KEY,
+    Include,
+    IncludeError,
+    IncludeSource,
+    SETTINGS_FORBIDDEN_TO_PACKAGES,
     UNRESTRICTED,
 };
-use std::{fmt, path::Path};
-use yaml_serde::{Mapping, Value};
+use std::{
+    fmt,
+    path::Path,
+};
+use yaml_serde::{
+    Mapping,
+    Value,
+};
 
 /// The unit of ownership: a setting, or one catalog.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -24,6 +35,13 @@ impl SettingSlot {
             "" | INCLUDE_KEY => None,
             "catalog" => Some(SettingSlot::Catalog(DEFAULT_CATALOG.to_string())),
             "catalogs" => Some(SettingSlot::AllCatalogs),
+            "catalog.mode" => Some(SettingSlot::Setting("catalogMode".to_string())),
+            "catalog.defaultSaveTarget" => {
+                Some(SettingSlot::Setting("saveCatalogName".to_string()))
+            }
+            "catalog.unused" => Some(SettingSlot::Setting("catalogPrune".to_string())),
+            "permissions.unused" => Some(SettingSlot::Setting("permissions.unused".to_string())),
+            "overrides.unused" => Some(SettingSlot::Setting("overrides.unused".to_string())),
             _ => match selector.strip_prefix("catalogs.") {
                 Some("") => None,
                 Some(name) => Some(SettingSlot::Catalog(name.to_string())),
@@ -54,7 +72,7 @@ impl fmt::Display for SettingSlot {
 const DEFAULT_CATALOG: &str = "default";
 
 /// Not a setting: an editor's schema association.
-const SCHEMA_DIRECTIVE_KEY: &str = "$schema";
+pub(crate) const SCHEMA_DIRECTIVE_KEY: &str = "$schema";
 
 /// The setting a spelling stands for. Spellings of one setting share one
 /// owner, so a legacy spelling cannot evade a delegation.
@@ -72,24 +90,54 @@ pub fn canonical_setting_name(key: &str) -> &str {
         "maxsockets" => "maxSockets",
         "namedRegistries" => "registries",
         "updateConfig" => "update",
+        "warnUnusedOverrides" => "overrides.unused",
         _ => key,
     }
 }
 
 /// The slots a top-level key of a settings file defines.
 pub(super) fn defined_slots(key: &str, value: &Value) -> Vec<SettingSlot> {
-    match key {
+    let mut slots = match key {
         SCHEMA_DIRECTIVE_KEY => Vec::new(),
         "catalog" => vec![SettingSlot::Catalog(DEFAULT_CATALOG.to_string())],
         "catalogs" => match value {
             Value::Mapping(catalogs) => catalogs
                 .keys()
                 .filter_map(Value::as_str)
-                .map(|name| SettingSlot::Catalog(name.to_string()))
+                .map(std::string::ToString::to_string)
+                .map(SettingSlot::Catalog)
                 .collect(),
             _ => Vec::new(),
         },
         _ => vec![SettingSlot::Setting(canonical_setting_name(key).to_string())],
+    };
+    add_option_slots(&mut slots, key, value);
+    slots
+}
+
+fn add_option_slots(slots: &mut Vec<SettingSlot>, key: &str, value: &Value) {
+    let (marker, options): (_, &[(&str, &str)]) = match key {
+        "catalog" => (
+            "entries",
+            &[
+                ("unused", "catalogPrune"),
+                ("mode", "catalogMode"),
+                ("defaultSaveTarget", "saveCatalogName"),
+            ],
+        ),
+        "overrides" => ("rules", &[("unused", "overrides.unused")]),
+        "permissions" => ("rules", &[("unused", "permissions.unused")]),
+        _ => return,
+    };
+    if value.get(marker).is_some_and(Value::is_mapping) {
+        for &(field, alias) in options {
+            if value
+                .get(field)
+                .is_some_and(|option| key == "catalog" || option.is_string())
+            {
+                slots.push(SettingSlot::Setting(alias.to_string()));
+            }
+        }
     }
 }
 

@@ -6,39 +6,67 @@
     reason = "developer tool, not part of the pnpm binary"
 )]
 
-use clap::{Parser, Subcommand};
+use clap::{
+    Args,
+    Parser,
+    Subcommand,
+};
+use cochange::CoChange;
 use dependencies::Reach;
 use graph::CrateGraph;
+use indexed::{
+    FieldsArgs,
+    OverlapsArgs,
+};
 use layers::Layers;
 use problem::Metric;
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    fs,
+    path::{
+        Path,
+        PathBuf,
+    },
     process::ExitCode,
 };
-use tree::{GitRevision, Tree, WorkingTree};
+use tree::{
+    GitRevision,
+    Tree,
+    WorkingTree,
+};
 
+mod boundary;
 mod cfg;
+mod cochange;
 mod cycles;
 mod dependencies;
 mod diff;
+mod dsm;
 mod extent;
+mod fields;
 mod graph;
+mod indexed;
+mod item;
 mod layers;
 mod leaks;
 mod lexer;
 mod modules;
+mod overlaps;
+mod page;
 mod problem;
+mod program;
 mod ratchet;
 mod report;
+mod scip;
 mod surface;
 mod tree;
 mod use_tree;
+mod visibility;
 
 #[cfg(test)]
 mod tests;
 
-const LAYERS_FILE: &str = "crate-layers.toml";
+const LAYERS_FILE: &str = ".config/crate-layers.toml";
 
 /// Check the workspace crate graph against the layers in `crate-layers.toml`.
 #[derive(Debug, Parser)]
@@ -56,8 +84,10 @@ enum Command {
     /// Fail when a crate depends on a crate in a higher layer, when a crate
     /// is in no layer, when an exception no longer matches an edge, when a
     /// crate's value differs from its entry in `module_cycles`,
-    /// `direct_dependencies`, or `leaked_dependencies`, or when a crate
-    /// reaches more crates than its layer's `max_transitive_dependencies`.
+    /// `direct_dependencies`, or `leaked_dependencies`, when a crate
+    /// reaches more crates than its layer's `max_transitive_dependencies`,
+    /// or when a dependency between products is not on a crate in
+    /// `[product_boundary]`.
     Check,
     /// Print, as Markdown, the crates and edges the working tree adds or
     /// removes compared to a git revision.
@@ -95,22 +125,51 @@ enum Command {
         #[clap(long, conflicts_with = "crate_name")]
         baseline: bool,
     },
+    /// Write a dependency structure matrix of the workspace crates as an HTML
+    /// page, shaded by how often each pair changed in the same commit.
+    Dsm(DsmArgs),
+    /// Print the groups of functions in different top-level modules that
+    /// access the same fields, read from a rust-analyzer SCIP index.
+    Overlaps(OverlapsArgs),
+    /// Print the types whose fields functions in several top-level modules
+    /// access, read from a rust-analyzer SCIP index.
+    Fields(FieldsArgs),
+}
+
+#[derive(Debug, Args)]
+struct DsmArgs {
+    /// Show one crate's top-level modules instead of the workspace crates.
+    #[clap(long = "crate")]
+    crate_name: Option<String>,
+    /// How many of the latest commits to count changes in.
+    #[clap(long, default_value_t = 1000)]
+    commits: usize,
+    /// Leave a commit out of the pair counts when it changes more than this
+    /// many crates, or modules with `--crate`.
+    #[clap(long, default_value_t = 10)]
+    max_changed: usize,
+    /// Write the page to this file instead of stdout.
+    #[clap(long)]
+    output: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
     let args = CliArgs::parse();
     let result = match &args.command {
-        Command::Check => check(&args.root),
+        Command::Check => check(args.root),
         Command::Diff { base } => diff(&args.root, base),
         Command::Modules { crate_name, baseline } => {
-            modules(&args.root, &View::new(crate_name.as_deref(), *baseline))
+            modules(args.root, &View::new(crate_name.as_deref(), *baseline))
         }
         Command::Leaks { crate_name, baseline } => {
-            leaks(&args.root, &View::new(crate_name.as_deref(), *baseline))
+            leaks(args.root, &View::new(crate_name.as_deref(), *baseline))
         }
         Command::Dependencies { crate_name, baseline } => {
-            dependencies(&args.root, &View::new(crate_name.as_deref(), *baseline))
+            dependencies(args.root, &View::new(crate_name.as_deref(), *baseline))
         }
+        Command::Dsm(dsm_args) => dsm(&args.root, dsm_args),
+        Command::Overlaps(overlaps_args) => indexed::overlaps(args.root, overlaps_args),
+        Command::Fields(fields_args) => indexed::fields(args.root, fields_args),
     };
     result.unwrap_or_else(|error| {
         eprintln!("{error}");
@@ -118,8 +177,8 @@ fn main() -> ExitCode {
     })
 }
 
-fn check(root: &Path) -> Result<ExitCode, String> {
-    let working_tree = WorkingTree { root: root.to_path_buf() };
+fn check(root: PathBuf) -> Result<ExitCode, String> {
+    let working_tree = WorkingTree { root };
     let layers = load_layers(&working_tree)?;
     let graph = graph::read(&working_tree)?;
     let mut problems = layers.check(&graph);
@@ -128,10 +187,12 @@ fn check(root: &Path) -> Result<ExitCode, String> {
         problems.extend(ratchet::check(metric, &measured, layers.baseline(metric)));
     }
     problems.extend(reach.check_budgets(&layers));
+    problems.extend(boundary::check(&graph, layers.boundary_crates()));
     if problems.is_empty() {
         println!(
             "Every crate dependency points to its own layer or a lower one, no ratchet value \
-             changed, and every crate is within its layer's transitive budget.",
+             changed, every crate is within its layer's transitive budget, and every \
+             dependency between products is on a crate in [product_boundary].",
         );
         return Ok(ExitCode::SUCCESS);
     }
@@ -182,8 +243,8 @@ impl<'name> View<'name> {
     }
 }
 
-fn modules(root: &Path, view: &View<'_>) -> Result<ExitCode, String> {
-    let working_tree = WorkingTree { root: root.to_path_buf() };
+fn modules(root: PathBuf, view: &View<'_>) -> Result<ExitCode, String> {
+    let working_tree = WorkingTree { root };
     let reports =
         report::read_all(&modules::read_workspace(&working_tree, &graph::read(&working_tree)?)?);
     let output = match view {
@@ -204,8 +265,8 @@ fn modules(root: &Path, view: &View<'_>) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn dependencies(root: &Path, view: &View<'_>) -> Result<ExitCode, String> {
-    let working_tree = WorkingTree { root: root.to_path_buf() };
+fn dependencies(root: PathBuf, view: &View<'_>) -> Result<ExitCode, String> {
+    let working_tree = WorkingTree { root };
     let reach = Reach::new(&graph::read(&working_tree)?);
     let output = match view {
         View::Crate(name) => reach
@@ -220,8 +281,8 @@ fn dependencies(root: &Path, view: &View<'_>) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn leaks(root: &Path, view: &View<'_>) -> Result<ExitCode, String> {
-    let working_tree = WorkingTree { root: root.to_path_buf() };
+fn leaks(root: PathBuf, view: &View<'_>) -> Result<ExitCode, String> {
+    let working_tree = WorkingTree { root };
     let graph = graph::read(&working_tree)?;
     let modules = modules::read_workspace(&working_tree, &graph)?;
     let found = leaks::find(&Reach::new(&graph), &modules);
@@ -237,6 +298,46 @@ fn leaks(root: &Path, view: &View<'_>) -> Result<ExitCode, String> {
     };
     print!("{output}");
     Ok(ExitCode::SUCCESS)
+}
+
+fn dsm(root: &Path, args: &DsmArgs) -> Result<ExitCode, String> {
+    let working_tree = WorkingTree { root: root.to_path_buf() };
+    let graph = graph::read(&working_tree)?;
+    let log = cochange::read_log(root, args.commits)?;
+    let matrix = if let Some(name) = &args.crate_name {
+        let dir = graph.dirs
+            .get(name)
+            .ok_or_else(|| format!("{name} is not a workspace crate"))?;
+        module_matrix(&working_tree, (name, dir), &log, args.max_changed)?
+    } else {
+        let unit_of = cochange::crate_of(&graph.dirs);
+        let co_change = CoChange::count(&log, unit_of, args.max_changed);
+        dsm::crates(&graph, &load_layers(&working_tree)?, co_change)
+    };
+    let html = page::render(&matrix);
+    match &args.output {
+        Some(path) => {
+            fs::write(path, html).map_err(|error| format!("write {path:?}: {error}"))?;
+        }
+        None => print!("{html}"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The matrix of a crate's top-level modules. Paths in modules the graph
+/// leaves out, such as test-only ones, do not count toward `max_changed`.
+fn module_matrix(
+    tree: &dyn Tree,
+    (name, dir): (&str, &str),
+    log: &str,
+    max_changed: usize,
+) -> Result<dsm::Matrix, String> {
+    let module_graph = modules::CrateModules::read(tree, dir)?.top_level_graph();
+    let module_of = cochange::module_of(dir);
+    let shown_module_of =
+        |path: &str| module_of(path).filter(|module| module_graph.code_lines.contains_key(module));
+    let co_change = CoChange::count(log, shown_module_of, max_changed);
+    Ok(dsm::modules(name, &module_graph, co_change))
 }
 
 fn load_layers(tree: &dyn Tree) -> Result<Layers, String> {

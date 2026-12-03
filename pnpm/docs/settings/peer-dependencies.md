@@ -25,6 +25,10 @@ pnpm skips that version if installing it would leave the project with an unmet p
 
 pnpm also resolves optional peers this way when `autoInstallPeers` is `false` and `dedupePeerDependents` is `true`. To stop it, set both settings to `false`.
 
+When selecting a workspace provider for a new project, pnpm prefers compatible optional peer versions already pinned in the lockfile.
+
+A locked version can guide optional peer selection while another dependency still provides it. When you remove the last provider, `pnpm install` drops the binding even if the dependency that declares the optional peer stays on the same version. To clean up a binding left by an earlier install, run `pnpm dedupe` or `pnpm install --fix-lockfile`.
+
 #### Version conflicts
 
 If there are conflicting version requirements for a peer dependency from different packages, pnpm will not install any version of the conflicting peer dependency automatically. Instead, a warning is printed. For example, if one dependency requires `react@^16.0.0` and another requires `react@^17.0.0`, these requirements conflict, and no automatic installation will occur.
@@ -39,6 +43,8 @@ In case of a version conflict, you'll need to evaluate which version of the peer
 * Type: **Boolean**
 
 When set to `true`, pnpm joins conflicting peer dependency ranges with `||` and installs the highest version that satisfies any of them. For example, if one dependency requires `react@^16.0.0` and another requires `react@^17.0.0`, pnpm installs the highest `react@17`.
+
+Only semver ranges can be joined. Conflicting paths, aliases, or tags leave the peer dependency missing. Identical non-semver specifiers are preserved.
 
 ### dedupePeerDependents
 
@@ -122,6 +128,8 @@ This setting has no effect when `dedupePeerDependents` is `false`, because optio
 Changing this setting changes the lockfile. pnpm records it in the lockfile's `settings` while it takes effect, so the next install resolves the lockfile again.
 
 ### dedupePeers
+
+Deprecated. Remove this setting. For lockfile references without peer suffixes, use [`lockfile.format: v13`](./store.md#lockfileformat).
 
 * Default: **false**
 * Type: **Boolean**

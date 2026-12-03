@@ -1,10 +1,34 @@
 use futures_util::TryStreamExt as _;
 
 use super::{
-    ARCHIVES_DIR, Arc, AsyncReadExt, AsyncSeekExt, Body, BoxStream, CanonicalPackageName,
-    DocumentWrite, Ecosystem, ErrorKind, GetRange, HostedBackend, HostedDocumentForUpdate,
-    HostedDocumentVersion, Path, PathBuf, RangedBlob, Result, SeekFrom, Store, StoredArchive,
-    StreamExt, async_trait, fs, read_dir_if_present, stream, streaming, unique_tmp_path,
+    ARCHIVES_DIR,
+    Arc,
+    AsyncReadExt,
+    AsyncSeekExt,
+    Body,
+    BoxStream,
+    CanonicalPackageName,
+    DocumentWrite,
+    Ecosystem,
+    ErrorKind,
+    GetRange,
+    HostedBackend,
+    HostedDocumentForUpdate,
+    HostedDocumentVersion,
+    Path,
+    PathBuf,
+    RangedBlob,
+    Result,
+    SeekFrom,
+    Store,
+    StoredArchive,
+    StreamExt,
+    async_trait,
+    fs,
+    read_dir_if_present,
+    stream,
+    streaming,
+    unique_tmp_path,
 };
 
 /// The single-node filesystem backend. It owns its directory tree
@@ -46,14 +70,25 @@ impl HostedBackend for Store {
     }
 
     async fn open_archive(&self, key: &str) -> Result<Option<(Body, Option<u64>)>> {
-        Ok(open_file(&self.archive_path(key)).await?
-            .map(|(file, len)| (streaming::stream_file(file), Some(len))))
+        let Some((file, len)) = open_file(&self.archive_path(key)).await? else { return Ok(None) };
+        let cache_key = self
+            .archive_path(key)
+            .to_string_lossy()
+            .into_owned();
+        let file = crate::archive_verification::verified_local_file(file, key, cache_key).await?;
+        Ok(Some((streaming::stream_file(file), Some(len))))
     }
 
     async fn open_archive_range(&self, key: &str, range: &GetRange) -> Result<Option<RangedBlob>> {
-        let Some((mut file, size)) = open_file(&self.archive_path(key)).await? else {
+        let Some((file, size)) = open_file(&self.archive_path(key)).await? else {
             return Ok(None);
         };
+        let cache_key = self
+            .archive_path(key)
+            .to_string_lossy()
+            .into_owned();
+        let mut file =
+            crate::archive_verification::verified_local_file(file, key, cache_key).await?;
         let Ok(range) = range.as_range(size) else {
             return Ok(Some(RangedBlob::Unsatisfiable { size }));
         };
@@ -144,6 +179,10 @@ impl HostedBackend for Store {
 
     async fn read_record(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>> {
         Store::read_record(self, namespace, key).await
+    }
+
+    async fn has_any_record(&self, namespace: &str) -> Result<bool> {
+        Store::has_any_record(self, namespace).await
     }
 
     async fn create_record(&self, namespace: &str, key: &str, bytes: &[u8]) -> Result<bool> {

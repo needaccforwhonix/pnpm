@@ -1,7 +1,17 @@
-use super::{EnvArgs, EnvError, EnvSubcommand, remove::remove_matching_global_node};
+use super::{
+    EnvArgs,
+    EnvError,
+    EnvSubcommand,
+    remove::remove_matching_global_node,
+};
 use pnpm_config::Config;
 use pnpm_reporter::SilentReporter;
 use std::path::PathBuf;
+
+#[cfg(unix)]
+use super::remove::cleanup_pnpm_home_without_stale_current;
+#[cfg(unix)]
+use std::collections::HashSet;
 
 /// A config that looks like a standalone-script pnpm install: it has a
 /// global bin directory to link a runtime into.
@@ -99,6 +109,60 @@ fn remove_deletes_a_global_node_package_without_a_bin_dir() {
     assert!(removed);
     assert!(hash_link.symlink_metadata().is_err());
     assert!(!install_dir.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn runtime_cleanup_keeps_a_dangling_current_link_that_matches_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let pnpm_home = root.path().join("pnpm-home");
+    std::fs::create_dir_all(&pnpm_home).unwrap();
+    let current = pnpm_home.join("nodejs_current");
+    std::os::unix::fs::symlink(pnpm_home.join("nodejs/18.12.1/bin/node"), &current).unwrap();
+    let mut removed_names = HashSet::new();
+
+    let removed =
+        cleanup_pnpm_home_without_stale_current(Some(&pnpm_home), &|_| false, &mut removed_names)
+            .unwrap();
+
+    assert!(!removed);
+    assert!(current.symlink_metadata().is_ok());
+}
+
+#[test]
+fn remove_matches_leading_v_and_channel_prefixed_global_node_versions() {
+    for (installed, wrong_request, matching_request) in [
+        ("22.14.0", "rc/22", "v22.14.0"),
+        ("22.14.0", "v20", "V22"),
+        ("22.0.0-rc.1", "release/22", "v22.0.0-rc.1"),
+        ("22.0.0-rc.1", "nightly/22.0.0-rc.1", "rc/22.0.0-rc.1"),
+        ("22.0.0-rc.1", "20", "rc/v22.0.0-rc.1"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let global_pkg_dir = root.path().join("global").join("v11");
+        let install_dir = global_pkg_dir.join("install-node");
+        seed_global_node_package(&install_dir, installed);
+        let hash_link = global_pkg_dir.join("hash-node");
+        pnpm_fs::symlink_dir(&install_dir, &hash_link).unwrap();
+
+        let config: &'static Config = Box::leak(Box::new(Config {
+            global_pkg_dir: Some(global_pkg_dir),
+            global_bin: None,
+            ..Config::default()
+        }));
+
+        let kept =
+            remove_matching_global_node::<SilentReporter>(config, &[wrong_request.to_string()])
+                .unwrap();
+        assert!(!kept, "should not match `{wrong_request}` against `{installed}`");
+        assert!(install_dir.exists());
+
+        let removed =
+            remove_matching_global_node::<SilentReporter>(config, &[matching_request.to_string()])
+                .unwrap();
+        assert!(removed, "expected `{matching_request}` to match `{installed}`");
+        assert!(!install_dir.exists());
+    }
 }
 
 #[test]

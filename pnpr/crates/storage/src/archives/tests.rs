@@ -1,10 +1,22 @@
-use super::testing::{promote_file, served, store_file};
-use crate::{
-    BlobId, HostedStoreConfig, Storage,
-    layout::local_archive_path,
-    metadata::{BlobRef, Uncommitted},
+use super::testing::{
+    promote_file,
+    served,
+    store_file,
 };
-use pnpr_package_name::{CanonicalPackageName, Ecosystem};
+use crate::{
+    BlobId,
+    HostedStoreConfig,
+    Storage,
+    database::{
+        BlobRef,
+        Uncommitted,
+    },
+    layout::local_archive_path,
+};
+use pnpr_package_name::{
+    CanonicalPackageName,
+    Ecosystem,
+};
 use tempfile::TempDir;
 
 fn storage_in(tmp: &TempDir) -> Storage {
@@ -12,7 +24,7 @@ fn storage_in(tmp: &TempDir) -> Storage {
         &HostedStoreConfig::Fs,
         tmp.path().join("storage"),
         tmp.path().join("cache"),
-        &pnpr_config::MetadataBackend::Sqlite(tmp.path().join("metadata.sqlite")),
+        &pnpr_config::DatabaseBackend::Sqlite(tmp.path().join("metadata.sqlite")),
     )
     .unwrap()
 }
@@ -23,7 +35,7 @@ fn pkg(name: &str) -> CanonicalPackageName {
 
 /// Where the default npm namespace of the store in `tmp` keeps `blob`.
 fn path_of(tmp: &TempDir, blob: &BlobRef) -> std::path::PathBuf {
-    local_archive_path(&tmp.path().join("storage"), "", Ecosystem::Npm, &blob.key())
+    local_archive_path(tmp.path().join("storage"), "", Ecosystem::Npm, &blob.key())
 }
 
 /// A deleter that stalls between marking an incarnation and removing it
@@ -36,7 +48,7 @@ async fn a_stalled_delete_leaves_the_next_incarnation_served() {
     let first = store_file(&storage, &pkg("a"), "a-1.0.0.tgz", b"bytes").await
         .artifact
         .blob;
-    let database = storage.sql_metadata();
+    let database = storage.sql_database();
     let file = vec!["a-1.0.0.tgz".to_string()];
     database
         .unmap_artifacts(
@@ -231,4 +243,42 @@ async fn mapping_other_bytes_to_a_mapped_file_keeps_the_first() {
     let (_, after) = storage.package_mappings(&name).await.unwrap();
     assert_eq!(after[0].mapping, before[0].mapping);
     assert_eq!(served(&storage, &name, "a-1.0.0.tgz").await.as_deref(), Some(&b"first"[..]));
+}
+
+#[tokio::test]
+async fn corrupted_archives_are_rejected_before_full_or_partial_reads() {
+    let tmp = TempDir::new().unwrap();
+    let storage = storage_in(&tmp);
+    let name = pkg("example-package");
+    let blob = store_file(&storage, &name, "example-package-1.0.0.tgz", b"original")
+        .await
+        .artifact
+        .blob;
+    assert_eq!(
+        served(&storage, &name, "example-package-1.0.0.tgz").await.as_deref(),
+        Some(b"original".as_slice()),
+    );
+    let path = path_of(&tmp, &blob);
+    let modified = std::fs::metadata(&path)
+        .unwrap()
+        .modified()
+        .unwrap();
+    tokio::fs::write(&path, b"tampered").await.unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    assert!(storage.open_hosted_blob(&name, "example-package-1.0.0.tgz").await.is_err());
+    assert!(
+        storage
+            .open_hosted_blob_range(
+                &name,
+                "example-package-1.0.0.tgz",
+                &object_store::GetRange::Bounded(0..2)
+            )
+            .await
+            .is_err(),
+    );
 }

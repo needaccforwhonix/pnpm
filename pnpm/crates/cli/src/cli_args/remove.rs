@@ -1,7 +1,10 @@
+mod ecosystem;
+
 use crate::{
     State,
     cli_args::{
-        install::resolve_bool_override, lockfile_dir::LockfileDirArg,
+        install::resolve_bool_override,
+        lockfile_dir::LockfileDirArg,
         pipelines::InstallFamilySelection,
     },
     state::command_lockfile,
@@ -69,6 +72,26 @@ pub struct RemoveArgs {
 }
 
 impl RemoveArgs {
+    /// `dependency_group` is `None` to remove the runtime from every field.
+    pub(crate) fn for_runtime(
+        package_name: String,
+        dependency_group: Option<DependencyGroup>,
+    ) -> Self {
+        Self {
+            package_names: vec![package_name],
+            dependency_options: RemoveDependencyOptions {
+                save_prod: dependency_group == Some(DependencyGroup::Prod),
+                save_dev: dependency_group == Some(DependencyGroup::Dev),
+                save_optional: false,
+            },
+            lockfile_only: false,
+            lockfile_dir: LockfileDirArg::default(),
+            trust_lockfile: false,
+            no_trust_lockfile: false,
+            global: false,
+        }
+    }
+
     pub(crate) fn apply_cli_config(&self, config: &mut pnpm_config::Config) {
         if self.trust_lockfile || self.no_trust_lockfile {
             config.cli_settings.insert("trustLockfile".to_string());
@@ -78,6 +101,50 @@ impl RemoveArgs {
             self.no_trust_lockfile,
             config.trust_lockfile,
         );
+    }
+
+    pub(crate) fn take_ecosystem_packages(
+        &mut self,
+        config: &pnpm_config::Config,
+    ) -> miette::Result<Vec<crate::package_specifier::EcosystemPackageSpecifier>> {
+        use crate::{
+            cli_args::{
+                add::AddRequest,
+                ecosystem_deps::{
+                    EcosystemFilterKind,
+                    is_ecosystem_prefixed,
+                    patterns_for_ecosystem,
+                    selectors::{
+                        is_cargo_prefixed,
+                        is_python_prefixed,
+                    },
+                    validate_ecosystem_selectors,
+                },
+            },
+            package_specifier::PackageSpecifierPlan,
+        };
+        if !self.package_names.iter().any(|name| is_ecosystem_prefixed(name)) {
+            return Ok(Vec::new());
+        }
+        validate_ecosystem_selectors(&self.package_names, config)?;
+        if self.package_names
+            .iter()
+            .any(|name| is_cargo_prefixed(name) || is_python_prefixed(name))
+            && self.package_names
+                .iter()
+                .any(|name| name.starts_with('!'))
+        {
+            miette::bail!("exclusions cannot be combined with Python or Cargo dependency removal");
+        }
+        let packages = PackageSpecifierPlan::parse(
+            self.package_names
+                .iter()
+                .map(String::as_str)
+                .map(AddRequest::from),
+        )?;
+        self.package_names =
+            patterns_for_ecosystem(&self.package_names, EcosystemFilterKind::Node)?;
+        Ok(packages.ecosystem_packages)
     }
 
     fn prepare_remove<'a>(

@@ -1,9 +1,25 @@
-use super::{DirectoryBinPlan, HashSet, LinkBinsOptions, Path};
-use crate::{Host, link_bins};
-use std::{fs, path::PathBuf};
+use super::{
+    DirectoryBinPlan,
+    HashSet,
+    LinkBinsOptions,
+    Path,
+};
+use crate::{
+    Host,
+    link_bins,
+};
+use std::{
+    fs,
+    path::PathBuf,
+};
 
 mod counting;
-use counting::{Counting, READ_DIRS, READ_HEADS, READ_MANIFESTS};
+use counting::{
+    Counting,
+    READ_DIRS,
+    READ_HEADS,
+    READ_MANIFESTS,
+};
 
 #[test]
 fn discovers_once_and_refreshes_only_changed_winners() {
@@ -106,6 +122,24 @@ fn deleted_windows_bins_preserve_outputs_owned_by_surviving_dotted_commands() {
     assert_eq!(removed, ["tool", "tool.ps1", "tool.exe"]);
     let removed = super::removal::removable_names("keep.cmd", &provided, true);
     assert_eq!(removed, ["keep.cmd.cmd", "keep.cmd.ps1", "keep.cmd.exe"]);
+}
+
+#[cfg_attr(not(windows), ignore = "only Windows bins get an `.exe`")]
+#[test]
+fn pruning_a_recorded_target_keeps_the_command_named_like_its_executable() {
+    let bins = tempfile::tempdir().unwrap();
+    fs::write(bins.path().join(".pnpm-shim-v1-tool-target"), "exe:tool").unwrap();
+    fs::write(bins.path().join("tool.exe"), "#!/bin/sh\nbasedir=").unwrap();
+
+    crate::prune_stale_bins(bins.path(), &HashSet::from(["tool.exe".to_owned()])).unwrap();
+
+    assert!(bins.path().join("tool.exe").exists());
+    assert!(
+        !bins
+            .path()
+            .join(".pnpm-shim-v1-tool-target")
+            .exists(),
+    );
 }
 
 #[test]

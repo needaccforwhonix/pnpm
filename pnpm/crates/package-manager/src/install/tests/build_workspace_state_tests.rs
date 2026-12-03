@@ -1,12 +1,15 @@
 use super::super::workspace_state::build_workspace_state;
 use pnpm_config::Config;
-use pnpm_modules_yaml::{Clock, IncludedDependencies};
+use pnpm_modules_yaml::Clock;
 use pnpm_package_manifest::PackageManifest;
 use pnpm_workspace_state::ConfigDependency;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    time::{Duration, SystemTime},
+    time::{
+        Duration,
+        SystemTime,
+    },
 };
 use tempfile::tempdir;
 
@@ -45,9 +48,7 @@ fn empty_project_list_produces_empty_projects_map() {
         dir.path(),
         &config,
         pnpm_config::NodeLinker::default(),
-        IncludedDependencies::default(),
-        None,
-        &BTreeMap::default(),
+        Default::default(),
         crate::DeclaredManifests::new(&[]),
         None,
     );
@@ -66,13 +67,14 @@ fn prefers_the_manifest_mtime_over_the_clock() {
         dir.path(),
         &config,
         pnpm_config::NodeLinker::default(),
-        IncludedDependencies::default(),
-        None,
-        &BTreeMap::default(),
+        Default::default(),
         crate::DeclaredManifests::new(&[(dir.path().to_path_buf(), &manifest)]),
         None,
     );
-    assert_eq!(state.last_validated_timestamp, pnpm_testing_utils::fs::mtime_ms(manifest.path()));
+    assert_eq!(
+        state.last_validated_timestamp,
+        pnpm_testing_utils_registry::fs::mtime_ms(manifest.path()),
+    );
 }
 
 /// A manifest mtime truncated to milliseconds reads as modified
@@ -83,7 +85,7 @@ fn prefers_the_manifest_mtime_over_the_clock() {
 fn raises_the_manifest_mtime_baseline_to_the_filesystem_now() {
     let dir = tempdir().unwrap();
     let manifest = write_manifest(dir.path(), "root", "1.0.0");
-    pnpm_testing_utils::fs::set_mtime(
+    pnpm_testing_utils_registry::fs::set_mtime(
         manifest.path(),
         SystemTime::UNIX_EPOCH + Duration::new(1_600_000_000, 500_000),
     );
@@ -93,9 +95,7 @@ fn raises_the_manifest_mtime_baseline_to_the_filesystem_now() {
             dir.path(),
             &config,
             pnpm_config::NodeLinker::default(),
-            IncludedDependencies::default(),
-            None,
-            &BTreeMap::default(),
+            Default::default(),
             crate::DeclaredManifests::new(&[(dir.path().to_path_buf(), &manifest)]),
             filesystem_now_ms,
         )
@@ -105,7 +105,7 @@ fn raises_the_manifest_mtime_baseline_to_the_filesystem_now() {
     assert_eq!(build(Some(now_ms)).last_validated_timestamp, now_ms);
     // A manifest dated ahead of the filesystem clock keeps its own
     // mtime as the baseline.
-    let manifest_ms = pnpm_testing_utils::fs::mtime_ms(manifest.path());
+    let manifest_ms = pnpm_testing_utils_registry::fs::mtime_ms(manifest.path());
     assert_eq!(build(Some(manifest_ms - 1)).last_validated_timestamp, manifest_ms);
 }
 
@@ -121,9 +121,7 @@ fn source_date_epoch_lowers_the_timestamp_but_never_raises_it() {
             dir.path(),
             &config,
             pnpm_config::NodeLinker::default(),
-            IncludedDependencies::default(),
-            None,
-            &BTreeMap::default(),
+            Default::default(),
             crate::DeclaredManifests::new(&[(dir.path().to_path_buf(), &manifest)]),
             Some(1_600_000_001_000),
         )
@@ -131,7 +129,8 @@ fn source_date_epoch_lowers_the_timestamp_but_never_raises_it() {
     };
 
     assert_eq!(build(1_500_000_000_000), 1_500_000_000_000);
-    let validated = pnpm_testing_utils::fs::mtime_ms(manifest.path()).max(1_600_000_001_000);
+    let validated =
+        pnpm_testing_utils_registry::fs::mtime_ms(manifest.path()).max(1_600_000_001_000);
     assert_eq!(build(u64::try_from(validated).unwrap() + 1), validated);
 }
 
@@ -162,9 +161,7 @@ fn records_every_workspace_project_keyed_by_root_dir() {
         dir.path(),
         &config,
         pnpm_config::NodeLinker::default(),
-        IncludedDependencies::default(),
-        None,
-        &BTreeMap::default(),
+        Default::default(),
         crate::DeclaredManifests::new(&project_manifests),
         None,
     );
@@ -183,7 +180,7 @@ fn records_every_workspace_project_keyed_by_root_dir() {
 /// pnpm's `createWorkspaceState` records `configDependencies`
 /// verbatim. When pacquet is the install engine for a project that
 /// declares one (the `@pnpm/pacquet` configDependency itself), the
-/// written state must carry the same map — otherwise pnpm's
+/// written state must carry the same map; otherwise pnpm's
 /// `checkDepsStatus` reads a missing value, treats the install as
 /// stale, and reinstalls on every `pnpm run` / `pnpm node`.
 #[test]
@@ -198,9 +195,7 @@ fn records_config_dependencies_from_config() {
         dir.path(),
         &config,
         pnpm_config::NodeLinker::default(),
-        IncludedDependencies::default(),
-        None,
-        &BTreeMap::default(),
+        Default::default(),
         crate::DeclaredManifests::new(&[]),
         None,
     );
@@ -222,7 +217,10 @@ fn corp_lockfile() -> pnpm_lockfile::Lockfile {
 /// leaves a plain key under a route that moved since.
 #[test]
 fn recorded_registry_routes_follow_the_install_that_resolved_the_plain_keys() {
-    use crate::install_state::{ResolvedImporters, recorded_registry_routes_after_install};
+    use crate::install_state::{
+        ResolvedImporters,
+        recorded_registry_routes_after_install,
+    };
     let old = "https://old.example.test/";
     let new = "https://new.example.test/";
     let mut config = Config::new();

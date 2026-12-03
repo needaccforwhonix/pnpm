@@ -1,29 +1,50 @@
 use super::{
-    DepHierarchy, DependenciesGraph, DependenciesGraphNode, DirectDependenciesByImporterId,
-    HoistedDepGraphError, LockfileToDepGraphResult, LockfileToHoistedDepGraphOptions,
-    installability_skip, lookup_package_metadata, package_present_at,
-    path_relative_to_lockfile_dir, resolution_changed_at,
+    DepHierarchy,
+    DependenciesGraph,
+    DependenciesGraphNode,
+    DirectDependenciesByImporterId,
+    HoistedDepGraphError,
+    LockfileToDepGraphResult,
+    LockfileToHoistedDepGraphOptions,
+    installability_skip,
+    lookup_package_metadata,
+    package_present_at,
+    path_relative_to_lockfile_dir,
+    resolution_changed_at,
 };
 use crate::safe_join_modules_dir::safe_join_modules_dir;
 use indexmap::IndexSet;
 use pnpm_deps_path::get_pkg_id_with_patch_hash;
-use pnpm_lockfile::{Lockfile, LockfileResolution, PackageKey, PkgIdWithPatchHash};
+use pnpm_lockfile::{
+    Lockfile,
+    LockfileResolution,
+    PackageKey,
+    PkgIdWithPatchHash,
+};
 use pnpm_modules_yaml::DepPath;
-use pnpm_real_hoist::{HoisterResult, RcByPtr};
+use pnpm_real_hoist::{
+    HoisterResult,
+    RcByPtr,
+};
 use std::{
-    collections::{BTreeMap, HashMap},
-    path::{Path, PathBuf},
+    collections::{
+        BTreeMap,
+        HashMap,
+    },
+    path::{
+        Path,
+        PathBuf,
+    },
 };
 
 /// Every directory each package landed in, in visit order. The first
 /// entry wins for parent → child wiring.
 ///
 /// A lookup tries the exact snapshot key, then falls back to
-/// [`pnpm_real_hoist::pkg_id`]. A peer variant the hoister collapsed
-/// reaches the walk under the first-seen variant's key, so an edge
-/// declared against any other variant finds that node through the
-/// package id. A variant the hoister kept distinct is found by its own
-/// key.
+/// [`pnpm_real_hoist::pkg_id`]. A directory is recorded under its own
+/// key and under every peer variant the hoister deduplicated into it,
+/// so an edge finds the copy that serves the variant it declares. The
+/// package id covers an edge whose variant reached no directory.
 #[derive(Default)]
 pub(super) struct PackageLocations {
     by_pkg_id: BTreeMap<String, Vec<PathBuf>>,
@@ -44,6 +65,15 @@ impl PackageLocations {
         self.by_package_key.get(pkg_key).and_then(|locations| locations.first())
     }
 
+    /// Record `dir` under a further snapshot key it serves: a peer
+    /// variant the hoister deduplicated into this copy.
+    fn record_served(&mut self, pkg_key: PackageKey, dir: PathBuf) {
+        self.by_package_key
+            .entry(pkg_key)
+            .or_default()
+            .push(dir);
+    }
+
     fn record(&mut self, pkg_key: &PackageKey, dir: &Path) {
         self.by_pkg_id
             .entry(pnpm_real_hoist::pkg_id(pkg_key))
@@ -57,7 +87,7 @@ impl PackageLocations {
 }
 
 impl WalkState<'_> {
-    /// Pass 2 — fill in each node's `children` map from the
+    /// Pass 2, fill in each node's `children` map from the
     /// now-complete package location index, then assemble the result.
     ///
     /// The walk intentionally leaves `children` empty: every sibling and
@@ -83,7 +113,7 @@ impl WalkState<'_> {
             root_direct_deps(&root_hierarchy, &self.result.graph),
         );
 
-        // `link:` entries are skipped — they don't enter the hoist tree
+        // `link:` entries are skipped; they don't enter the hoist tree
         // and have no `pkg_locations` entry. The install pipeline handles
         // them via [`crate::SymlinkDirectDependencies`]'s `link_only` pass
         // after the hoisted linker runs.
@@ -103,7 +133,7 @@ impl WalkState<'_> {
 
         // Hierarchy: one entry per importer root. Root importer gets
         // `lockfile_dir`; non-root workspace importers get
-        // `<lockfile_dir>/<importer_id>` — the linker walks each
+        // `<lockfile_dir>/<importer_id>`, the linker walks each
         // importer's subtree under its own root.
         let mut hierarchy = BTreeMap::new();
         hierarchy.insert(self.opts.modules_dirs.lockfile_dir().to_path_buf(), root_hierarchy);
@@ -228,7 +258,7 @@ pub(super) fn fill_children(
 /// every level. Borrowing the lockfile + opts up
 /// front avoids passing four separate arguments. `skipped` is
 /// owned (cloned from `opts.skipped`) because the walker mutates
-/// it — every dep that fails the installability check gets added.
+/// it; every dep that fails the installability check gets added.
 pub(super) struct WalkState<'a> {
     pub result: LockfileToDepGraphResult,
     pub(super) lockfile: &'a Lockfile,
@@ -257,7 +287,7 @@ pub(super) struct WalkState<'a> {
 /// store-fetch / installability path; here the walker only computes
 /// node identity, location, children, and hoisted-location records.
 ///
-/// No cycle detection — the walk trusts the hoister to produce a
+/// No cycle detection, the walk trusts the hoister to produce a
 /// DAG. The hoister's own cyclic-input tests pin that property.
 pub(super) fn walk_deps(
     state: &mut WalkState<'_>,
@@ -280,9 +310,8 @@ pub(super) fn walk_dep(
     modules: &Path,
     dep: &RcByPtr<HoisterResult>,
 ) -> Result<Option<(PathBuf, DepHierarchy)>, HoistedDepGraphError> {
-    // The hoister keeps every absorbed reference; the first
-    // (alphabetically smallest) is the canonical depPath for this
-    // node's location.
+    // The first reference is the snapshot key of the copy that holds
+    // this directory; see `record_served_variants` for the rest.
     let Some(reference) = dep.0.references
         .borrow()
         .iter()
@@ -304,7 +333,6 @@ pub(super) fn walk_dep(
     let Some(resolved) = resolve_reference(state, &reference)? else {
         return Ok(None);
     };
-    let optional = resolved.snapshot.is_some_and(|snapshot| snapshot.optional);
 
     if installability_skip(state, &resolved.pkg_key, resolved.metadata, resolved.snapshot)? {
         state.result.skipped.insert(reference);
@@ -321,9 +349,10 @@ pub(super) fn walk_dep(
     // `fill_children` after the whole walk is done.
     state.result.graph.insert(
         dir.clone(),
-        graph_node(dep, &reference, &resolved, optional, present, &dir, modules),
+        graph_node(dep, reference.clone(), &resolved, present, dir.clone(), modules.to_path_buf()),
     );
     record_package_location(state, &resolved.pkg_key, &dir);
+    record_served_variants(state, &dep.0, &dir);
 
     record_injected_location(&mut state.result, &resolved, &reference, &dir);
 
@@ -355,10 +384,11 @@ fn record_injected_location(
             .push(dir.to_path_buf());
     }
 }
-/// Mutable directory dependencies need a fresh copy. Other packages must match both the previous
-/// recorded location and the on-disk manifest version, and retain their resolution. A patched
-/// package is no exception: `reference` carries its `patch_hash`, so a changed patch is recorded
-/// under another key.
+/// Mutable directory dependencies need a fresh copy unless a selected rebuild
+/// leaves them out. Other packages must match both the previous recorded
+/// location and the on-disk manifest version, and retain their resolution. A
+/// patched package is no exception: `reference` carries its `patch_hash`, so a
+/// changed patch is recorded under another key.
 pub(super) fn package_is_reusable(
     state: &WalkState<'_>,
     resolved: &ResolvedReference<'_>,
@@ -367,11 +397,13 @@ pub(super) fn package_is_reusable(
     modules: &Path,
     dir: &Path,
 ) -> bool {
-    let expected_version = resolved.metadata.version
-        .clone()
-        .unwrap_or_else(|| resolved.pkg_key.suffix.version().to_string());
+    let is_directory = matches!(resolved.metadata.resolution, LockfileResolution::Directory(_));
+    let reuse_directory = is_directory
+        && state.opts.rebuild.is_some_and(|rebuild| {
+            !rebuild.selection.selects_snapshot(&resolved.pkg_key)
+        });
     !state.opts.force
-        && !matches!(resolved.metadata.resolution, LockfileResolution::Directory(_))
+        && (!is_directory || reuse_directory)
         && state.opts.current_hoisted_locations.is_some_and(|locations| {
             locations
                 .get(reference)
@@ -381,12 +413,12 @@ pub(super) fn package_is_reusable(
                 })
         })
         && !resolution_changed_at(state.prev_graph, dir, &resolved.metadata.resolution)
-        && package_present_at(modules, dir, &expected_version)
+        && package_present_at(modules, dir, resolved, state.opts.rebuild)
 }
 /// Workspace-kind hoister children are non-root workspace importers.
 /// Recurse into their (post-hoist, often-empty) dependencies under
 /// the importer's modules directory to capture any deps the
-/// hoister couldn't move up — those become nested entries in the
+/// hoister couldn't move up; those become nested entries in the
 /// per-importer hierarchy. The workspace node itself is *not* added to
 /// the graph or to the parent's hierarchy: it has no package contents
 /// to import. Per-importer `direct_dependencies_by_importer_id` is
@@ -428,8 +460,8 @@ pub(super) fn walk_workspace_importer(
 /// for a link / external placeholder the wrapper strips, which the
 /// walker skips.
 pub(super) struct ResolvedReference<'l> {
-    pkg_key: PackageKey,
-    metadata: &'l pnpm_lockfile::PackageMetadata,
+    pub(super) pkg_key: PackageKey,
+    pub(super) metadata: &'l pnpm_lockfile::PackageMetadata,
     snapshot: Option<&'l pnpm_lockfile::SnapshotEntry>,
 }
 pub(super) fn resolve_reference<'l>(
@@ -460,16 +492,15 @@ pub(super) fn resolve_reference<'l>(
 }
 pub(super) fn graph_node(
     dep: &RcByPtr<HoisterResult>,
-    reference: &str,
+    reference: String,
     resolved: &ResolvedReference<'_>,
-    optional: bool,
     present: bool,
-    dir: &Path,
-    modules: &Path,
+    dir: PathBuf,
+    modules: PathBuf,
 ) -> DependenciesGraphNode {
     DependenciesGraphNode {
         package: crate::HoistedPackageMetadata {
-            dep_path: DepPath::from(reference.to_string()),
+            dep_path: DepPath::from(reference),
             pkg_id_with_patch_hash: PkgIdWithPatchHash::from(
                 get_pkg_id_with_patch_hash(&resolved.pkg_key.to_string()).to_string(),
             ),
@@ -483,9 +514,9 @@ pub(super) fn graph_node(
         alias: Some(dep.0.name.clone()),
         // `pkgIdWithPatchHash` strips peer-graph hashes but keeps
         // `(patch_hash=...)`.
-        dir: dir.to_path_buf(),
-        modules: modules.to_path_buf(),
-        optional,
+        dir,
+        modules,
+        optional: resolved.snapshot.is_some_and(|snapshot| snapshot.optional),
         optional_dependencies: resolved.snapshot
             .and_then(|snap| snap.optional_dependencies.as_ref())
             .map(|map| {
@@ -515,7 +546,7 @@ pub(super) fn compute_children(
         .flatten()
         .chain(snapshot.optional_dependencies.iter().flatten());
     for (alias_name, dep_ref) in dep_iter {
-        // `link:` deps return `None` here — they live outside the
+        // `link:` deps return `None` here; they live outside the
         // virtual store and don't show up in `pkg_locations`.
         let Some(child_key) = dep_ref.resolve(alias_name) else {
             continue;
@@ -525,6 +556,18 @@ pub(super) fn compute_children(
         }
     }
     children
+}
+
+/// The hoister lists the snapshot keys a directory serves, its own first.
+/// The rest are peer variants it deduplicated into this copy, so an edge
+/// declared against one of them resolves here.
+fn record_served_variants(state: &mut WalkState<'_>, node: &HoisterResult, dir: &Path) {
+    let references = node.references.borrow();
+    for reference in references.iter().skip(1) {
+        if let Ok(pkg_key) = reference.parse::<PackageKey>() {
+            state.package_locations.record_served(pkg_key, dir.to_path_buf());
+        }
+    }
 }
 
 fn record_package_location(state: &mut WalkState<'_>, pkg_key: &PackageKey, dir: &Path) {

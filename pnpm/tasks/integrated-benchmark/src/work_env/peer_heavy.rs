@@ -2,27 +2,43 @@
 //! [`PEER_HEAVY_DEPTH`] layers of [`PEER_HEAVY_WIDTH`] packages, each
 //! depending on the whole next layer and peering on the provider.
 //!
-//! The shared mock gets them committed into its metadata database. A
+//! The shared mock gets them committed into its database. A
 //! revision's own mock gets them published over HTTP by that revision's
 //! `pnpr`, so a revision with another metadata schema serves them too. Both
 //! carry the same archives, so every target resolves the same lockfile.
 
 use super::{
-    PEER_HEAVY_DEPTH, PEER_HEAVY_PROVIDER, PEER_HEAVY_VERSION, PEER_HEAVY_WIDTH, WorkEnv,
-    fixtures::peer_heavy_package_name, mint_pnpr_token, serves_npm_under_base_path,
+    PEER_HEAVY_DEPTH,
+    PEER_HEAVY_PROVIDER,
+    PEER_HEAVY_VERSION,
+    PEER_HEAVY_WIDTH,
+    WorkEnv,
+    fixtures::peer_heavy_package_name,
+    mint_pnpr_token,
+    serves_npm_under_base_path,
 };
 use crate::cli_args::BenchmarkScenario;
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use flate2::{Compression, write::GzEncoder};
-use serde_json::{Map, Value, json};
-use std::path::Path;
+use base64::{
+    Engine as _,
+    engine::general_purpose::STANDARD as BASE64,
+};
+use flate2::{
+    Compression,
+    write::GzEncoder,
+};
+use serde_json::{
+    Map,
+    Value,
+    json,
+};
+use std::path::PathBuf;
 
 const PUBLISHED_AT: &str = "2020-01-01T00:00:00.000Z";
 
-/// Commit the peer-heavy packages to the registry metadata database at
+/// Commit the peer-heavy packages to the registry's database at
 /// `database`. Their archives are never fetched, so none is written; their
 /// integrity is the one a publish over HTTP stores.
-pub(crate) fn seed_peer_heavy_registry(database: &Path) {
+pub(crate) fn seed_peer_heavy_registry(database: PathBuf) {
     let packuments = peer_heavy_packages()
         .into_iter()
         .map(|(name, manifest)| {
@@ -35,9 +51,8 @@ pub(crate) fn seed_peer_heavy_registry(database: &Path) {
 
 /// Publish the peer-heavy packages to the npm registry at `registry` as the
 /// caller `token` signs in, each with its archive.
-pub(super) fn publish_peer_heavy(registry: &str, token: &str) {
+pub(super) fn publish_peer_heavy(registry: &str, token: String) {
     let registry = registry.trim_end_matches('/').to_string();
-    let token = token.to_string();
     let published = std::thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -177,7 +192,7 @@ fn archive_file(name: &str) -> String {
 }
 
 /// Publish the peer-heavy packages through the revision mock on
-/// `mock_port`, so its own `pnpr` stores them in its own metadata database.
+/// `mock_port`, so its own `pnpr` stores them in its own database.
 fn publish_peer_heavy_to(mock_port: u16) {
     let origin = format!("http://127.0.0.1:{mock_port}");
     let registry = if serves_npm_under_base_path(mock_port) {
@@ -186,7 +201,7 @@ fn publish_peer_heavy_to(mock_port: u16) {
         format!("{origin}/")
     };
     eprintln!("Publishing the peer-heavy packages to the revision mock at {registry}...");
-    publish_peer_heavy(&registry, &mint_pnpr_token(mock_port));
+    publish_peer_heavy(&registry, mint_pnpr_token(mock_port));
 }
 
 impl WorkEnv {

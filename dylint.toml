@@ -8,7 +8,7 @@
 # or via the `just dylint` recipe.
 [workspace.metadata.dylint]
 libraries = [
-    { git = "https://github.com/KSXGitHub/perfectionist", rev = "fba7de2e475558969909e6ffaceb9b626a813b6b" },
+    { git = "https://github.com/KSXGitHub/perfectionist", rev = "d813e990c0ff0b82e6c3bd3343d7300b91277670" },
 ]
 
 # Project-local DSL / test macros that perfectionist's exactly-once
@@ -42,7 +42,6 @@ ignore = [
 
 [perfectionist]
 enable = ["unordered_derives", "core_instead_of_std", "overly_long_method_chain"]
-disable = ["needless_borrowed_parameters"]
 
 # Code spans read fine in `--help` and stay useful as `cargo doc` docs, so
 # keep them; links and HTML remain forbidden and are cleaned from help text.
@@ -67,11 +66,9 @@ inline_style = "external_only"
 ["perfectionist::bare_issue_reference"]
 include_plain_comments = true
 
-# Narrowed to names that resolve in the documenting item's own module,
-# multi-word only. Widening tracked in
-# <https://github.com/pnpm/pnpm/issues/12716>.
 ["perfectionist::bare_identifier_reference"]
-reference_scope = "own_module"
+# Keep clap-derived doc comments as code spans; intra-doc links leak into `--help`.
+reference_scope = "module_tree"
 min_words = 2
 
 # Scan comments only: forge URLs in string literals are test data, not

@@ -1,4 +1,7 @@
-use super::{parse, sync};
+use super::{
+    parse,
+    sync,
+};
 use serde_json::json;
 
 #[test]
@@ -124,6 +127,26 @@ fn fills_empty_documents_without_discarding_markers_or_comments() {
         ("%YAML 1.2\n---\n", "%YAML 1.2\n---\nname: fixture\n"),
     ] {
         assert_eq!(sync(source, &json!({"name":"fixture"})).unwrap(), expected);
+    }
+}
+
+#[test]
+fn keeps_a_leading_byte_order_mark() {
+    for (source, target, expected) in [
+        (
+            "\u{feff}name: fixture\n",
+            json!({"name":"fixture","version":"1.0.0"}),
+            "\u{feff}name: fixture\nversion: 1.0.0\n",
+        ),
+        (
+            "\u{feff}name: fixture\nversion: 1.0.0\n",
+            json!({"version":"1.0.0"}),
+            "\u{feff}version: 1.0.0\n",
+        ),
+        ("\u{feff}# project\n", json!({"name":"fixture"}), "\u{feff}# project\nname: fixture\n"),
+        ("\u{feff}", json!({"name":"fixture"}), "\u{feff}name: fixture\n"),
+    ] {
+        assert_eq!(sync(source, &target).unwrap(), expected);
     }
 }
 

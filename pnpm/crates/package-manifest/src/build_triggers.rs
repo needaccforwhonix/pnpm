@@ -1,6 +1,15 @@
-use crate::{is_truthy, parse_manifest, safe_read_package_json_from_dir};
+use crate::{
+    PROJECT_MANIFEST_BASENAMES,
+    is_truthy,
+    parse_project_manifest,
+    safe_read_project_manifest_from_dir,
+};
 use serde_json::Value;
-use std::{collections::HashMap, fs, path::Path};
+use std::{
+    collections::HashMap,
+    fs,
+    path::Path,
+};
 
 /// The file a package ships to have `node-gyp` build it.
 pub const BINDING_GYP: &str = "binding.gyp";
@@ -80,7 +89,7 @@ pub fn manifest_opts_out_of_gyp_build(manifest: &Value) -> bool {
 /// The build triggers an extracted package carries on disk: its files, and the
 /// manifest that can cancel the [`BINDING_GYP`] one.
 ///
-/// A manifest that cannot be read leaves both of its fields unset — pacquet
+/// A manifest that cannot be read leaves both of its fields unset, pacquet
 /// cannot meaningfully build a package whose extracted content cannot be
 /// inspected, and a `binding.gyp` no manifest speaks for is build work, as it is
 /// under npm.
@@ -92,7 +101,7 @@ pub fn pkg_build_triggers(pkg_root: &Path) -> BuildTriggers {
         hooks: pkg_root.join(".hooks").is_dir(),
         gyp_build_opted_out: false,
     };
-    if let Ok(Some(manifest)) = safe_read_package_json_from_dir(pkg_root) {
+    if let Ok(Some(manifest)) = safe_read_project_manifest_from_dir(pkg_root) {
         triggers.read_manifest(&manifest);
     }
     triggers
@@ -130,8 +139,8 @@ pub fn manifest_requires_build(manifest: &Value) -> bool {
 /// Which build triggers a store-index file key implies.
 ///
 /// The two are reported separately so a caller that reads the manifest after
-/// the files — every tarball extraction does, since the archive decides the
-/// order — can still apply the `gypfile` opt-out.
+/// the files (every tarball extraction does, since the archive decides the
+/// order) can still apply the `gypfile` opt-out.
 #[must_use]
 fn file_path_build_triggers(filename: &str) -> BuildTriggers {
     BuildTriggers {
@@ -159,25 +168,29 @@ where
 
 /// Whether a package's own files ask for a build: a `binding.gyp` (unless
 /// opted out with `gypfile: false`) or `.hooks/` entry, or an install
-/// script in its `package.json`.
+/// script in its manifest.
 #[must_use]
 pub fn requires_build_from_cas_paths<CasPath: AsRef<Path>>(
     cas_paths: &HashMap<String, CasPath>,
 ) -> bool {
     requires_build_from_files(
-        read_package_json_from_cas_paths(cas_paths).as_ref(),
+        read_project_manifest_from_cas_paths(cas_paths).as_ref(),
         cas_paths.keys(),
     )
 }
 
-/// The package's `package.json`, read from the store file `cas_paths` maps it
-/// to. `None` when the package has none, or it cannot be read or parsed.
+/// The package's manifest in the first format `cas_paths` holds, in
+/// [`PROJECT_MANIFEST_BASENAMES`] order. `None` when the package has none, or
+/// it cannot be read or parsed.
 #[must_use]
-pub fn read_package_json_from_cas_paths<CasPath: AsRef<Path>>(
+pub fn read_project_manifest_from_cas_paths<CasPath: AsRef<Path>>(
     cas_paths: &HashMap<String, CasPath>,
 ) -> Option<Value> {
-    let contents = fs::read_to_string(cas_paths.get("package.json")?).ok()?;
-    parse_manifest(&contents).ok()
+    let (basename, path) = PROJECT_MANIFEST_BASENAMES
+        .iter()
+        .find_map(|basename| Some((basename, cas_paths.get(*basename)?)))?;
+    let contents = fs::read_to_string(path).ok()?;
+    parse_project_manifest(Path::new(basename), &contents).ok()
 }
 
 /// Whether a package with this manifest and these files needs a build pass.
@@ -231,3 +244,6 @@ where
 {
     files_build_triggers(filenames).requires_build()
 }
+
+#[cfg(test)]
+mod tests;

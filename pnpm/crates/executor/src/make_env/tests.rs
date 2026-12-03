@@ -1,11 +1,31 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test setup starts processes the executor does not run"
+)]
 use super::{
-    DEV_PREINSTALL_ALREADY_RAN_ENV, EnvOptions, ROOT_PREINSTALL_ALREADY_RAN_ENV,
-    VERIFY_DEPS_BEFORE_RUN_ENV, build_env, build_env_for_platform, escape_newlines,
-    is_delegation_marker, is_stamping_key, path_value, sanitize_env_key, stamp_package,
+    DEV_PREINSTALL_ALREADY_RAN_ENV,
+    EnvOptions,
+    ROOT_PREINSTALL_ALREADY_RAN_ENV,
+    VERIFY_DEPS_BEFORE_RUN_ENV,
+    build_env,
+    build_env_for_platform,
+    configured_env_value_for_platform,
+    escape_newlines,
+    is_delegation_marker,
+    is_script_reserved_env_name_for_platform,
+    is_stamping_key,
+    path_value,
+    sanitize_env_key,
+    stamp_package,
 };
+#[cfg(not(windows))]
+use command_extra::CommandExtra;
 use pretty_assertions::assert_eq;
 use serde_json::json;
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    path::Path,
+};
 
 fn empty_extra() -> HashMap<String, String> {
     HashMap::new()
@@ -94,7 +114,7 @@ fn make_env_preserves_user_config_and_strips_auth_and_package_leakage() {
     assert_eq!(
         built.env.get("PNPM_HOME").map(String::as_str),
         Some("/opt/pnpm"),
-        "pnpm_* (incl. PNPM_HOME) keys are NOT in upstream's strip filter — they must pass through",
+        "pnpm_* (incl. PNPM_HOME) keys are NOT in upstream's strip filter; they must pass through",
     );
     assert_eq!(
         built.env.get("HOME").map(String::as_str),
@@ -152,7 +172,7 @@ fn make_env_stamps_lifecycle_specific_keys() {
 
     // Compute expected paths through the same `join` so the
     // assertions are correct on Windows (`\\` separator) as well as
-    // POSIX. Path-separator handling itself is `std`'s job — these
+    // POSIX. Path-separator handling itself is `std`'s job; these
     // tests verify build_env's mapping, not separator policy.
     let expected_package_json = pkg_root
         .join("package.json")
@@ -363,7 +383,7 @@ fn stamp_package_recurses_into_kept_buckets() {
     assert_eq!(
         env.get("npm_package_config_deep_nested").map(String::as_str),
         Some("value"),
-        "recursion must keep going beneath config/* — only the top-level filter restricts",
+        "recursion must keep going beneath config/*, only the top-level filter restricts",
     );
     assert_eq!(env.get("npm_package_engines_node").map(String::as_str), Some(">=18"));
     assert_eq!(env.get("npm_package_bin_foo").map(String::as_str), Some("./bin/foo.js"));
@@ -462,12 +482,12 @@ fn a_differently_cased_delegation_marker_is_dropped_on_windows() {
 fn is_stamping_key_handles_non_ascii_keys_without_panicking() {
     // 1 ASCII byte + 4-byte UTF-8 codepoint = 5 bytes; byte 4 is
     // mid-char. Comparison must be byte-safe.
-    assert!(!is_stamping_key("x\u{10000}", true));
-    assert!(!is_stamping_key("x\u{10000}", false));
+    assert!(!is_stamping_key("x𐀀", true));
+    assert!(!is_stamping_key("x𐀀", false));
     // 2-byte codepoint repeated: byte 4 IS a char boundary, but
     // the leading bytes are not ASCII so the comparison must
     // still return false.
-    assert!(!is_stamping_key("\u{0419}\u{0419}", true));
+    assert!(!is_stamping_key("ЙЙ", true));
     // 1-character ASCII (< 4 bytes): byte slice short-circuits.
     assert!(!is_stamping_key("abc", true));
     assert!(!is_stamping_key("", true));
@@ -512,7 +532,11 @@ fn escape_newlines_json_encodes_multi_line_only() {
 #[cfg(unix)]
 #[test]
 fn package_manager_environment_preserves_native_node_paths() {
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, process::Command};
+    use std::{
+        ffi::OsStr,
+        os::unix::ffi::OsStrExt,
+        process::Command,
+    };
 
     let node = b"/node-\xff/node";
     let env = super::package_manager_env(
@@ -522,8 +546,8 @@ fn package_manager_environment_preserves_native_node_paths() {
         None,
     );
     let output = Command::new("/bin/sh")
-        .args(["-c", r#"printf '%s\n' "$NODE" "$npm_node_execpath""#])
-        .envs(env)
+        .with_args(["-c", r#"printf '%s\n' "$NODE" "$npm_node_execpath""#])
+        .with_envs(env)
         .output()
         .expect("spawn shell");
     assert!(output.status.success());
@@ -541,4 +565,72 @@ fn path_value_reads_path_in_another_case_only_on_windows() {
 
     let env = HashMap::from([("PATH".to_string(), "/usr/bin".to_string())]);
     assert_eq!(path_value(&env).as_deref(), Some("/usr/bin"));
+}
+
+#[test]
+fn reserved_env_names_are_those_pnpm_sets_for_a_script() {
+    for name in [
+        "NODE",
+        "INIT_CWD",
+        "TMPDIR",
+        "npm_package_name",
+        "npm_lifecycle_event",
+        "npm_node_execpath",
+        "npm_config_user_agent",
+        "npm_config__authToken",
+        "npm_config_//registry.example/:_authToken",
+    ] {
+        assert!(is_script_reserved_env_name_for_platform(name, false), "{name}");
+    }
+    for name in ["PATH", "CC", "npm_config_node_gyp", "npm_config_runtime", "NIX_CC"] {
+        assert!(!is_script_reserved_env_name_for_platform(name, false), "{name}");
+    }
+    assert!(is_script_reserved_env_name_for_platform("TmpDir", true));
+    assert!(!is_script_reserved_env_name_for_platform("TmpDir", false));
+}
+
+#[test]
+fn configured_env_value_prefers_extra_env() {
+    let extra_env = HashMap::from([("CC".to_string(), "clang".to_string())]);
+    let process_env = |name: &str| (name == "CC" || name == "CXX").then(|| "gcc".to_string());
+    assert_eq!(
+        configured_env_value_for_platform(&extra_env, "CC", false, process_env),
+        Some("clang".to_string()),
+    );
+    assert_eq!(
+        configured_env_value_for_platform(&extra_env, "CXX", false, process_env),
+        Some("gcc".to_string()),
+    );
+    assert_eq!(configured_env_value_for_platform(&extra_env, "LD", false, process_env), None);
+}
+
+#[test]
+fn configured_env_value_matches_extra_env_in_any_case_on_windows() {
+    let extra_env = HashMap::from([("Path".to_string(), r"C:\bin".to_string())]);
+    assert_eq!(
+        configured_env_value_for_platform(&extra_env, "PATH", true, |_| None),
+        Some(r"C:\bin".to_string()),
+    );
+    assert_eq!(configured_env_value_for_platform(&extra_env, "PATH", false, |_| None), None);
+}
+
+#[test]
+fn of_two_spellings_the_one_that_sorts_last_wins_on_windows() {
+    let extra_env = HashMap::from([
+        ("CC".to_string(), "upper".to_string()),
+        ("cc".to_string(), "lower".to_string()),
+    ]);
+    assert_eq!(
+        configured_env_value_for_platform(&extra_env, "Cc", true, |_| None),
+        Some("lower".to_string()),
+    );
+    let pkg_root = Path::new("/pkg");
+    let opts = base_opts(pkg_root, pkg_root, &extra_env);
+    let built = build_env_for_platform(&opts, &json!({}), HashMap::new(), true);
+    let values: Vec<_> = built.env
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("cc"))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(values, ["lower"]);
 }

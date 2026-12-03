@@ -6,18 +6,44 @@ use crate::npm::publish_doc;
 
 use axum::{
     Router,
-    body::{Body, to_bytes},
-    http::{Request, StatusCode, header},
+    body::{
+        Body,
+        to_bytes,
+    },
+    http::{
+        Request,
+        StatusCode,
+        header,
+    },
 };
-use pnpr::{Config, MaxUsers, router};
-use pnpr_config::MetadataBackend;
+use pnpr::{
+    Config,
+    MaxUsers,
+    router,
+};
+use pnpr_config::DatabaseBackend;
 use pnpr_fixtures::MockConfigPresets;
-use pnpr_policy::{AccessList, PackageRules, RuleOverride};
-use pnpr_registry::{PackagePattern, Registries, Registry};
+use pnpr_policy::{
+    AccessList,
+    PackageRules,
+    RuleOverride,
+};
+use pnpr_registry::{
+    PackagePattern,
+    Registries,
+    Registry,
+};
 use pnpr_storage::Ecosystem;
-use serde_json::{Value, json};
+use serde_json::{
+    Value,
+    json,
+};
 use std::{
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{
+        Ipv4Addr,
+        SocketAddr,
+        SocketAddrV4,
+    },
     path::Path,
 };
 use tempfile::TempDir;
@@ -26,9 +52,9 @@ use tower::ServiceExt;
 fn sqlite_config(storage: &Path) -> Config {
     let listen = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4873));
     let mut config = Config::static_serve(listen, storage.to_path_buf());
-    config.http.public_url = "http://example.test".to_string();
+    config.http.public_url = Some("http://example.test".to_string());
     config.identity.auth.users.max_users = MaxUsers::Unlimited;
-    config.storage.metadata = MetadataBackend::Sqlite(storage.join("metadata.sqlite"));
+    config.storage.database = DatabaseBackend::Sqlite(storage.join("metadata.sqlite"));
     config
 }
 
@@ -59,7 +85,10 @@ async fn send_with_key(
     if let Some(key) = key {
         request = request.header("idempotency-key", key);
     }
-    let body = body.map_or_else(Body::empty, |body| Body::from(serde_json::to_vec(body).unwrap()));
+    let body = body
+        .map(serde_json::to_vec)
+        .map(Result::unwrap)
+        .map_or_else(Body::empty, Body::from);
     let response = app
         .clone()
         .oneshot(request.body(body).unwrap())
@@ -81,7 +110,7 @@ async fn token(app: &Router) -> String {
 }
 
 async fn token_of(app: &Router, user: &str) -> String {
-    let body = json!({ "name": user, "password": "secret", "type": "user", "roles": [] });
+    let body = json!({ "name": user, "password": "secret123", "type": "user", "roles": [] });
     let path = format!("/-/user/org.couchdb.user:{user}");
     let answer = send(app, "PUT", &path, "-", Some(&body)).await;
     assert_eq!(answer.status, StatusCode::CREATED);
@@ -140,7 +169,7 @@ async fn an_identical_publish_after_unpublish_is_refused() {
             StatusCode::CREATED,
         );
         let path = if whole_package {
-            "/npm/retry-removed/-rev/anything"
+            "/npm/retry-removed"
         } else {
             "/npm/retry-removed/-/retry-removed-1.1.0-beta.0.tgz/-rev/anything"
         };
@@ -176,12 +205,7 @@ async fn a_batch_retry_after_unpublishing_one_member_is_refused() {
     let committed =
         send_with_key(&app, "PUT", "/-/pnpr/v0/publish", &token, Some(&batch), Some("k1")).await;
     assert_eq!(committed.status, StatusCode::CREATED);
-    assert!(
-        send(&app, "DELETE", "/npm/batch-removed/-rev/anything", &token, None)
-            .await
-            .status
-            .is_success(),
-    );
+    assert!(send(&app, "DELETE", "/npm/batch-removed", &token, None).await.status.is_success());
     let retry =
         send_with_key(&app, "PUT", "/-/pnpr/v0/publish", &token, Some(&batch), Some("k1")).await;
     assert_eq!(retry.status, StatusCode::CONFLICT, "{}", retry.text);
@@ -229,8 +253,8 @@ async fn a_retry_needs_current_publish_permission() {
         send_with_key(&app, "PUT", "/-/pnpr/v0/publish", &token, Some(&batch), Some("k1")).await;
     assert_eq!(committed.status, StatusCode::CREATED);
 
-    token_of(&app, "bob").await;
-    only_bob_publishes(&rules, &crate::tokens::account_id(&app, "bob").await.unwrap());
+    let bob = token_of(&app, "bob").await;
+    only_bob_publishes(&rules, &crate::tokens::account_id(&app, "bob", Some(&bob)).await.unwrap());
     let retry = send(&app, "PUT", "/npm/revoked", &token, Some(&doc)).await;
     assert_eq!((retry.status, retry.generation), (StatusCode::FORBIDDEN, None));
     assert_eq!(retry.body.get("publication"), None);
@@ -274,9 +298,11 @@ async fn a_batch_is_one_publication() {
     let publication = send(&app, "GET", "/-/publications/-/v2.0.0", &token, None).await;
     assert_eq!(publication.status, StatusCode::OK);
     assert_eq!(publication.body["id"], 1);
+    assert_eq!(publication.body["namespace"], "");
+    assert!(publication.body.get("org").is_none());
     assert_eq!(
         publication.body["publisher"].as_str(),
-        crate::tokens::account_id(&app, "alice").await.as_deref(),
+        crate::tokens::account_id(&app, "alice", Some(&token)).await.as_deref(),
     );
     let members: Vec<&str> = publication.body["members"]
         .as_array()
@@ -343,7 +369,11 @@ async fn a_member_lookup_hides_a_package_the_caller_cannot_read() {
     });
     let committed = send(&app, "PUT", "/-/pnpr/v0/publish", &bob, Some(&batch)).await;
     assert_eq!(committed.status, StatusCode::CREATED, "{}", committed.text);
-    only_bob_reads(&rules, "@private/*", &crate::tokens::account_id(&app, "bob").await.unwrap());
+    only_bob_reads(
+        &rules,
+        "@private/*",
+        &crate::tokens::account_id(&app, "bob", Some(&bob)).await.unwrap(),
+    );
 
     let hidden =
         send(&app, "GET", "/-/publications/-?member=npm:@private/hidden@1.0.0", &alice, None).await;

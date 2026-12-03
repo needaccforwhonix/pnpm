@@ -3,11 +3,17 @@
 //!
 //! <https://rust-lang.github.io/rustup/overrides.html#the-toolchain-file>
 
-use crate::{Channel, RustToolchainError};
+use crate::{
+    Channel,
+    RustToolchainError,
+};
 use serde::Deserialize;
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::{
+        Path,
+        PathBuf,
+    },
     sync::Arc,
 };
 
@@ -54,6 +60,24 @@ impl ToolchainRequest {
     #[must_use]
     pub fn for_channel(channel: Channel) -> Self {
         Self { channel, profile: Profile::Default, components: Vec::new(), targets: Vec::new() }
+    }
+
+    /// The request for `channel` with the profile, components, and targets
+    /// of the toolchain file that governs `dir`, unless rustup handles that
+    /// file itself. A file that cannot be read is an error.
+    pub fn for_channel_in(channel: Channel, dir: &Path) -> Result<Self, RustToolchainError> {
+        let file = dir
+            .ancestors()
+            .last()
+            .and_then(|root| find_toolchain_file(dir, root));
+        let project = file
+            .map(|file| read_toolchain_file(&file))
+            .transpose()?
+            .and_then(Result::ok);
+        Ok(match project {
+            Some(project) => Self { channel, ..project },
+            None => Self::for_channel(channel),
+        })
     }
 
     /// The request with the standard libraries of `targets` added. A value
@@ -174,7 +198,7 @@ pub(crate) fn parse_toolchain_file(
     let Some(channel_name) = channel else {
         return Ok(Err(Unmanaged::NoChannel));
     };
-    let Some(channel) = Channel::parse(&channel_name) else {
+    let Some(channel) = crate::parse_toolchain_name(&channel_name) else {
         return Ok(Err(Unmanaged::UnknownChannel(channel_name)));
     };
     let profile = match profile.as_deref() {

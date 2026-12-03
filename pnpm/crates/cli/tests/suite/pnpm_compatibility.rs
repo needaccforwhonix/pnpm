@@ -5,14 +5,22 @@ use crate::_utils;
 use assert_cmd::prelude::*;
 use command_extra::CommandExtra;
 use pipe_trait::Pipe;
-use pnpm_testing_utils::{
-    bin::{AddMockedRegistry, CommandTempCwd},
+use pnpm_testing_utils_registry::{
+    bin::{
+        AddMockedRegistry,
+        CommandTempCwd,
+    },
     fs::get_all_files,
     registry::RecordedRequest,
 };
 use pretty_assertions::assert_eq;
 use serde_json::json;
-use std::{collections::BTreeMap, fs, path::Path, process::Command};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::Path,
+    process::Command,
+};
 
 #[test]
 fn store_usable_by_pnpm_offline() {
@@ -85,26 +93,13 @@ fn same_file_structure() {
     });
     fs::write(manifest_path, package_json_content.to_string()).expect("write to package.json");
 
-    // Filter out pnpm-only artifacts whose presence is orthogonal to whether
-    // the two tools agree on the CAFS layout:
-    //   * `v11/projects/<hash>` — pnpm-11-only per-project metadata tracking
-    //     which packages in the store are linked from which project. Sharing
-    //     the store doesn't require it.
-    //   * `v11/index.db-wal` / `v11/index.db-shm` — SQLite WAL sidecars that
-    //     only exist while a connection is open; their presence at comparison
-    //     time depends on whether the checkpoint ran before we measured.
+    // Materialized packages and project registrations are outside the shared CAFS format.
     let normalize = |files: Vec<String>| -> Vec<String> {
         files
             .into_iter()
-            // Per-project metadata that pnpm 11 populates and pacquet doesn't.
-            // Doesn't affect the shared-cafs story.
             .filter(|path| !path.starts_with("v11/projects/"))
-            // Hoisted-symlinks layout introduced in pnpm 11 — pnpm stores
-            // one `node_modules` tree per `<name>/<version>/<hash>/` under
-            // `v11/links/` and links the project's `node_modules/X` into there.
-            // Pacquet still uses the older per-project `.pnpm/` virtual store,
-            // so these paths exist only on the pnpm side.
             .filter(|path| !path.starts_with("v11/links/"))
+            .filter(|path| !path.starts_with("v11/dir-clone-cache/"))
             // SQLite WAL sidecars exist only while a connection holds the
             // journal open. Their presence at compare-time depends on timing.
             .filter(|path| path != "v11/index.db-wal" && path != "v11/index.db-shm")
@@ -138,7 +133,7 @@ fn same_file_structure() {
 // records (pnpm via `Packr({useRecords: true})`, pacquet via
 // `encode_package_files_index`). `StoreIndex::get` decodes both through
 // the shared transcoder, so this test just asserts the two tools'
-// decoded `PackageFilesIndex` shapes match for the same install — not
+// decoded `PackageFilesIndex` shapes match for the same install, not
 // byte-identical rows, because `HashMap` iteration order can differ
 // from msgpackr's, but the post-decode structs compare equal.
 #[test]
@@ -154,7 +149,7 @@ fn same_index_file_contents() {
 
     let modules_dir = workspace.join("node_modules");
     // Cleanup also drops `pnpm-lock.yaml` so pnpm doesn't pick a
-    // different install code path than pacquet on the second leg —
+    // different install code path than pacquet on the second leg;
     // see the matching note in `same_file_structure`.
     let lockfile_path = workspace.join("pnpm-lock.yaml");
     let cleanup = || {
@@ -210,7 +205,7 @@ fn same_index_file_contents() {
 //
 // Why that regression would be silent without this test: pnpm's
 // `Packr({useRecords: true, moreTypes: true}).unpack(...)` decodes
-// every plain msgpack map (at any nesting level) as a JS `Map` —
+// every plain msgpack map (at any nesting level) as a JS `Map`,
 // records are the escape hatch that says "this one's a plain object".
 // A plain-map-encoded row would come back as a top-level `Map`,
 // `pkgIndex.files` (property access) would be `undefined`, and pnpm's
@@ -219,9 +214,9 @@ fn same_index_file_contents() {
 //
 // The flow below reproduces the benchmark's path: pacquet populates
 // the store, `node_modules` is wiped, then pnpm installs against the
-// same store. Leaving the store intact — unlike `same_file_structure`
+// same store. Leaving the store intact (unlike `same_file_structure`
 // and `same_index_file_contents`, which clean it between the pacquet
-// and pnpm halves — is what makes pnpm actually *read* pacquet's
+// and pnpm halves) is what makes pnpm actually *read* pacquet's
 // rows.
 #[test]
 fn pnpm_reads_pacquet_written_rows() {
@@ -266,7 +261,7 @@ fn pnpm_reads_pacquet_written_rows() {
 /// because it appends `STORE_VERSION` (`"v11"`) to the user-configured
 /// `storeDir`.
 /// Pacquet's [`StoreDir::links`](../../../../store-dir/src/store_dir.rs)
-/// puts them at `links/<scope>/<name>/<version>/<hash>/...` — one level
+/// puts them at `links/<scope>/<name>/<version>/<hash>/...`; one level
 /// shallower. Both prefixes pass through unmodified, so when the two
 /// path sets are diffed in `assert_eq!` the prefix divergence shows up
 /// alongside any inner-shape disagreement instead of being silently
@@ -280,7 +275,7 @@ fn gvs_paths_only(files: Vec<String>) -> Vec<String> {
 
 /// Run pnpm-then-pacquet against a shared workspace and compare the
 /// GVS slot trees they each materialize. Pnpm runs first so the
-/// lockfile exists before pacquet starts — pacquet's GVS write path
+/// lockfile exists before pacquet starts, pacquet's GVS write path
 /// is gated on `frozen_lockfile && enable_global_virtual_store` (see
 /// `package-manager/src/install.rs:299` and the
 /// [`VirtualStoreLayout::legacy`](../../../../package-manager/src/virtual_store_layout.rs)
@@ -326,12 +321,8 @@ fn install_then_compare_gvs(
     assert_eq!(&pacquet_gvs_paths, &pnpm_gvs_paths);
 }
 
-/// Pure-JS GVS parity: a package with one transitive dep, no install
-/// scripts. With `allowBuilds` left at the GVS default of `{}` —
-/// it defaults to `{}` whenever `enableGlobalVirtualStore` is on — every
-/// snapshot hashes with `engine = null`, so the GVS slot tree is
-/// engine-agnostic and the comparison is independent of the host
-/// Node.js / OS / arch the test runs on.
+/// A bin-free graph shares its slots across shim formats. Without approved
+/// builds, the graph hashes independently of the host engine.
 #[test]
 fn same_global_virtual_store_layout_pure_js() {
     let CommandTempCwd {
@@ -350,7 +341,7 @@ fn same_global_virtual_store_layout_pure_js() {
         workspace.join("package.json"),
         serde_json::json!({
             "dependencies": {
-                "@pnpm.e2e/hello-world-js-bin-parent": "1.0.0",
+                "@pnpm.e2e/pkg-with-1-dep": "100.0.0",
             },
         })
         .to_string(),
@@ -368,22 +359,10 @@ fn same_global_virtual_store_layout_pure_js() {
     drop((root, mock_instance));
 }
 
-/// Engine-included GVS parity: `pre-and-postinstall-scripts-example`
-/// has install scripts and is explicitly approved via `allowBuilds`,
-/// so it lands in the built-dependency set and its GVS hash
-/// includes the `ENGINE_NAME` string.
-/// Pacquet's
-/// [`calc_graph_node_hash`](../../../../graph-hasher/src/global_virtual_store_path.rs)
-/// must produce the same engine-included digest, or pnpm and pacquet
-/// would split the same approved-build package across two slot
-/// directories.
-///
-/// Scripts run on both sides (neither install uses `--ignore-scripts`) —
-/// if pnpm skipped scripts while pacquet ran them the slot trees would
-/// diverge on the script-generated `generated-by-*.js` files even
-/// though the hash itself agreed.
+/// A bin-free package with an approved build shares its engine-specific slot across versions.
 #[test]
-fn same_global_virtual_store_layout_with_approved_postinstall() {
+#[ignore = "requires PNPM_V11_BUNDLE; run with --run-ignored all in the convergence job"]
+fn same_global_virtual_store_layout_with_approved_install_script() {
     let CommandTempCwd {
         pacquet,
         pnpm,
@@ -395,7 +374,7 @@ fn same_global_virtual_store_layout_with_approved_postinstall() {
 
     enable_gvs_in_workspace_yaml(
         &workspace,
-        "allowBuilds:\n  '@pnpm.e2e/pre-and-postinstall-scripts-example': true\n",
+        "allowBuilds:\n  '@pnpm.e2e/install-script-example': true\n",
     );
 
     eprintln!("Creating package.json...");
@@ -403,21 +382,20 @@ fn same_global_virtual_store_layout_with_approved_postinstall() {
         workspace.join("package.json"),
         serde_json::json!({
             "dependencies": {
-                "@pnpm.e2e/pre-and-postinstall-scripts-example": "1.0.0",
+                "@pnpm.e2e/install-script-example": "1.0.0",
             },
         })
         .to_string(),
     )
     .expect("write package.json");
 
-    install_then_compare_gvs(
-        pnpm,
-        pacquet,
-        &store_dir,
-        &workspace.join("node_modules"),
-        &[], // scripts must run on both sides; see fn doc above
-    );
+    install_then_compare_gvs(pnpm, pacquet, &store_dir, &workspace.join("node_modules"), &[]);
 
+    assert!(
+        workspace
+            .join("node_modules/@pnpm.e2e/install-script-example/generated-by-install.js")
+            .is_file(),
+    );
     drop((root, mock_instance));
 }
 
@@ -425,7 +403,7 @@ fn same_global_virtual_store_layout_with_approved_postinstall() {
 /// `parent-of-pkg-with-1-dep`, and `parent-of-pkg-with-1-dep` itself
 /// depends on `pkg-with-1-dep`. So `pkg-with-1-dep` is reachable
 /// through two paths from the root, and `calc_dep_graph_hash` must
-/// hit its memoization cache on the second visit — if the cache key
+/// hit its memoization cache on the second visit, if the cache key
 /// or the hash payload disagreed between pnpm and pacquet, the
 /// `pkg-with-1-dep` slot would land at one path on pnpm and another
 /// on pacquet. Mirrors the cache-correctness guarantee that the unit
@@ -604,10 +582,11 @@ fn read_normalized_workspace_state(workspace: &Path) -> Option<NormalizedWorkspa
 
 fn differential_snapshot(workspace: &Path, shared_lockfile: bool) -> DifferentialSnapshot {
     let mut resolver = TreeView::new(workspace);
-    let mut tree = BTreeMap::from([(".".to_string(), resolver.project(workspace, true))]);
+    let mut tree =
+        BTreeMap::from([(".".to_string(), resolver.project(workspace, DependencyGroups::All))]);
     for project in DIFFERENTIAL_PROJECTS {
         let dir = workspace.join("packages").join(project);
-        tree.insert(project.to_string(), resolver.project(&dir, true));
+        tree.insert(project.to_string(), resolver.project(&dir, DependencyGroups::All));
     }
     DifferentialSnapshot {
         tree,
@@ -643,9 +622,8 @@ fn wipe_workspace_install_outputs(
 
 fn pnpm_command_in(workspace: &Path) -> Command {
     let bundle = read_v11_bundle_path().expect("PNPM_V11_BUNDLE must be set");
-    let mut cmd = v11_in(&bundle, workspace);
-    cmd.arg("--config.confirm-modules-purge=false");
-    cmd
+
+    v11_in(&bundle, workspace).with_arg("--config.confirm-modules-purge=false")
 }
 
 fn check_differential_row(row: DifferentialRow) {

@@ -1,76 +1,238 @@
 //! Placing and removing the links of agent skills in the agent skill
 //! directories.
 
-use super::AgentSkillsError;
+use super::{
+    AgentSkillsError,
+    SyncAgentSkills,
+    discovery::MAX_SKILL_DIR_DEPTH,
+    gitignore::{
+        check_gitignores_writable,
+        update_gitignores,
+    },
+    targets::STANDARD_AGENT_DIRS,
+};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs, io,
-    path::{Component, Path, PathBuf},
+    collections::{
+        BTreeMap,
+        BTreeSet,
+    },
+    fs,
+    io,
+    path::{
+        Component,
+        Path,
+        PathBuf,
+    },
 };
 
+pub(super) fn reconcile_links(
+    input: &SyncAgentSkills<'_>,
+    desired: &BTreeMap<String, PathBuf>,
+    other_links: &BTreeSet<String>,
+) -> Result<(), AgentSkillsError> {
+    let target_root = input.target_root;
+    let mut to_write = BTreeMap::new();
+    for (entry, target) in desired {
+        if other_links.contains(entry) {
+            let path = target_root.join(entry);
+            if !links_to(&path, target) {
+                return Err(AgentSkillsError::Occupied { path });
+            }
+        } else {
+            to_write.insert(entry.clone(), target.clone());
+        }
+    }
+    ensure_unoccupied(target_root, input.linked, &to_write, input.config.virtual_store_dir())?;
+    let affected = || input.linked.iter().chain(desired.keys());
+    check_gitignores_writable(target_root, affected())?;
+    let keep = desired
+        .keys()
+        .chain(other_links)
+        .cloned()
+        .collect();
+    prune(target_root, input.linked, &keep)?;
+    let created = absent_entries(target_root, &to_write);
+    materialize(target_root, &to_write)
+        .and_then(|()| update_gitignores(target_root, affected(), &keep))
+        .inspect_err(|_| remove_created_links(target_root, &created))
+}
+
+/// The entries of `to_write` that nothing occupies yet.
+fn absent_entries<'entry>(
+    target_root: &Path,
+    to_write: &'entry BTreeMap<String, PathBuf>,
+) -> Vec<&'entry String> {
+    to_write
+        .keys()
+        .filter(|entry| fs::symlink_metadata(target_root.join(entry)).is_err())
+        .collect()
+}
+
+/// `.modules.yaml` records a sync's links only when it succeeds, so a
+/// failed sync removes the links it created, which nothing would prune.
+/// The sync's error is the one reported, so a removal error is dropped.
+fn remove_created_links(target_root: &Path, created: &[&String]) {
+    for entry in created {
+        let _ = remove_link(&target_root.join(entry));
+    }
+}
+
+/// Remove recorded links that no surviving group uses.
+pub fn prune_agent_skill_links(
+    target_root: &Path,
+    linked: &[String],
+    keep: &BTreeSet<String>,
+) -> Result<(), AgentSkillsError> {
+    let linked: Vec<_> = linked
+        .iter()
+        .filter_map(|entry| canonical_recorded_entry(target_root, entry))
+        .collect();
+    let keep = keep
+        .iter()
+        .filter_map(|entry| canonical_recorded_entry(target_root, entry))
+        .collect();
+    prune(target_root, &linked, &keep)?;
+    update_gitignores(target_root, &linked, &keep)
+}
+
 pub(super) fn prune(
-    workspace_root: &Path,
+    target_root: &Path,
     linked: &[String],
     keep: &BTreeSet<String>,
 ) -> Result<(), AgentSkillsError> {
     for entry in linked
         .iter()
         .filter(|entry| !keep.contains(*entry))
-        .filter(|entry| recorded_parent_is_within_workspace(workspace_root, entry))
+        .filter(|entry| recorded_parent_is_within_root(target_root, entry))
     {
-        let path = workspace_root.join(entry);
-        if links_to_a_package_skill(&path) {
+        let path = target_root.join(entry);
+        if links_to_a_package_skill(target_root, &path) {
             remove_link(&path).map_err(|source| AgentSkillsError::Io { path, source })?;
         }
     }
     Ok(())
 }
 
-pub(super) fn recorded_parent_is_within_workspace(workspace_root: &Path, entry: &str) -> bool {
-    if !is_within_workspace(entry) {
+pub(super) fn recorded_parent_is_within_root(target_root: &Path, entry: &str) -> bool {
+    if !is_within_target_root(entry) {
         return false;
     }
     let Some(parent) = Path::new(entry).parent() else { return false };
-    let Ok(root) = dunce::canonicalize(workspace_root) else { return false };
-    let Ok(parent) = dunce::canonicalize(workspace_root.join(parent)) else { return false };
+    let Ok(root) = dunce::canonicalize(target_root) else { return false };
+    let Ok(parent) = dunce::canonicalize(target_root.join(parent)) else { return false };
     pnpm_fs::is_subdir(&root, &parent)
+}
+
+/// Identify a recorded slot by its directory, without following its link.
+pub(super) fn canonical_recorded_entry(root: &Path, entry: &str) -> Option<String> {
+    if !is_within_target_root(entry) {
+        return None;
+    }
+    let path = Path::new(entry);
+    let root = dunce::canonicalize(root).ok()?;
+    let parent = dunce::canonicalize(root.join(path.parent()?)).ok()?;
+    super::recorded_path(&root, &parent.join(path.file_name()?))
 }
 
 /// `.modules.yaml` is not trusted to name only pnpm's entries, so pnpm
 /// touches only a relative entry reached without `..`.
-pub(super) fn is_within_workspace(entry: &str) -> bool {
+pub(super) fn is_within_target_root(entry: &str) -> bool {
     Path::new(entry)
         .components()
         .all(|component| matches!(component, Component::Normal(_)))
 }
 
-/// Whether `path` is a link into the `skills` directory of a package in
-/// `node_modules`, as every link pnpm creates is, even after `node_modules`
+/// Whether `path` is a link into the `skills` directory of an installed or
+/// linked package, as every link pnpm creates is, even after `node_modules`
 /// is removed.
-fn links_to_a_package_skill(path: &Path) -> bool {
-    let Ok(target) = fs::read_link(path) else { return false };
-    let components: Vec<&std::ffi::OsStr> = target
-        .components()
-        .map(Component::as_os_str)
-        .collect();
-    let Some(modules) = components
+fn links_to_a_package_skill(target_root: &Path, path: &Path) -> bool {
+    let Ok(target) = pnpm_fs::read_symlink_dir(path) else { return false };
+    let components: Vec<Component<'_>> = target.components().collect();
+    if components
         .iter()
-        .rposition(|component| *component == "node_modules")
-    else {
-        return false;
-    };
-    let package = &components[modules + 1..];
-    let name_len = if package
-        .first()
-        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"@"))
+        .any(|component| component.as_os_str() == "node_modules")
     {
-        2
-    } else {
-        1
+        return (0..components.len())
+            .rev()
+            .any(|idx| {
+                components[idx].as_os_str() == "node_modules"
+                    && is_modules_package_skill(&components[idx + 1..])
+            });
+    }
+    is_local_package_skill(target_root, path, &target)
+}
+
+fn is_local_package_skill(target_root: &Path, path: &Path, target: &Path) -> bool {
+    let Some(parent) = path.parent() else { return false };
+    let root = canonical_or_lexical(target_root);
+    let link_parent = canonical_or_lexical(parent);
+    let resolved = pnpm_fs::lexical_normalize(&link_parent.join(target));
+    let parts: Vec<Component<'_>> = resolved.components().collect();
+    (0..parts.len()).any(|idx| {
+        parts[idx].as_os_str() == "skills"
+            && is_local_skills_boundary(&root, &link_parent, &parts, idx)
+    })
+}
+
+fn is_local_skills_boundary(
+    root: &Path,
+    link_parent: &Path,
+    parts: &[Component<'_>],
+    skills_idx: usize,
+) -> bool {
+    if !is_valid_skill_subpath(&parts[skills_idx + 1..]) {
+        return false;
+    }
+    let pkg_dir: PathBuf = parts[..skills_idx].iter().collect();
+    if pkg_dir.as_os_str().is_empty() || (pkg_dir != root && pkg_dir.parent().is_none()) {
+        return false;
+    }
+    let skills_dir = pkg_dir.join("skills");
+    skills_dir != link_parent
+        && !STANDARD_AGENT_DIRS
+            .iter()
+            .any(|dir| skills_dir == root.join(dir))
+}
+
+fn canonical_or_lexical(path: &Path) -> PathBuf {
+    dunce::canonicalize(path).unwrap_or_else(|_| pnpm_fs::lexical_normalize(path))
+}
+
+fn is_modules_package_skill(package: &[Component<'_>]) -> bool {
+    let name_len = match package.first() {
+        Some(Component::Normal(first)) if first.as_encoded_bytes().starts_with(b"@") => 2,
+        Some(Component::Normal(_)) => 1,
+        _ => return false,
     };
     package
-        .get(name_len)
-        .is_some_and(|dir| *dir == "skills")
+        .get(..name_len)
+        .is_some_and(|segments| {
+            segments
+                .iter()
+                .copied()
+                .all(is_valid_skill_segment)
+        })
+        && package
+            .get(name_len)
+            .is_some_and(|dir| dir.as_os_str() == "skills")
+        && is_valid_skill_subpath(&package[name_len + 1..])
+}
+
+fn is_valid_skill_subpath(segments: &[Component<'_>]) -> bool {
+    (1..=MAX_SKILL_DIR_DEPTH).contains(&segments.len())
+        && segments
+            .iter()
+            .copied()
+            .all(is_valid_skill_segment)
+}
+
+fn is_valid_skill_segment(component: Component<'_>) -> bool {
+    let Component::Normal(segment) = component else { return false };
+    segment
+        .to_str()
+        .is_some_and(|name| {
+            !name.is_empty() && !name.starts_with('.') && !name.chars().any(char::is_control)
+        })
 }
 
 /// Remove a link or junction without following it. Anything else at the path
@@ -88,13 +250,13 @@ fn remove_link(path: &Path) -> io::Result<()> {
 /// by something pnpm must not replace, so a failed sync leaves the existing
 /// links in place.
 pub(super) fn ensure_unoccupied(
-    workspace_root: &Path,
+    target_root: &Path,
     linked: &[String],
     desired: &BTreeMap<String, PathBuf>,
     virtual_store_dir: &Path,
 ) -> Result<(), AgentSkillsError> {
     for (entry, target) in desired {
-        let path = workspace_root.join(entry);
+        let path = target_root.join(entry);
         if is_occupied(&path, target, linked.contains(entry), virtual_store_dir) {
             return Err(AgentSkillsError::Occupied { path });
         }
@@ -103,11 +265,11 @@ pub(super) fn ensure_unoccupied(
 }
 
 pub(super) fn materialize(
-    workspace_root: &Path,
+    target_root: &Path,
     desired: &BTreeMap<String, PathBuf>,
 ) -> Result<(), AgentSkillsError> {
     for (entry, target) in desired {
-        let path = workspace_root.join(entry);
+        let path = target_root.join(entry);
         create_link(target, &path).map_err(|source| AgentSkillsError::Io { path, source })?;
     }
     Ok(())
@@ -170,7 +332,7 @@ fn skill_path_from_modules_dir(target: &Path) -> Option<&Path> {
         .ok()
 }
 
-fn links_to(path: &Path, target: &Path) -> bool {
+pub(super) fn links_to(path: &Path, target: &Path) -> bool {
     matches!(
         (fs::canonicalize(path), fs::canonicalize(target)),
         (Ok(resolved), Ok(target)) if resolved == target,

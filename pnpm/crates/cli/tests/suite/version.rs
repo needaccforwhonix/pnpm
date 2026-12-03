@@ -1,20 +1,36 @@
 use crate::_utils::{
-    append_workspace_yaml_key, read_v11_bundle_path, set_minimum_release_age, v11_in,
+    append_workspace_yaml_key,
+    read_v11_bundle_path,
+    set_minimum_release_age,
+    v11_in,
     write_fake_bin,
 };
 use command_extra::CommandExtra;
 use pnpm_config::WorkspaceSettings;
 use pnpm_lockfile::EnvLockfile;
-use pnpm_testing_utils::{
-    bin::{AddMockedRegistry, CommandTempCwd},
-    stall_report::{STALL_DEADLINE, output_within},
+use pnpm_testing_utils_registry::{
+    bin::{
+        AddMockedRegistry,
+        CommandTempCwd,
+    },
+    stall_report::{
+        STALL_DEADLINE,
+        output_within,
+    },
 };
 use pretty_assertions::assert_eq;
 use std::{
     collections::BTreeMap,
-    fs, io,
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
+    fs,
+    io,
+    path::{
+        Path,
+        PathBuf,
+    },
+    process::{
+        Command,
+        Stdio,
+    },
 };
 
 #[test]
@@ -78,7 +94,10 @@ fn version_flag_fails_when_stdout_is_full() {
 #[test]
 #[cfg(unix)]
 fn version_flags_do_not_modify_the_project_directory() {
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::{
+        Duration,
+        UNIX_EPOCH,
+    };
 
     for args in [vec!["--version"], vec!["-v"], vec!["--store-dir=", "--version"]] {
         let CommandTempCwd { pacquet, root, workspace, .. } = CommandTempCwd::init();
@@ -89,7 +108,7 @@ fn version_flags_do_not_modify_the_project_directory() {
             .expect("set directory timestamp");
 
         let output = test_command(pacquet, root.path())
-            .args(&args)
+            .with_args(&args)
             .output()
             .expect("run version flag");
         assert!(output.status.success(), "{args:?}: {output:?}");
@@ -116,7 +135,7 @@ fn version_flags_do_not_modify_the_project_directory() {
     for args in [vec!["--version"], vec!["-v"], vec!["--store-dir=", "--version"]] {
         let CommandTempCwd { pacquet, root, workspace, .. } = CommandTempCwd::init();
         let output = test_command(pacquet, root.path())
-            .args(&args)
+            .with_args(&args)
             .output()
             .expect("run version flag");
         assert!(output.status.success(), "{args:?}: {output:?}");
@@ -188,8 +207,8 @@ fn version_flag_switches_to_project_package_manager_version() {
         .expect("write package.json");
 
     let output = test_command(pacquet, root.path())
-        .env("PNPM_CONFIG_REGISTRY", mock_instance.url())
-        .args(["--version"])
+        .with_env("PNPM_CONFIG_REGISTRY", mock_instance.url())
+        .with_args(["--version"])
         .output()
         .expect("run pacquet --version");
     dbg!(&output);
@@ -215,8 +234,8 @@ fn unknown_option_goes_to_the_pinned_pnpm() {
         ["--only-the-pinned-pnpm-knows", "install"],
     ] {
         let output = test_command(pacquet_in(&workspace), root.path())
-            .env("PNPM_CONFIG_REGISTRY", mock_instance.url())
-            .args(args)
+            .with_env("PNPM_CONFIG_REGISTRY", mock_instance.url())
+            .with_args(args)
             .output()
             .expect("run pacquet with an unknown option");
         dbg!(&output);
@@ -251,8 +270,8 @@ fn unknown_option_stays_rejected_for_commands_that_do_not_switch() {
         &["add", "-gE", "is-positive", "--only-the-pinned-pnpm-knows"],
     ] {
         let output = test_command(pacquet_in(&workspace), root.path())
-            .env("PNPM_CONFIG_REGISTRY", mock_instance.url())
-            .args(args)
+            .with_env("PNPM_CONFIG_REGISTRY", mock_instance.url())
+            .with_args(args)
             .output()
             .expect("run pacquet with an unknown option");
         dbg!(&output);
@@ -272,7 +291,7 @@ fn unknown_option_is_rejected_without_a_pin_to_switch_to() {
     fs::write(workspace.join("package.json"), r#"{"name":"project"}"#).expect("write package.json");
 
     let output = test_command(pacquet, root.path())
-        .args(["install", "--only-the-pinned-pnpm-knows"])
+        .with_args(["install", "--only-the-pinned-pnpm-knows"])
         .output()
         .expect("run pacquet install with an unknown option");
     dbg!(&output);
@@ -302,8 +321,8 @@ fn version_flag_switches_to_the_pinned_version_under_the_hoisted_node_linker() {
         .expect("write pnpm-workspace.yaml");
 
     let output = test_command(pacquet, root.path())
-        .env("PNPM_CONFIG_REGISTRY", mock_instance.url())
-        .args(["--version"])
+        .with_env("PNPM_CONFIG_REGISTRY", mock_instance.url())
+        .with_args(["--version"])
         .output()
         .expect("run pacquet --version");
     dbg!(&output);
@@ -337,8 +356,8 @@ fn version_flag_reuses_the_pinned_engine_when_node_version_names_another_major()
     .expect("write pnpm-workspace.yaml");
 
     let output = test_command(pacquet_in(&workspace), root.path())
-        .env("PNPM_CONFIG_REGISTRY", mock_instance.url())
-        .args(["--version"])
+        .with_env("PNPM_CONFIG_REGISTRY", mock_instance.url())
+        .with_args(["--version"])
         .output()
         .expect("run pacquet --version");
     dbg!(&output);
@@ -346,9 +365,9 @@ fn version_flag_reuses_the_pinned_engine_when_node_version_names_another_major()
     assert_eq!(String::from_utf8_lossy(&output.stdout), "9.3.0\n");
 
     let output = test_command(pacquet_in(&workspace), root.path())
-        .env("PNPM_CONFIG_REGISTRY", "http://127.0.0.1:9/")
-        .env("PNPM_CONFIG_FETCH_RETRIES", "0")
-        .args(["--version"])
+        .with_env("PNPM_CONFIG_REGISTRY", "http://127.0.0.1:9/")
+        .with_env("PNPM_CONFIG_FETCH_RETRIES", "0")
+        .with_args(["--version"])
         .output()
         .expect("run pacquet --version against an unreachable registry");
     dbg!(&output);
@@ -378,8 +397,8 @@ fn version_flag_installs_the_pinned_engine_for_the_host_when_supported_architect
     .expect("write pnpm-workspace.yaml");
 
     let output = test_command(pacquet_in(&workspace), root.path())
-        .env("PNPM_CONFIG_REGISTRY", mock_instance.url())
-        .args(["--version"])
+        .with_env("PNPM_CONFIG_REGISTRY", mock_instance.url())
+        .with_args(["--version"])
         .output()
         .expect("run pacquet --version");
     dbg!(&output);
@@ -387,9 +406,9 @@ fn version_flag_installs_the_pinned_engine_for_the_host_when_supported_architect
     assert_eq!(String::from_utf8_lossy(&output.stdout), "9.3.0\n");
 
     let output = test_command(pacquet_in(&workspace), root.path())
-        .env("PNPM_CONFIG_REGISTRY", "http://127.0.0.1:9/")
-        .env("PNPM_CONFIG_FETCH_RETRIES", "0")
-        .args(["--version"])
+        .with_env("PNPM_CONFIG_REGISTRY", "http://127.0.0.1:9/")
+        .with_env("PNPM_CONFIG_FETCH_RETRIES", "0")
+        .with_args(["--version"])
         .output()
         .expect("run pacquet --version against an unreachable registry");
     dbg!(&output);
@@ -400,6 +419,108 @@ fn version_flag_installs_the_pinned_engine_for_the_host_when_supported_architect
     assert_eq!(String::from_utf8_lossy(&output.stdout), "9.3.0\n");
 
     drop((root, mock_instance));
+}
+
+fn assert_pinned_engine_installs_and_reuses_with_workspace_yaml(workspace_yaml: &str) {
+    let CommandTempCwd { root, workspace, npmrc_info, .. } =
+        CommandTempCwd::init().add_mocked_registry();
+    let AddMockedRegistry { mock_instance, .. } = npmrc_info;
+    write_dev_engine_pin(&workspace, "9.3.0");
+    fs::write(workspace.join("pnpm-workspace.yaml"), workspace_yaml)
+        .expect("write pnpm-workspace.yaml");
+
+    let output = test_command(pacquet_in(&workspace), root.path())
+        .with_env("PNPM_CONFIG_REGISTRY", mock_instance.url())
+        .with_args(["--version"])
+        .output()
+        .expect("run pacquet --version");
+    dbg!(&output);
+    assert!(
+        output.status.success(),
+        "the first pacquet --version should install the engine for:\n{workspace_yaml}",
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "9.3.0\n");
+
+    let output = test_command(pacquet_in(&workspace), root.path())
+        .with_env("PNPM_CONFIG_REGISTRY", "http://127.0.0.1:9/")
+        .with_env("PNPM_CONFIG_FETCH_RETRIES", "0")
+        .with_args(["--version"])
+        .output()
+        .expect("run pacquet --version against an unreachable registry");
+    dbg!(&output);
+    assert!(
+        output.status.success(),
+        "the second pacquet --version should reuse the installed engine for:\n{workspace_yaml}",
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "9.3.0\n");
+
+    drop((root, mock_instance));
+}
+
+#[test]
+fn version_flag_reuses_the_pinned_engine_when_side_effects_cache_excludes_all() {
+    assert_pinned_engine_installs_and_reuses_with_workspace_yaml(
+        "sideEffectsCache:\n  exclude:\n    - '*'\n",
+    );
+}
+
+#[test]
+fn version_flag_reuses_the_pinned_engine_when_optional_deps_are_disabled() {
+    assert_pinned_engine_installs_and_reuses_with_workspace_yaml(
+        "optional: false\nignoredOptionalDependencies:\n  - '@pnpm/*'\n",
+    );
+}
+
+#[test]
+fn version_flag_reuses_the_pinned_engine_when_project_disables_modules_dir_symlinks() {
+    assert_pinned_engine_installs_and_reuses_with_workspace_yaml(
+        "virtualStoreOnly: true\nenableModulesDir: false\nsymlink: false\n",
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn version_flag_reuses_the_pinned_engine_when_engine_strict_is_enabled() {
+    let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
+    let registry = start_registry_with_synthetic_pnpm_and_engines(
+        root.path(),
+        "99.0.0",
+        synthetic_99_script().as_bytes(),
+        Some(serde_json::json!({ "node": "<0.0.1" })),
+    );
+    write_dev_engine_pin(&workspace, "99.0.0");
+    fs::write(workspace.join("pnpm-workspace.yaml"), "engineStrict: true\n")
+        .expect("write pnpm-workspace.yaml");
+
+    let output = version_command(root.path(), &workspace, registry.url())
+        .with_env("PNPM_CONFIG_HTTPS_PROXY", "http://127.0.0.1:9/")
+        .with_env("HTTPS_PROXY", "http://127.0.0.1:9/")
+        .with_env("PNPM_CONFIG_NO_PROXY", "127.0.0.1,localhost")
+        .with_env("NO_PROXY", "127.0.0.1,localhost")
+        .with_env("PNPM_CONFIG_FETCH_RETRIES", "0")
+        .output()
+        .expect("run pacquet --version");
+    dbg!(&output);
+    assert!(
+        output.status.success(),
+        "the first pacquet --version should install the engine despite engineStrict",
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "99.0.0\n");
+
+    let output = test_command(pacquet_in(&workspace), root.path())
+        .with_env("PNPM_CONFIG_REGISTRY", "http://127.0.0.1:9/")
+        .with_env("PNPM_CONFIG_FETCH_RETRIES", "0")
+        .with_args(["--version"])
+        .output()
+        .expect("run pacquet --version against an unreachable registry");
+    dbg!(&output);
+    assert!(
+        output.status.success(),
+        "the second pacquet --version should reuse the installed engine despite engineStrict",
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "99.0.0\n");
+
+    drop((root, registry));
 }
 
 /// An install that applied the project's `supportedArchitectures` left the
@@ -416,8 +537,8 @@ fn version_flag_reinstalls_a_pinned_engine_slot_missing_the_host_binary() {
     .expect("write package.json");
     let run = || {
         test_command(pacquet_in(&workspace), root.path())
-            .env("PNPM_CONFIG_REGISTRY", mock_instance.url())
-            .args(["--version"])
+            .with_env("PNPM_CONFIG_REGISTRY", mock_instance.url())
+            .with_args(["--version"])
             .output()
             .expect("run pacquet --version")
     };
@@ -498,13 +619,12 @@ fn child_pnpm_selects_the_version_for_its_own_directory() {
     ",
     )
     .expect("write child version script");
-    let mut command = test_command(pacquet, root.path());
-    command
-        .current_dir(&project_a)
-        .env("PNPM_CONFIG_REGISTRY", mock_instance.url())
-        .args(["exec", "node"])
-        .arg(&version_script)
-        .arg(&project_b);
+    let mut command = test_command(pacquet, root.path())
+        .with_current_dir(&project_a)
+        .with_env("PNPM_CONFIG_REGISTRY", mock_instance.url())
+        .with_args(["exec", "node"])
+        .with_arg(&version_script)
+        .with_arg(&project_b);
     let output = output_within(&mut command, STALL_DEADLINE);
     dbg!(&output);
     assert!(output.status.success(), "child pnpm should succeed");
@@ -513,7 +633,7 @@ fn child_pnpm_selects_the_version_for_its_own_directory() {
     drop((root, mock_instance));
 }
 
-/// `--version` runs the pre-command checks — that is what lets it switch to
+/// `--version` runs the pre-command checks, that is what lets it switch to
 /// the pinned pnpm above. A pin the running pnpm already satisfies has nothing
 /// to switch to, but it is still recorded, so the entry does not depend on
 /// which command the project saw first.
@@ -535,8 +655,8 @@ fn version_flag_records_a_pinned_package_manager_it_does_not_need_to_switch_to()
     .expect("write package.json");
 
     let output = test_command(pacquet, root.path())
-        .env("PNPM_CONFIG_REGISTRY", mock_instance.url())
-        .args(["--version"])
+        .with_env("PNPM_CONFIG_REGISTRY", mock_instance.url())
+        .with_args(["--version"])
         .output()
         .expect("run pacquet --version");
     dbg!(&output);
@@ -611,8 +731,8 @@ fn version_flag_records_the_minimum_release_age_exclude_in_a_project_without_a_w
     fs::remove_file(workspace.join("pnpm-workspace.yaml")).expect("remove pnpm-workspace.yaml");
 
     let output = version_command(root.path(), &workspace, mock_instance.url())
-        .env("PNPM_CONFIG_MINIMUM_RELEASE_AGE", (60 * 24 * 365 * 100).to_string())
-        .env("PNPM_CONFIG_MINIMUM_RELEASE_AGE_STRICT", "false")
+        .with_env("PNPM_CONFIG_MINIMUM_RELEASE_AGE", (60 * 24 * 365 * 100).to_string())
+        .with_env("PNPM_CONFIG_MINIMUM_RELEASE_AGE_STRICT", "false")
         .output()
         .expect("run pacquet --version");
     dbg!(&output);
@@ -626,7 +746,7 @@ fn version_flag_records_the_minimum_release_age_exclude_in_a_project_without_a_w
 #[test]
 fn a_global_command_does_not_record_the_minimum_release_age_exclude_in_the_project() {
     use assert_cmd::cargo::CommandCargoExt as _;
-    use pnpm_testing_utils::command_env::CommandTestExt as _;
+    use pnpm_testing_utils_registry::command_env::CommandTestExt as _;
     let CommandTempCwd { root, workspace, npmrc_info, .. } =
         CommandTempCwd::init().add_mocked_registry();
     let AddMockedRegistry { mock_instance, .. } = npmrc_info;
@@ -648,10 +768,10 @@ fn a_global_command_does_not_record_the_minimum_release_age_exclude_in_the_proje
     )
     .expect("join PATH");
     let output = test_command(command, root.path())
-        .env("PNPM_HOME", &pnpm_home)
-        .env("PNPM_CONFIG_REGISTRY", mock_instance.url())
-        .env("PATH", path)
-        .args(["root", "-g"])
+        .with_env("PNPM_HOME", &pnpm_home)
+        .with_env("PNPM_CONFIG_REGISTRY", mock_instance.url())
+        .with_env("PATH", path)
+        .with_args(["root", "-g"])
         .output()
         .expect("run pacquet root -g");
     assert!(output.status.success(), "pacquet root -g should succeed");
@@ -703,8 +823,8 @@ fn version_flag_reports_a_pin_it_cannot_record() {
     let output = workspace_rejects_writes(&workspace)
         .then(|| {
             test_command(pacquet, root.path())
-                .env("PNPM_CONFIG_REGISTRY", mock_instance.url())
-                .args(["--version"])
+                .with_env("PNPM_CONFIG_REGISTRY", mock_instance.url())
+                .with_args(["--version"])
                 .output()
                 .expect("run pacquet --version")
         });
@@ -738,25 +858,36 @@ fn workspace_rejects_writes(workspace: &Path) -> bool {
     false
 }
 
-/// Only the steps that write are skipped when the version is all that is
-/// wanted.
 #[test]
-fn version_flag_fails_when_the_project_pins_another_package_manager() {
+fn version_flag_succeeds_when_the_project_pins_another_package_manager() {
     let CommandTempCwd { pacquet, root, workspace, .. } = CommandTempCwd::init();
     fs::write(workspace.join("package.json"), r#"{"packageManager":"yarn@4.0.0"}"#)
         .expect("write package.json");
 
     let output = test_command(pacquet, root.path())
-        .arg("--version")
+        .with_arg("--version")
         .output()
         .expect("run pacquet --version");
 
-    dbg!(&output);
-    assert!(!output.status.success(), "a pin naming another package manager must fail");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("This project is configured to use yarn"),
-        "{output:?}",
-    );
+    assert!(output.status.success(), "running --version must succeed: {output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), pnpm_config::PNPM_VERSION);
+
+    drop(root);
+}
+
+#[test]
+fn help_flag_succeeds_when_the_project_pins_another_package_manager() {
+    let CommandTempCwd { pacquet, root, workspace, .. } = CommandTempCwd::init();
+    fs::write(workspace.join("package.json"), r#"{"packageManager":"yarn@4.0.0"}"#)
+        .expect("write package.json");
+
+    let output = test_command(pacquet, root.path())
+        .with_arg("--help")
+        .output()
+        .expect("run pacquet --help");
+
+    assert!(output.status.success(), "running --help must succeed: {output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Usage:"));
 
     drop(root);
 }
@@ -776,8 +907,8 @@ fn switching_runs_the_native_binary_of_the_pinned_pnpm_without_its_shell_shim() 
     write_dev_engine_pin(&workspace, "9.3.0");
     let with_version = || {
         test_command(pacquet_in(&workspace), root.path())
-            .env("PNPM_CONFIG_REGISTRY", registry)
-            .args(["with", "9.3.0", "--version"])
+            .with_env("PNPM_CONFIG_REGISTRY", registry)
+            .with_args(["with", "9.3.0", "--version"])
             .output()
             .expect("run pacquet with 9.3.0 --version")
     };
@@ -816,7 +947,8 @@ fn engine_shim(links: &Path) -> PathBuf {
     let shims: Vec<_> = walkdir::WalkDir::new(links)
         .into_iter()
         .flatten()
-        .filter(|entry| entry.depth() == 5 && entry.file_name() == "bin")
+        .filter(|entry| entry.depth() == 5)
+        .filter(|entry| entry.file_name() == "bin")
         .map(|entry| entry.path().join("pnpm"))
         .collect();
     assert_eq!(
@@ -933,18 +1065,19 @@ fn assert_version_switch_case(
     };
     let mut cmd = test_command(base_cmd, &case_dir);
     if case.registry_from_user_npmrc {
-        cmd.env("PNPM_CONFIG_NPMRC_AUTH_FILE", case_dir.join(".npmrc"));
+        cmd = cmd.with_env("PNPM_CONFIG_NPMRC_AUTH_FILE", case_dir.join(".npmrc"));
     } else {
-        cmd.env("PNPM_CONFIG_REGISTRY", registry_url);
+        cmd = cmd.with_env("PNPM_CONFIG_REGISTRY", registry_url);
     }
-    cmd.env("PNPM_CONFIG_HTTPS_PROXY", "http://127.0.0.1:9/")
-        .env("HTTPS_PROXY", "http://127.0.0.1:9/")
-        .env("PNPM_CONFIG_NO_PROXY", "127.0.0.1,localhost")
-        .env("NO_PROXY", "127.0.0.1,localhost")
-        .env("PNPM_CONFIG_FETCH_RETRIES", "0")
-        .args(case.cli_args);
+    cmd = cmd
+        .with_env("PNPM_CONFIG_HTTPS_PROXY", "http://127.0.0.1:9/")
+        .with_env("HTTPS_PROXY", "http://127.0.0.1:9/")
+        .with_env("PNPM_CONFIG_NO_PROXY", "127.0.0.1,localhost")
+        .with_env("NO_PROXY", "127.0.0.1,localhost")
+        .with_env("PNPM_CONFIG_FETCH_RETRIES", "0")
+        .with_args(case.cli_args);
     if let Some((k, v)) = case.env_extra {
-        cmd.env(k, v);
+        cmd = cmd.with_env(k, v);
     }
     let output = cmd.output().expect("run pnpm version switch");
     let cli_args = case.cli_args;
@@ -1026,7 +1159,7 @@ fn v11_switches_up_to_a_newer_pnpm_across_setting_sources_and_unknown_options() 
 #[ignore = "requires PNPM_V11_BUNDLE; run with --run-ignored all in the convergence job"]
 fn v11_switches_up_to_head_binary_from_local_registry() {
     use assert_cmd::cargo::CommandCargoExt as _;
-    use pnpm_testing_utils::command_env::CommandTestExt as _;
+    use pnpm_testing_utils_registry::command_env::CommandTestExt as _;
     let v11_bundle = read_v11_bundle_path().expect("PNPM_V11_BUNDLE must be set");
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let head_bin_path = Command::cargo_bin("pnpm")
@@ -1081,13 +1214,13 @@ fn v11_switches_up_to_head_binary_from_local_registry() {
             .join(format!("outer-runner-{idx}"));
         fs::create_dir_all(&runner_root).expect("create outer runner root");
         let output = test_command(base_cmd, &runner_root)
-            .env("PNPM_CONFIG_REGISTRY", registry.url())
-            .env("PNPM_CONFIG_HTTPS_PROXY", "http://127.0.0.1:9/")
-            .env("HTTPS_PROXY", "http://127.0.0.1:9/")
-            .env("PNPM_CONFIG_NO_PROXY", "127.0.0.1,localhost")
-            .env("NO_PROXY", "127.0.0.1,localhost")
-            .env("PNPM_CONFIG_FETCH_RETRIES", "0")
-            .arg("--version")
+            .with_env("PNPM_CONFIG_REGISTRY", registry.url())
+            .with_env("PNPM_CONFIG_HTTPS_PROXY", "http://127.0.0.1:9/")
+            .with_env("HTTPS_PROXY", "http://127.0.0.1:9/")
+            .with_env("PNPM_CONFIG_NO_PROXY", "127.0.0.1,localhost")
+            .with_env("NO_PROXY", "127.0.0.1,localhost")
+            .with_env("PNPM_CONFIG_FETCH_RETRIES", "0")
+            .with_arg("--version")
             .output()
             .expect("run outer CLI --version switching to HEAD");
         assert!(
@@ -1111,7 +1244,16 @@ fn start_registry_with_synthetic_pnpm(
     root: &Path,
     version: &str,
     binary_bytes: &[u8],
-) -> pnpm_testing_utils::registry::TestRegistry {
+) -> pnpm_testing_utils_registry::registry::TestRegistry {
+    start_registry_with_synthetic_pnpm_and_engines(root, version, binary_bytes, None)
+}
+
+fn start_registry_with_synthetic_pnpm_and_engines(
+    root: &Path,
+    version: &str,
+    binary_bytes: &[u8],
+    engines: Option<serde_json::Value>,
+) -> pnpm_testing_utils_registry::registry::TestRegistry {
     let platform = pnpm_graph_hasher::host_platform();
     let arch = pnpm_graph_hasher::host_arch();
     let libc = pnpm_graph_hasher::host_libc();
@@ -1130,24 +1272,24 @@ fn start_registry_with_synthetic_pnpm(
     fs::create_dir_all(&pnpm_dir).expect("create synthetic pnpm package dir");
     fs::create_dir_all(&exe_dir).expect("create synthetic @pnpm/exe.<target> package dir");
 
-    fs::write(
-        pnpm_dir.join("package.json"),
-        serde_json::json!({
-            "name": "pnpm",
-            "version": version,
-            "bin": {
-                "pnpm": "pnpm",
-                "pn": "pn",
-                "pnpx": "pnpx",
-                "pnx": "pnx",
-            },
-            "optionalDependencies": {
-                platform_pkg: version,
-            },
-        })
-        .to_string(),
-    )
-    .expect("write synthetic pnpm package.json");
+    let mut pnpm_manifest = serde_json::json!({
+        "name": "pnpm",
+        "version": version,
+        "bin": {
+            "pnpm": "pnpm",
+            "pn": "pn",
+            "pnpx": "pnpx",
+            "pnx": "pnx",
+        },
+        "optionalDependencies": {
+            platform_pkg: version,
+        },
+    });
+    if let Some(engines) = engines {
+        pnpm_manifest["engines"] = engines;
+    }
+    fs::write(pnpm_dir.join("package.json"), pnpm_manifest.to_string())
+        .expect("write synthetic pnpm package.json");
     for bin_name in ["pnpm", "pn", "pnpx", "pnx"] {
         fs::write(pnpm_dir.join(bin_name), "#!/bin/sh\necho placeholder\nexit 1\n")
             .expect("write placeholder bin");
@@ -1175,7 +1317,7 @@ fn start_registry_with_synthetic_pnpm(
 
     let storage_dir = root.join(format!("synthetic-storage-{version}"));
     pnpr_fixtures::build_storage_at(&packages_dir, &storage_dir);
-    pnpm_testing_utils::registry::TestRegistry::start_static_with_storage(&storage_dir)
+    pnpm_testing_utils_registry::registry::TestRegistry::start_static_with_storage(&storage_dir)
 }
 
 fn write_dev_engine_pin(workspace: &Path, version: &str) {
@@ -1194,19 +1336,18 @@ fn version_output(root: &Path, workspace: &Path, registry: &str) -> std::process
 
 fn version_command(root: &Path, workspace: &Path, registry: &str) -> Command {
     use assert_cmd::cargo::CommandCargoExt as _;
-    use pnpm_testing_utils::command_env::CommandTestExt as _;
+    use pnpm_testing_utils_registry::command_env::CommandTestExt as _;
     let command = Command::cargo_bin("pnpm")
         .expect("find the pnpm binary")
         .with_current_dir(workspace)
         .without_ambient_pnpm_config();
-    let mut command = test_command(command, root);
-    command.env("PNPM_CONFIG_REGISTRY", registry).arg("--version");
-    command
+
+    test_command(command, root).with_env("PNPM_CONFIG_REGISTRY", registry).with_arg("--version")
 }
 
 fn pacquet_in(workspace: &Path) -> Command {
     use assert_cmd::cargo::CommandCargoExt as _;
-    use pnpm_testing_utils::command_env::CommandTestExt as _;
+    use pnpm_testing_utils_registry::command_env::CommandTestExt as _;
     Command::cargo_bin("pnpm")
         .expect("find the pnpm binary")
         .with_current_dir(workspace)
@@ -1214,28 +1355,27 @@ fn pacquet_in(workspace: &Path) -> Command {
 }
 
 fn test_command(mut command: Command, root: &Path) -> Command {
-    command.env("PNPM_HOME", root.join("pnpm-home"));
-    command.env("HOME", root);
-    command.env("XDG_CONFIG_HOME", root.join("xdg-config"));
-    command.env_remove("COREPACK_ROOT");
-    command.env_remove("pnpm_config_pm_on_fail");
-    command.env_remove("PNPM_CONFIG_PM_ON_FAIL");
+    command = command
+        .with_env("PNPM_HOME", root.join("pnpm-home"))
+        .with_env("HOME", root)
+        .with_env("XDG_CONFIG_HOME", root.join("xdg-config"))
+        .without_env("COREPACK_ROOT")
+        .without_env("pnpm_config_pm_on_fail")
+        .without_env("PNPM_CONFIG_PM_ON_FAIL");
     command
 }
 
-// ---------------------------------------------------------------------------
-// npm-style `pnpm version <bump|semver>` — ported from the upstream suites
+// npm-style `pnpm version <bump|semver>`, ported from the upstream suites
 // releasing/commands/test/version/index.test.ts and pnpm/test/version.ts.
 // The spawned binary's stdout is a pipe, so reporter styling is plain text.
-// ---------------------------------------------------------------------------
 
 fn pacquet_version(workspace: &Path, args: &[&str]) -> std::process::Output {
     use assert_cmd::cargo::CommandCargoExt as _;
-    let mut command = Command::cargo_bin("pnpm").expect("find the pnpm binary");
-    command
-        .current_dir(workspace)
-        .arg("version")
-        .args(args);
+    let mut command = Command::cargo_bin("pnpm")
+        .expect("find the pnpm binary")
+        .with_current_dir(workspace)
+        .with_arg("version")
+        .with_args(args);
     command.output().expect("run pacquet version")
 }
 
@@ -1268,8 +1408,8 @@ fn init_git(dir: &Path) {
         vec!["config", "tag.gpgSign", "false"],
     ] {
         let status = Command::new("git")
-            .args(&args)
-            .current_dir(dir)
+            .with_args(&args)
+            .with_current_dir(dir)
             .status()
             .expect("run git");
         assert!(status.success(), "git {args:?} should succeed");
@@ -1279,8 +1419,8 @@ fn init_git(dir: &Path) {
 fn git_commit_all(dir: &Path, message: &str) {
     for args in [vec!["add", "."], vec!["commit", "-q", "-m", message, "--no-gpg-sign"]] {
         let status = Command::new("git")
-            .args(&args)
-            .current_dir(dir)
+            .with_args(&args)
+            .with_current_dir(dir)
             .status()
             .expect("run git");
         assert!(status.success(), "git {args:?} should succeed");
@@ -1289,8 +1429,8 @@ fn git_commit_all(dir: &Path, message: &str) {
 
 fn git_stdout(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
-        .args(args)
-        .current_dir(dir)
+        .with_args(args)
+        .with_current_dir(dir)
         .output()
         .expect("run git");
     assert!(output.status.success(), "git {args:?} should succeed");
@@ -1365,6 +1505,18 @@ fn prerelease_bump_uses_the_preid() {
     assert!(output.status.success(), "{}", stderr_of(&output));
     assert_eq!(manifest_version(&workspace), "2.0.1-0");
     drop(root);
+}
+
+#[test]
+fn invalid_preid_leaves_the_version_unchanged() {
+    let CommandTempCwd { workspace, root: _root, .. } = CommandTempCwd::init();
+    write_manifest(&workspace, r#"{"name":"test-pkg","version":"1.0.0"}"#);
+    for id in ["foo/bar", "01", "rc..1", "rc+build"] {
+        let output = pacquet_version(&workspace, &["prerelease", "--preid", id]);
+        assert!(!output.status.success());
+        assert!(stderr_of(&output).contains("ERR_PNPM_VERSION_BUMP_FAILED"));
+        assert_eq!(manifest_version(&workspace), "1.0.0");
+    }
 }
 
 #[test]
@@ -1459,7 +1611,7 @@ fn lifecycle_scripts_run_in_order_around_the_bump() {
             "name": "test-pkg",
             "version": "1.0.0",
             "scripts": {
-                "preversion": log_script,
+                "preversion": format!(r#"{log_script} && node -e "const p = require('./package.json'); p.description = 'from hook'; require('fs').writeFileSync('package.json', JSON.stringify(p))""#),
                 "version": log_script,
                 "postversion": log_script,
             },
@@ -1471,6 +1623,9 @@ fn lifecycle_scripts_run_in_order_around_the_bump() {
 
     assert!(output.status.success(), "{}", stderr_of(&output));
     let log = fs::read_to_string(workspace.join("lifecycle.log")).expect("lifecycle log");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(workspace.join("package.json")).unwrap()).unwrap();
+    assert_eq!(manifest["description"], "from hook");
     assert_eq!(log, "preversion:1.0.0\nversion:1.0.1\npostversion:1.0.1\n");
     drop(root);
 }
@@ -1511,8 +1666,10 @@ fn write_two_package_workspace(workspace: &Path) -> (PathBuf, PathBuf) {
 
 fn pacquet_recursive_version(workspace: &Path, args: &[&str]) -> std::process::Output {
     use assert_cmd::cargo::CommandCargoExt as _;
-    let mut command = Command::cargo_bin("pnpm").expect("find the pnpm binary");
-    command.current_dir(workspace).args(args);
+    let mut command = Command::cargo_bin("pnpm")
+        .expect("find the pnpm binary")
+        .with_current_dir(workspace)
+        .with_args(args);
     command.output().expect("run pacquet -r version")
 }
 
@@ -1583,7 +1740,7 @@ fn dry_run_leaves_every_workspace_manifest_untouched() {
 
 /// The npm-style and change-intents forms share one command: a version
 /// argument selects the npm-style bump even inside a workspace, and without
-/// `--recursive` it touches only the current package — never the workspace
+/// `--recursive` it touches only the current package, never the workspace
 /// members and never the pending change intents.
 #[test]
 fn npm_style_bump_in_a_workspace_without_recursive_bumps_only_the_root() {
@@ -1703,8 +1860,8 @@ fn version_recursive_json_prints_empty_array_when_no_pending_changes() {
         .expect("write pnpm-workspace.yaml");
 
     let output = test_command(pacquet, root.path())
-        .current_dir(&workspace)
-        .args(["version", "-r", "--json"])
+        .with_current_dir(&workspace)
+        .with_args(["version", "-r", "--json"])
         .output()
         .expect("run pacquet version -r --json");
     assert!(output.status.success());
@@ -1723,9 +1880,9 @@ fn version_recursive_json_prints_applied_releases_when_pending_changes() {
         .expect("write change intent");
 
     let output = test_command(pacquet, root.path())
-        .env("PACQUET_ASSUME_VERSIONS_PUBLISHED", "1")
-        .current_dir(&workspace)
-        .args(["version", "-r", "--json", "--no-git-checks"])
+        .with_env("PACQUET_ASSUME_VERSIONS_PUBLISHED", "1")
+        .with_current_dir(&workspace)
+        .with_args(["version", "-r", "--json", "--no-git-checks"])
         .output()
         .expect("run pacquet version -r --json");
     assert!(output.status.success(), "{}", stderr_of(&output));
@@ -1773,7 +1930,7 @@ fn recursive_dry_run_previews_the_plan_without_applying_it() {
         assert_eq!(
             stdout.contains("pkg-b: 2.3.0 → 2.3.1"),
             !args.contains(&"--filter"),
-            "only the filtered plan leaves pkg-b out — pnpm {args:?}: {stdout}",
+            "only the filtered plan leaves pkg-b out, pnpm {args:?}: {stdout}",
         );
         assert_eq!(release_inputs(&workspace), before, "pnpm {args:?} wrote to the workspace");
     }
@@ -1804,8 +1961,8 @@ fn version_bumps_package_yaml_manifest() {
     drop(root);
 }
 
-/// Everything `pnpm version -r` reads and rewrites — the workspace manifests
-/// and the change intents — so a dry run can be held to leaving all of it
+/// Everything `pnpm version -r` reads and rewrites (the workspace manifests
+/// and the change intents) so a dry run can be held to leaving all of it
 /// byte-identical.
 fn release_inputs(workspace: &Path) -> BTreeMap<PathBuf, String> {
     let manifests = ["pkg-a", "pkg-b"]
@@ -1818,7 +1975,8 @@ fn release_inputs(workspace: &Path) -> BTreeMap<PathBuf, String> {
         .into_iter();
     let intents = fs::read_dir(workspace.join(".changeset"))
         .expect("read .changeset")
-        .map(|entry| entry.expect("read a .changeset entry").path());
+        .map(|entry| entry.expect("read a .changeset entry"))
+        .map(|value| value.path());
     manifests
         .chain(intents)
         .map(|path| {
@@ -1834,12 +1992,13 @@ fn release_inputs(workspace: &Path) -> BTreeMap<PathBuf, String> {
 /// tests in `change.rs`.
 fn pacquet_version_assuming_published(workspace: &Path, args: &[&str]) -> std::process::Output {
     use assert_cmd::cargo::CommandCargoExt as _;
-    let mut command = Command::cargo_bin("pnpm").expect("find the pnpm binary");
-    command
-        .current_dir(workspace)
-        .env("PACQUET_ASSUME_VERSIONS_PUBLISHED", "1")
-        .args(args);
+    let mut command = Command::cargo_bin("pnpm")
+        .expect("find the pnpm binary")
+        .with_current_dir(workspace)
+        .with_env("PACQUET_ASSUME_VERSIONS_PUBLISHED", "1")
+        .with_args(args);
     command.output().expect("run pacquet version")
 }
 
 mod git;
+mod release;

@@ -1,6 +1,13 @@
 use super::{
-    AsyncReadExt, AsyncWriteExt, CacheValidators, CanonicalPackageName, CircuitBreaker, Duration,
-    RegistryError, TcpListener, breaking_upstream,
+    AsyncReadExt,
+    AsyncWriteExt,
+    CacheValidators,
+    CanonicalPackageName,
+    CircuitBreaker,
+    Duration,
+    RegistryError,
+    TcpListener,
+    breaking_upstream,
 };
 
 #[tokio::test]
@@ -51,7 +58,7 @@ fn circuit_breaker_opens_after_max_fails_and_resets_on_success() {
 
 #[test]
 fn circuit_breaker_reopens_once_cooldown_elapses() {
-    // A zero cooldown means a tripped breaker is immediately retryable —
+    // A zero cooldown means a tripped breaker is immediately retryable,
     // the half-open probe path.
     let breaker = CircuitBreaker::new(1, Duration::ZERO);
     breaker.record_failure();
@@ -165,7 +172,7 @@ async fn body_timeouts_do_not_open_the_circuit() {
     let mut config = super::UpstreamConfig::with_defaults(url, super::HeaderMap::new());
     config.requests.max_fails = 1;
     config.requests.timeout = Duration::from_millis(100);
-    let upstream = super::Upstream::new("test", &config);
+    let upstream = super::Upstream::new("test".to_owned(), &config);
     let name =
         CanonicalPackageName::parse("example-package", pnpr_package_name::Ecosystem::Npm).unwrap();
     for _ in 0..2 {
@@ -175,7 +182,9 @@ async fn body_timeouts_do_not_open_the_circuit() {
         );
         assert!(upstream.ensure_available().is_ok());
         let result = upstream.fetch_document("document", None, 2048).await;
-        assert!(matches!(result, Err(RegistryError::UpstreamResponse { .. })));
+        assert!(
+            matches!(result, Err(RegistryError::Upstream { source, .. }) if source.is_timeout()),
+        );
         assert!(upstream.ensure_available().is_ok());
         let result = upstream.fetch_search("text=example").await;
         assert!(matches!(result, Err(RegistryError::UpstreamResponse { .. })));
@@ -188,4 +197,55 @@ async fn body_timeouts_do_not_open_the_circuit() {
         assert!(upstream.ensure_available().is_ok());
     }
     server.abort();
+}
+
+#[tokio::test]
+async fn document_fetch_recovers_after_the_circuit_cools_down() {
+    let mut server = mockito::Server::new_async().await;
+    let failed = server
+        .mock("GET", "/document")
+        .with_status(500)
+        .expect(1)
+        .create_async()
+        .await;
+    let upstream = breaking_upstream(server.url(), 1);
+    assert!(matches!(
+        upstream.fetch_document("document", None, 1024).await,
+        Err(RegistryError::UpstreamStatus { status: 500, .. }),
+    ));
+    failed.assert_async().await;
+    failed.remove_async().await;
+    let recovered = server
+        .mock("GET", "/document")
+        .with_body("recovered")
+        .expect(2)
+        .create_async()
+        .await;
+    upstream.breaker.lock().last_failure =
+        std::time::Instant::now().checked_sub(upstream.breaker.fail_timeout);
+    for _ in 0..2 {
+        let result = upstream.fetch_document("document", None, 1024).await.unwrap();
+        let super::FetchOutcome::Ok(document) = result else { panic!("expected a document") };
+        assert_eq!(document.bytes, b"recovered");
+    }
+    recovered.assert_async().await;
+}
+
+#[tokio::test]
+async fn unsupported_version_manifest_leaves_the_packument_available() {
+    let mut server = mockito::Server::new_async().await;
+    let probe = server
+        .mock("GET", "/@scope%2Fexample/1.0.0")
+        .with_status(501)
+        .create_async()
+        .await;
+    let upstream = breaking_upstream(server.url(), 1);
+    let name =
+        CanonicalPackageName::parse("@scope/example", pnpr_package_name::Ecosystem::Npm).unwrap();
+    assert!(matches!(
+        upstream.fetch_version_manifest(&name, "1.0.0", 1024).await.unwrap(),
+        super::FetchOutcome::NotFound,
+    ));
+    probe.assert_async().await;
+    assert!(upstream.ensure_available().is_ok());
 }

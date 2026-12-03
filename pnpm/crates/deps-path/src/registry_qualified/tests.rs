@@ -1,5 +1,7 @@
 use super::{
-    is_well_formed_registry_name, parse_registry_qualified_version, shadows_reserved_version_prefix,
+    is_well_formed_registry_name,
+    parse_registry_qualified_version,
+    shadows_reserved_version_prefix,
 };
 use node_semver::Version;
 
@@ -42,6 +44,7 @@ fn an_alias_shadows_a_case_insensitive_prefix_in_any_case() {
     assert!(shadows_reserved_version_prefix("PKG"));
     assert!(shadows_reserved_version_prefix("Pkg"));
     assert!(shadows_reserved_version_prefix("npm"));
+    assert!(shadows_reserved_version_prefix("aqua"));
     // `npm:` is read exactly, so `Npm:lodash` names a registry called `Npm`.
     assert!(!shadows_reserved_version_prefix("Npm"));
     assert!(!shadows_reserved_version_prefix("work"));

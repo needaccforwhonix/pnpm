@@ -1,7 +1,23 @@
 use super::{
-    BASE64, Body, Request, ServiceExt, StatusCode, TempDir, Value, add_user_and_get_token,
-    body_bytes, body_json, json, npm_tgz, npm_tgz_with, publish_doc, put_json, router, sha1_hex,
-    sri_sha512, static_config,
+    BASE64,
+    Body,
+    Request,
+    ServiceExt,
+    StatusCode,
+    TempDir,
+    Value,
+    add_user_and_get_token,
+    body_bytes,
+    body_json,
+    json,
+    npm_tgz,
+    npm_tgz_with,
+    publish_doc,
+    put_json,
+    router,
+    sha1_hex,
+    sri_sha512,
+    static_config,
 };
 use base64::Engine;
 
@@ -9,7 +25,7 @@ use base64::Engine;
 async fn publish_rejects_a_non_semver_version_key_before_storing_anything() {
     let tmp = TempDir::new().unwrap();
     let app = router(static_config(tmp.path().to_path_buf()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
     for (name, invalid_version) in [("mypkg", "banana"), ("mypkg2", "01.0.0")] {
         let mut body = publish_doc(name, "1.0.0", b"tarball-bytes");
         let mut version = body["versions"]
@@ -46,7 +62,7 @@ async fn publish_rejects_a_non_semver_version_key_before_storing_anything() {
 async fn publish_rejects_a_non_semver_manifest_version_before_storing_anything() {
     let tmp = TempDir::new().unwrap();
     let app = router(static_config(tmp.path().to_path_buf()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
     for (name, manifest_version) in [
         ("mypkg", Some(json!("banana"))),
         ("mypkg2", Some(json!("01.0.0"))),
@@ -88,7 +104,7 @@ async fn publish_rejects_a_non_semver_manifest_version_before_storing_anything()
 async fn publish_accepts_a_valid_prerelease_version() {
     let tmp = TempDir::new().unwrap();
     let app = router(static_config(tmp.path().to_path_buf()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
     let body = publish_doc("mypkg", "1.0.0-beta.2", b"tarball-bytes");
 
     let response = app
@@ -121,7 +137,7 @@ async fn republishing_an_existing_version_is_rejected_with_conflict() {
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     let publish = |bytes: &[u8]| {
         let body = serde_json::to_vec(&publish_doc("mypkg", "1.0.0", bytes)).unwrap();
@@ -157,7 +173,7 @@ async fn republish_via_a_smuggled_version_entry_without_an_attachment_is_rejecte
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     // Publish 1.0.0 normally.
     let first = Request::put("/npm/mypkg")
@@ -201,7 +217,7 @@ async fn update_packument_rejects_tampering_with_a_published_version_integrity()
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     let publish = Request::put("/npm/mypkg")
         .header("content-type", "application/json")
@@ -268,7 +284,7 @@ async fn update_packument_rejects_a_non_object_dist_for_a_published_version() {
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     let publish = Request::put("/npm/mypkg")
         .header("content-type", "application/json")
@@ -329,7 +345,7 @@ async fn update_packument_rejects_tampering_with_a_published_version_tarball() {
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     let publish = Request::put("/npm/mypkg")
         .header("content-type", "application/json")
@@ -361,7 +377,7 @@ async fn update_packument_rejects_tampering_with_a_published_version_tarball() {
 
     // Repoint the published version at a different tarball basename. The version
     // keeps its immutable integrity, so this would make clients fetch bytes that
-    // can't match it (or 404) — it must be rejected, not persisted.
+    // can't match it (or 404); it must be rejected, not persisted.
     packument["versions"]["1.0.0"]["dist"]["tarball"] =
         json!("http://example.test/mypkg/-/mypkg-9.9.9.tgz");
     let tamper = Request::put(format!("/npm/mypkg/-rev/{}", packument["_rev"].as_str().unwrap()))
@@ -395,7 +411,7 @@ async fn update_packument_rejects_adding_a_version_via_the_unpublish_put() {
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     let publish = Request::put("/npm/mypkg")
         .header("content-type", "application/json")
@@ -427,7 +443,7 @@ async fn update_packument_rejects_adding_a_version_via_the_unpublish_put() {
 
     // Add a new version whose tarball basename collides with 1.0.0's. A duplicate
     // basename makes expected_tarball_dist fail closed (502), so the addition must
-    // be rejected — even with an otherwise-valid integrity.
+    // be rejected, even with an otherwise-valid integrity.
     packument["versions"]["9.9.9"] = json!({
         "name": "mypkg",
         "version": "9.9.9",
@@ -467,7 +483,7 @@ async fn update_packument_protects_a_published_tarball_with_a_basenameless_url()
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     let publish = Request::put("/npm/mypkg")
         .header("content-type", "application/json")
@@ -487,7 +503,7 @@ async fn update_packument_protects_a_published_tarball_with_a_basenameless_url()
 
     // Serve the stored dist.tarball as a basename-less URL (ends in `/`),
     // which rewrite_tarball_urls serves under the version-derived canonical
-    // name — so the served basename is still well-defined and must stay
+    // name, so the served basename is still well-defined and must stay
     // pinned. A store never rewrites a version it accepted, so the package
     // is moved into a store that holds it that way.
     let mut stored: Value = serde_json::from_slice(
@@ -514,7 +530,7 @@ async fn update_packument_protects_a_published_tarball_with_a_basenameless_url()
         &serde_json::to_vec(&stored).unwrap(),
     );
     let app = router(static_config(moved.path().to_path_buf()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     let get = app
         .clone()
@@ -547,7 +563,7 @@ async fn update_packument_rejects_seeding_a_package_with_no_published_packument(
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     // PUT to the unpublish route with no prior publish would seed an authoritative
     // version that publish can never overwrite, so it must be rejected.
@@ -574,12 +590,12 @@ async fn update_packument_rejects_seeding_a_package_with_no_published_packument(
 async fn metadata_only_republish_cannot_mutate_resolution_metadata() {
     // A metadata-only re-PUT (no attachment, unchanged integrity) is allowed
     // for `deprecated`, but must not be able to rewrite resolution-relevant
-    // fields of an already-hosted version — that would change what clients
+    // fields of an already-hosted version, that would change what clients
     // install without changing the tarball.
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     let manifest = json!({
         "name": "mypkg",
@@ -665,7 +681,7 @@ async fn published_package_survives_wiping_the_proxy_cache() {
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     let bytes = &npm_tgz("durable-pkg", "1.0.0", b"durable-tarball-bytes");
     let body = publish_doc("durable-pkg", "1.0.0", bytes);
@@ -737,7 +753,7 @@ async fn published_package_survives_wiping_the_proxy_cache() {
 async fn publish_rejects_body_name_that_doesnt_match_url() {
     let tmp = TempDir::new().unwrap();
     let app = router(static_config(tmp.path().to_path_buf()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     let body = publish_doc("other-name", "1.0.0", b"x");
     let request = Request::put("/npm/url-name")
@@ -753,7 +769,7 @@ async fn publish_rejects_body_name_that_doesnt_match_url() {
 async fn publish_rejects_tarball_that_doesnt_match_package() {
     let tmp = TempDir::new().unwrap();
     let app = router(static_config(tmp.path().to_path_buf()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     let bytes = b"tarball-bytes";
     let mut body = publish_doc("foo", "1.0.0", bytes);
@@ -779,11 +795,11 @@ async fn publish_rejects_integrity_mismatch_and_leaves_no_artifacts() {
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     let bytes = b"actual-bytes";
     let mut body = publish_doc("bad-pkg", "1.0.0", bytes);
-    // Swap the integrity for one computed over different bytes — the
+    // Swap the integrity for one computed over different bytes, the
     // body keeps the original bytes, so the server's recomputed hash
     // won't match.
     body["versions"]["1.0.0"]["dist"]["integrity"] = json!(sri_sha512(b"different-bytes"));
@@ -818,7 +834,7 @@ async fn publish_rejects_shasum_mismatch() {
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     let bytes = b"shasum-test-bytes";
     let mut body = publish_doc("shasum-pkg", "1.0.0", bytes);
@@ -853,7 +869,7 @@ async fn publish_rejects_missing_integrity_field() {
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     let bytes = b"no-integrity-bytes";
     let mut body = publish_doc("no-int-pkg", "1.0.0", bytes);
@@ -889,7 +905,7 @@ async fn publish_rejects_missing_integrity_field() {
 /// handler is written to iterate N: if the M-th attachment fails
 /// integrity, every already-written tmp file from the earlier
 /// attachments must be cleaned up so a rejected publish leaves no
-/// on-disk artifact. This pins down the `cleanup_tmp_slots` path —
+/// on-disk artifact. This pins down the `cleanup_tmp_slots` path,
 /// without it, a regression that no-op'd the cleanup would leak
 /// `*.tmp.*` files for every successful attachment before the bad
 /// one.
@@ -898,7 +914,7 @@ async fn publish_with_failed_attachment_cleans_up_earlier_tmp_files() {
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     let bytes_v1 = b"valid-first-attachment";
     let bytes_v2 = b"second-attachment";
@@ -966,9 +982,9 @@ async fn dist_tag_set_works_with_url_encoded_scoped_path() {
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
-    // Publish @scope/pkg@1.0.0 (literal slash in the URL — pnpm
+    // Publish @scope/pkg@1.0.0 (literal slash in the URL, pnpm
     // publish uses this form), then set a dist-tag using the
     // npm-client-style `%2F` encoding to verify the decoded path
     // reaches the handler.
@@ -995,7 +1011,7 @@ async fn dist_tag_set_works_with_url_encoded_scoped_path() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
 
-    // Fetch via the encoded form too — both should round-trip cleanly.
+    // Fetch via the encoded form too; both should round-trip cleanly.
     let tags = app
         .oneshot(
             Request::get("/npm/-/package/@scope%2Fpkg/dist-tags")
@@ -1015,7 +1031,7 @@ async fn publish_supports_scoped_packages() {
     let tmp = TempDir::new().unwrap();
     let storage = tmp.path().to_path_buf();
     let app = router(static_config(storage.clone()));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     let bytes = b"scoped-tarball";
     let body = publish_doc("@scope/pkg", "1.0.0", bytes);
@@ -1052,4 +1068,61 @@ async fn publish_supports_scoped_packages() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn unpublish_rejects_invalid_versions() {
+    let tmp = TempDir::new().unwrap();
+    let app = router(static_config(tmp.path().to_path_buf()));
+    let (app, token) = add_user_and_get_token(app, "publisher", "secret123").await;
+    for name in ["widgets", "@example/widgets"] {
+        let archive = npm_tgz(name, "1.0.0", b"module.exports = 1");
+        let mut request = put_json(&format!("/npm/{name}"), publish_doc(name, "1.0.0", &archive));
+        request
+            .headers_mut()
+            .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+        let response = app
+            .clone()
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+    for path in [
+        "/npm/widgets@not-a-version",
+        "/npm/widgets@not-a-version+r1",
+        "/npm/@example/widgets@not-a-version+r1",
+        "/npm/@example/widgets@not-a-version",
+        "/npm/widgets/-/widgets-not-a-version.tgz",
+        "/npm/@example/widgets/-/widgets-not-a-version.tgz",
+        "/npm/widgets@01.0.0/-rev/1",
+        "/npm/@example/widgets@01.0.0/-rev/1",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::delete(path)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        let reason = String::from_utf8(body_bytes(response.into_body()).await).unwrap();
+        assert!(reason.contains("not valid semver"), "{reason}");
+    }
+    for path in ["/npm/widgets@1.0.0+r1", "/npm/@example/widgets@1.0.0+r1"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::delete(path)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
 }

@@ -14,23 +14,54 @@
 //!   another project.
 
 use crate::_utils::{
-    ManifestDeps, WorkspaceFixture, assert_success, copy_sources, read_manifest,
-    read_v11_bundle_path, set_dependency, walk_files, write_manifest_value,
+    ManifestDeps,
+    WorkspaceFixture,
+    assert_success,
+    copy_sources,
+    read_manifest,
+    read_v11_bundle_path,
+    set_dependency,
+    walk_files,
+    write_manifest_value,
 };
 
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
     fs,
-    path::{Path, PathBuf},
+    path::{
+        Path,
+        PathBuf,
+    },
 };
 
-use serde_json::{Value, json};
+use serde_json::{
+    Value,
+    json,
+};
 
 #[derive(Debug, Clone, Copy)]
 struct Layout {
     shared_lockfile: bool,
     injection: Injection,
+    child_spec: ChildSpec,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ChildSpec {
+    None,
+    Link,
+    BarePath,
+}
+
+impl ChildSpec {
+    fn as_str(self) -> Option<&'static str> {
+        match self {
+            ChildSpec::None => None,
+            ChildSpec::Link => Some("link:../child"),
+            ChildSpec::BarePath => Some("../child"),
+        }
+    }
 }
 
 /// How `app` declares its injected dependency on `lib`.
@@ -70,18 +101,25 @@ impl Scenario {
         fixture.write_root_manifest("root", ManifestDeps::default());
         let scenario = Self { fixture, layout, copies: 0 };
         scenario.write_workspace_yaml("^100.0.0");
+        let mut dependencies = json!({
+            "@pnpm.e2e/foo": "100.0.0",
+            "other": "workspace:*",
+            "vendored": r"file:.\vendor",
+        });
+        if let Some(spec) = layout.child_spec.as_str() {
+            dependencies["child"] = json!(spec);
+        }
         scenario.write_manifest(
             "lib",
             json!({
-                "dependencies": {
-                    "@pnpm.e2e/foo": "100.0.0",
-                    "other": "workspace:*",
-                    "vendored": r"file:.\vendor",
-                },
+                "dependencies": dependencies,
                 "peerDependencies": { "@pnpm.e2e/bar": "catalog:" },
             }),
         );
         scenario.write_manifest("other", json!({}));
+        if layout.child_spec.as_str().is_some() {
+            scenario.write_manifest("child", json!({}));
+        }
         let vendor = scenario.workspace().join("packages/lib/vendor");
         fs::create_dir_all(&vendor).expect("create the vendored package dir");
         write_manifest_value(&vendor, &json!({ "name": "vendored", "version": "1.0.0" }));
@@ -221,20 +259,6 @@ impl Scenario {
         assert_success(&output);
     }
 
-    fn assert_install_fails(&self, filter: &[&str], code: &str) {
-        let output = self.fixture.command_at(
-            self.workspace(),
-            ["install", "--no-frozen-lockfile"].iter().chain(filter),
-        );
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            !output.status.success() && (stdout.contains(code) || stderr.contains(code)),
-            "{:?}: expected the install to fail with {code}\nstdout:\n{stdout}\nstderr:\n{stderr}",
-            self.layout,
-        );
-    }
-
     /// Whether `pnpm install --frozen-lockfile` passes from a clean tree.
     /// Any failure other than an outdated lockfile or catalog fails the test.
     fn frozen_install_passes(&mut self, filter: &[&str]) -> bool {
@@ -275,14 +299,17 @@ impl Scenario {
 fn check(layout: Layout, edit: Edit, filter: &[&str]) {
     let mut scenario = Scenario::new(layout);
     scenario.install(&[]);
-    scenario.edit(edit);
-    if matches!(
-        (layout.injection, edit),
-        (Injection::FileSpec | Injection::BarePath, Edit::CatalogFileChild),
-    ) {
-        check_unresolvable_child(&mut scenario, filter);
-        return;
+    if layout.child_spec.as_str().is_some() {
+        let packages = scenario.workspace().join("packages");
+        let injected_lib = fs::canonicalize(packages.join("app/node_modules/lib"))
+            .expect("resolve the injected lib");
+        assert_eq!(
+            fs::canonicalize(injected_lib.join("../child")).expect("resolve the child link"),
+            fs::canonicalize(packages.join("child")).expect("resolve the child project"),
+            "{layout:?}: the injected lib's child link",
+        );
     }
+    scenario.edit(edit);
 
     let after = assert_agreement(&mut scenario, edit, filter);
 
@@ -334,17 +361,6 @@ fn check(layout: Layout, edit: Edit, filter: &[&str]) {
     }
 }
 
-/// The children of a dependency declared by path keep their `catalog:`
-/// specs, which no resolver accepts, so both installs fail.
-fn check_unresolvable_child(scenario: &mut Scenario, filter: &[&str]) {
-    assert!(
-        !scenario.frozen_install_passes(filter),
-        "{:?}, filter {filter:?}: the frozen install passed",
-        scenario.layout,
-    );
-    scenario.assert_install_fails(filter, "ERR_PNPM_SPEC_NOT_SUPPORTED_BY_ANY_RESOLVER");
-}
-
 /// Asserts that `pnpm install --frozen-lockfile` from a clean tree passes
 /// exactly when a non-frozen install of `filter` keeps the lockfiles, and
 /// returns the lockfiles that install wrote.
@@ -377,7 +393,7 @@ macro_rules! matrix {
     ($($module:ident: $layout:expr,)*) => {
         $(
             mod $module {
-                use super::{Edit, Injection, Layout, check};
+                use super::{ChildSpec, Edit, Injection, Layout, check};
 
                 const LAYOUT: Layout = $layout;
 
@@ -418,34 +434,72 @@ matrix! {
     shared_inject_workspace_packages: Layout {
         shared_lockfile: true,
         injection: Injection::InjectWorkspacePackages,
+        child_spec: ChildSpec::Link,
     },
     shared_dependencies_meta: Layout {
         shared_lockfile: true,
         injection: Injection::DependenciesMeta,
+        child_spec: ChildSpec::Link,
     },
     shared_file_spec: Layout {
         shared_lockfile: true,
         injection: Injection::FileSpec,
+        child_spec: ChildSpec::None,
     },
     dedicated_inject_workspace_packages: Layout {
         shared_lockfile: false,
         injection: Injection::InjectWorkspacePackages,
+        child_spec: ChildSpec::Link,
     },
     dedicated_dependencies_meta: Layout {
         shared_lockfile: false,
         injection: Injection::DependenciesMeta,
+        child_spec: ChildSpec::Link,
     },
     dedicated_file_spec: Layout {
         shared_lockfile: false,
         injection: Injection::FileSpec,
+        child_spec: ChildSpec::None,
     },
     shared_bare_path: Layout {
         shared_lockfile: true,
         injection: Injection::BarePath,
+        child_spec: ChildSpec::Link,
     },
     dedicated_bare_path: Layout {
         shared_lockfile: false,
         injection: Injection::BarePath,
+        child_spec: ChildSpec::Link,
+    },
+    shared_inject_workspace_packages_bare_child: Layout {
+        shared_lockfile: true,
+        injection: Injection::InjectWorkspacePackages,
+        child_spec: ChildSpec::BarePath,
+    },
+    shared_dependencies_meta_bare_child: Layout {
+        shared_lockfile: true,
+        injection: Injection::DependenciesMeta,
+        child_spec: ChildSpec::BarePath,
+    },
+    dedicated_inject_workspace_packages_bare_child: Layout {
+        shared_lockfile: false,
+        injection: Injection::InjectWorkspacePackages,
+        child_spec: ChildSpec::BarePath,
+    },
+    dedicated_dependencies_meta_bare_child: Layout {
+        shared_lockfile: false,
+        injection: Injection::DependenciesMeta,
+        child_spec: ChildSpec::BarePath,
+    },
+    shared_bare_path_bare_child: Layout {
+        shared_lockfile: true,
+        injection: Injection::BarePath,
+        child_spec: ChildSpec::BarePath,
+    },
+    dedicated_bare_path_bare_child: Layout {
+        shared_lockfile: false,
+        injection: Injection::BarePath,
+        child_spec: ChildSpec::BarePath,
     },
 }
 
@@ -459,6 +513,7 @@ fn publish_config_directory_with_built_manifest_agrees_across_layouts() {
         let mut scenario = Scenario::new(Layout {
             shared_lockfile,
             injection: Injection::InjectWorkspacePackages,
+            child_spec: ChildSpec::None,
         });
         let lib_dir = scenario.workspace().join("packages/lib");
         let dist_dir = lib_dir.join("dist");
@@ -492,6 +547,7 @@ fn pnpmfile_read_package_hook_agrees_across_layouts() {
         let mut scenario = Scenario::new(Layout {
             shared_lockfile,
             injection: Injection::InjectWorkspacePackages,
+            child_spec: ChildSpec::None,
         });
         fs::write(
             scenario.workspace().join(".pnpmfile.cjs"),
@@ -517,6 +573,7 @@ fn a_workspace_version_that_is_not_semver_agrees_across_layouts() {
         let mut scenario = Scenario::new(Layout {
             shared_lockfile,
             injection: Injection::InjectWorkspacePackages,
+            child_spec: ChildSpec::None,
         });
         let lib_dir = scenario.workspace().join("packages/lib");
         let mut lib_manifest = read_manifest(&lib_dir);
@@ -528,4 +585,106 @@ fn a_workspace_version_that_is_not_semver_agrees_across_layouts() {
         scenario.install(&[]);
         assert!(scenario.frozen_install_passes(&[]), "shared lockfile: {shared_lockfile}");
     }
+}
+
+#[test]
+fn recorded_directory_specs_accept_deduplicated_optional_peer_also_in_dependencies() {
+    let fixture = WorkspaceFixture::new();
+    fixture.append_workspace_yaml("autoInstallPeers: false\nresolvePeersFromWorkspaceRoot: false\ndedupePeerDependents: true\ndedupeInjectedDeps: false\n");
+    let dependency = "@pnpm.e2e/foo";
+    write_manifest_value(
+        &fixture.workspace,
+        &json!({
+            "name": "root",
+            "dependencies": { dependency: "100.0.0", "shared": "workspace:*" },
+            "dependenciesMeta": { "shared": { "injected": true } },
+        }),
+    );
+    let shared = fixture.project("shared", "shared", ManifestDeps::default());
+    write_manifest_value(
+        &shared,
+        &json!({
+            "name": "shared", "version": "1.0.0",
+            "dependencies": { dependency: "100.0.0" },
+            "peerDependencies": { dependency: "^100.0.0" },
+            "peerDependenciesMeta": { dependency: { "optional": true } },
+        }),
+    );
+    let app = fixture.project("app", "app", ManifestDeps::default());
+    write_manifest_value(
+        &app,
+        &json!({
+            "name": "app", "version": "1.0.0",
+            "dependencies": { "shared": "workspace:*" },
+            "dependenciesMeta": { "shared": { "injected": true } },
+        }),
+    );
+    fixture.run(["install", "--lockfile-only"]);
+    let frozen =
+        fixture.command_at(&fixture.workspace, ["install", "--lockfile-only", "--frozen-lockfile"]);
+    assert!(
+        !frozen.status.success(),
+        "the legacy check cannot recover the children owner's peer split",
+    );
+    fixture.append_workspace_yaml("lockfile:\n  format: v13\n");
+    fixture.run(["install", "--lockfile-only", "--no-frozen-lockfile"]);
+    let frozen =
+        fixture.command_at(&fixture.workspace, ["install", "--lockfile-only", "--frozen-lockfile"]);
+    assert_success(&frozen);
+}
+
+#[test]
+fn required_catalog_child_cannot_use_an_excluded_optional_entry() {
+    let fixture = WorkspaceFixture::new();
+    fixture.append_workspace_yaml(
+        "lockfile:\n  format: v13\nautoInstallPeers: false\nresolvePeersFromWorkspaceRoot: false\ndedupePeerDependents: false\ndedupeInjectedDeps: false\ncatalog:\n  '@pnpm.e2e/foo': '100.0.0'\n",
+    );
+    let dependency = "@pnpm.e2e/foo";
+    write_manifest_value(
+        &fixture.workspace,
+        &json!({
+            "name": "root",
+            "dependencies": { "shared": "workspace:*" },
+            "dependenciesMeta": { "shared": { "injected": true } },
+        }),
+    );
+    let shared = fixture.project("shared", "shared", ManifestDeps::default());
+    write_manifest_value(
+        &shared,
+        &json!({
+            "name": "shared", "version": "1.0.0",
+            "dependencies": { dependency: "catalog:" },
+            "peerDependencies": { dependency: "^100.0.0" },
+            "peerDependenciesMeta": { dependency: { "optional": true } },
+        }),
+    );
+    fixture.run(["install", "--lockfile-only", "--no-optional"]);
+    let path = fixture.workspace.join("pnpm-lock.yaml");
+    let text = fs::read_to_string(&path).unwrap();
+    let mut lockfile: Value = serde_saphyr::from_str(&text).unwrap();
+    let package = &mut lockfile["packages"]["shared@file:packages/shared"];
+    let reference = package["dependencies"]
+        .as_object_mut()
+        .unwrap()
+        .remove(dependency)
+        .unwrap();
+    package["optionalDependencies"] = json!({ dependency: reference });
+    fs::write(&path, serde_json::to_string_pretty(&lockfile).unwrap()).unwrap();
+
+    let frozen =
+        fixture.command_at(&fixture.workspace, ["install", "--frozen-lockfile", "--no-optional"]);
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&frozen.stdout),
+        String::from_utf8_lossy(&frozen.stderr),
+    );
+    assert!(!frozen.status.success() && output.contains("ERR_PNPM_OUTDATED_LOCKFILE"), "{output}");
+    fixture.run(["install", "--no-frozen-lockfile", "--no-optional"]);
+    let installed = fs::canonicalize(fixture.workspace.join("node_modules/shared")).unwrap();
+    let child = installed
+        .parent()
+        .unwrap()
+        .join(dependency);
+    assert_eq!(read_manifest(&child)["version"], "100.0.0");
+    fixture.run(["install", "--frozen-lockfile", "--no-optional"]);
 }

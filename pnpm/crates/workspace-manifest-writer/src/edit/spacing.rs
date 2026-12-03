@@ -1,4 +1,11 @@
-use super::{Line, lines, top_level_key_line};
+use std::ops::Range;
+
+use super::{
+    Line,
+    lines,
+    structural_indent,
+    top_level_key_line,
+};
 
 /// Whether the blank lines that end at `line_start` are the tail of a
 /// keep-chomped block scalar rather than a separator. Such a scalar keeps
@@ -8,21 +15,22 @@ use super::{Line, lines, top_level_key_line};
 /// The blanks belong to the scalar when the content above them climbs out to
 /// a keep-chomping header: walking up, each line that is less indented than
 /// everything seen so far either is that header or becomes the new bar to
-/// clear. A top-level line that is not a header ends the search — a scalar's
+/// clear. A top-level line that is not a header ends the search, a scalar's
 /// body is always indented past its own key.
 pub(super) fn blanks_belong_to_kept_scalar(text: &str, line_start: usize) -> bool {
     let all = lines(&text[..line_start]);
     let mut enclosing_indent = usize::MAX;
-    for line in all
+    for (idx, line) in all
         .iter()
+        .enumerate()
         .rev()
-        .filter(|line| !line.content.trim().is_empty())
+        .filter(|(_, line)| !line.content.trim().is_empty())
     {
         let indent = indent_width(line.content);
         if indent >= enclosing_indent {
             continue;
         }
-        if is_kept_chomping_header(line.content) {
+        if is_kept_chomping_header(line.content) && scalar_active_through(&all[idx..], indent) {
             return true;
         }
         if indent == 0 {
@@ -33,15 +41,84 @@ pub(super) fn blanks_belong_to_kept_scalar(text: &str, line_start: usize) -> boo
     false
 }
 
+/// Whether the block scalar opened on `slice[0]` at `header_indent` is still
+/// active after walking every remaining line in `slice`.
+fn scalar_active_through(slice: &[Line<'_>], header_indent: usize) -> bool {
+    let Some(mut active) = ActiveBlockScalar::open(header_indent, slice[0].content) else {
+        return false;
+    };
+    slice[1..]
+        .iter()
+        .all(|line| !matches!(active.classify(line.content), ScalarLine::Ended))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Chomping {
+    Keep,
+    Other,
+}
+
+#[derive(Clone, Copy)]
+struct BlockScalarHeader {
+    explicit_indent: Option<usize>,
+    chomping: Chomping,
+}
+
+pub(super) enum ScalarLine {
+    Owned,
+    BlankUnowned,
+    Ended,
+}
+
+pub(super) struct ActiveBlockScalar {
+    header_indent: usize,
+    body_indent: Option<usize>,
+    chomping: Chomping,
+}
+
+impl ActiveBlockScalar {
+    pub(super) fn open(header_indent: usize, content: &str) -> Option<Self> {
+        let header = parse_block_scalar_header(content)?;
+        let body_indent = header.explicit_indent.map(|offset| header_indent + offset);
+        Some(Self { header_indent, body_indent, chomping: header.chomping })
+    }
+
+    pub(super) fn classify(&mut self, content: &str) -> ScalarLine {
+        let line = content.strip_suffix('\r').unwrap_or(content);
+        let spaces = indent_width(line);
+        if spaces == line.len() {
+            let is_content = self.body_indent.is_some_and(|min| spaces > min);
+            return if is_content || self.chomping == Chomping::Keep {
+                ScalarLine::Owned
+            } else {
+                ScalarLine::BlankUnowned
+            };
+        }
+        if self.body_indent.is_none() && spaces > self.header_indent {
+            self.body_indent = Some(spaces);
+        }
+        match self.body_indent {
+            Some(min) if spaces >= min => ScalarLine::Owned,
+            _ => ScalarLine::Ended,
+        }
+    }
+}
+
 /// Whether `content` declares a block scalar that keeps its trailing line
-/// breaks. Only the value position counts — a `|+` inside an ordinary
+/// breaks. Only the value position counts, a `|+` inside an ordinary
 /// scalar, inside a comment, or inside a quoted key is text.
 fn is_kept_chomping_header(content: &str) -> bool {
+    parse_block_scalar_header(content).is_some_and(|header| header.chomping == Chomping::Keep)
+}
+
+/// Parse a YAML block-scalar header (`|`, `>`, with optional chomping `-`/`+`
+/// and explicit indentation digit `1..=9`) in value position on `content`.
+fn parse_block_scalar_header(content: &str) -> Option<BlockScalarHeader> {
     let mut line = content.trim_start();
     while let Some(item) = line.strip_prefix("- ") {
         line = item.trim_start();
     }
-    opens_kept_chomping_scalar(line) || line_value(line).is_some_and(opens_kept_chomping_scalar)
+    parse_block_scalar_value(line).or_else(|| line_value(line).and_then(parse_block_scalar_value))
 }
 
 /// The value of a `key: value` line, or `None` when the line declares none.
@@ -111,36 +188,45 @@ fn scan_outside_scalar(line: &str, index: usize, char: char) -> Scan<'_> {
     }
 }
 
-/// Whether `value` is a block scalar header carrying a `+`, in either order
-/// relative to an explicit indentation digit (`|+`, `>+2`, `|2+`), with or
-/// without a trailing comment. Any anchor and tag properties in front of the
-/// header (`&notes |+`, `!!str >+`) are skipped.
-fn opens_kept_chomping_scalar(value: &str) -> bool {
-    let mut value = value.trim_start();
+/// Parse a block scalar header (`|` or `>`) with optional chomping (`+`/`-`)
+/// and explicit indentation digit (`1..=9`), in either order, with or without a
+/// trailing `#` comment. Any anchor and tag properties in front of the header
+/// (`&notes |+`, `!!str >+`) are skipped.
+fn parse_block_scalar_value(value: &str) -> Option<BlockScalarHeader> {
+    let mut value = value.trim();
     while value.starts_with(['&', '!']) {
-        let Some((_, rest)) = value.split_once([' ', '\t']) else {
-            return false;
-        };
+        let (_, rest) = value.split_once([' ', '\t'])?;
         value = rest.trim_start();
     }
-    let Some(indicators) = value.strip_prefix(['|', '>']) else {
-        return false;
+    let after_style = value.strip_prefix(['|', '>'])?;
+    let (indicators, trailing) = match after_style.find([' ', '\t']) {
+        Some(pos) => (&after_style[..pos], after_style[pos..].trim_start()),
+        None => (after_style, ""),
     };
-    let indicators = indicators
-        .split_whitespace()
-        .next()
-        .unwrap_or_default();
-    indicators.contains('+')
-        && indicators
-            .chars()
-            .all(|char| char == '+' || char.is_ascii_digit())
+    if !trailing.is_empty() && !trailing.starts_with('#') {
+        return None;
+    }
+    let mut explicit_indent = None;
+    let mut chomping = None;
+    for ch in indicators.chars() {
+        match ch {
+            '+' if chomping.is_none() => chomping = Some(Chomping::Keep),
+            '-' if chomping.is_none() => chomping = Some(Chomping::Other),
+            '1'..='9' if explicit_indent.is_none() => {
+                explicit_indent = Some((ch as u8 - b'0') as usize);
+            }
+            _ => return None,
+        }
+    }
+    let chomping = chomping.unwrap_or(Chomping::Other);
+    Some(BlockScalarHeader { explicit_indent, chomping })
 }
 
-/// Leading-space count of `content`, whatever the line holds — unlike
-/// [`structural_indent`](crate::edit::scanning::structural_indent), which reads a comment or a blank as unindented.
+/// Leading-space count of `content`, whatever the line holds, unlike
+/// [`structural_indent`], which reads a comment or a blank as unindented.
 /// Block scalar bodies can hold both.
 fn indent_width(content: &str) -> usize {
-    content.len() - content.trim_start().len()
+    content.len() - content.trim_start_matches(' ').len()
 }
 
 /// Start of the run of blank lines immediately preceding `line_start`, or
@@ -179,12 +265,55 @@ pub(crate) fn uses_blank_line_style(text: &str, top_level_keys: &[String]) -> bo
 }
 
 /// Whether `text`'s final line is blank, by the same trimmed-content test
-/// [`blank_run_start`] and [`has_blank_before`] use — so a whitespace-only
+/// [`blank_run_start`] and [`has_blank_before`] use, so a whitespace-only
 /// separator counts as one too.
 pub(super) fn ends_with_blank_line(text: &str) -> bool {
     lines(text)
         .last()
         .is_some_and(|line| line.content.trim().is_empty())
+}
+
+/// Blank lines left without a role once a mapping entry indented by
+/// `entry_indent` is cut out at `start`:
+///
+/// - the blanks below the cut, when the line above it is blank or the
+///   mapping's own key, so the neighbours keep a single separator and the
+///   mapping does not open with a blank;
+/// - the blanks below the cut, when a keep-chomped scalar above would absorb
+///   them into its value;
+/// - the blanks above the cut, when it ends the document and those blanks are
+///   not a keep-chomped scalar's tail.
+pub(super) fn orphaned_separator(text: &str, start: usize, entry_indent: usize) -> Range<usize> {
+    let blank_end = leading_blank_end(text, start);
+    if blank_end == start {
+        if start == text.len() && !blanks_belong_to_kept_scalar(text, start) {
+            return blank_run_start(text, start)..start;
+        }
+        return start..start;
+    }
+    let opens_gap = lines(&text[..start])
+        .last()
+        .is_none_or(|line| {
+            line.content.trim().is_empty()
+                || structural_indent(line.content).is_some_and(|indent| indent < entry_indent)
+        });
+    if opens_gap || blanks_belong_to_kept_scalar(text, start) {
+        start..blank_end
+    } else {
+        start..start
+    }
+}
+
+/// Byte offset after any blank lines starting at `start`.
+fn leading_blank_end(text: &str, start: usize) -> usize {
+    let mut offset = start;
+    for line in text[start..].split_inclusive('\n') {
+        if !line.trim().is_empty() {
+            break;
+        }
+        offset += line.len();
+    }
+    offset
 }
 
 /// Whether a blank line precedes the key at `idx`, looking past the key's own

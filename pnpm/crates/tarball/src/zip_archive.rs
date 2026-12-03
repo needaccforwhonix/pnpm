@@ -3,18 +3,46 @@
 //! Wheels and runtime binaries use ZIP decoding within the shared artifact
 //! request, integrity, retry, progress and store-publication lifecycle.
 
+pub use single_file::{
+    DownloadLayout,
+    IngestDownloadToStore,
+};
+
 pub(crate) use download::check_zip_size;
+pub(crate) use single_file::{
+    BufferedLayout,
+    OwnedBufferedLayout,
+};
 
 use super::{
-    Arc, ArchiveStoreProjection, Component, Cursor, HashMap, IgnoreEntryFilter, NetworkError, Read,
-    STREAM_ENTRY_BUFFER_MAX, TarLimits, TarballError, allocate_tarball_buffer, checked_now,
+    Arc,
+    ArchiveStoreProjection,
+    Component,
+    Cursor,
+    HashMap,
+    IgnoreEntryFilter,
+    NetworkError,
+    Read,
+    STREAM_ENTRY_BUFFER_MAX,
+    TarLimits,
+    TarballError,
+    allocate_tarball_buffer,
+    checked_now,
     post_download_semaphore,
 };
 use pnpm_fs::file_mode;
-use pnpm_network::{AuthHeaders, RetryOpts, ThrottledClient};
+use pnpm_network::{
+    AuthHeaders,
+    RetryOpts,
+    ThrottledClient,
+};
 use pnpm_reporter::Reporter;
 use pnpm_store_dir::{
-    CafsFileInfo, PackageFilesIndex, StoreDir, WriteCasFileFromReaderError, WrittenFile,
+    CafsFileInfo,
+    PackageFilesIndex,
+    StoreDir,
+    WriteCasFileFromReaderError,
+    WrittenFile,
 };
 use ssri::Integrity;
 
@@ -71,13 +99,13 @@ pub(crate) fn extract_zip_entries(
 }
 
 /// The CAS paths and index rows of the entries extracted so far.
-struct ExtractedEntries {
-    cas_paths: pnpm_fs::CasPaths,
-    files_index: PackageFilesIndex,
+pub(crate) struct ExtractedEntries {
+    pub(crate) cas_paths: pnpm_fs::CasPaths,
+    pub(crate) files_index: PackageFilesIndex,
 }
 
 impl ExtractedEntries {
-    fn with_capacity(entry_count: usize) -> Self {
+    pub(crate) fn with_capacity(entry_count: usize) -> Self {
         Self {
             cas_paths: HashMap::with_capacity(entry_count),
             files_index: PackageFilesIndex {
@@ -93,7 +121,7 @@ impl ExtractedEntries {
         }
     }
 
-    fn insert(
+    pub(crate) fn insert(
         &mut self,
         entry_path: String,
         (file_path, file_attrs): (pnpm_fs::StoreFile, CafsFileInfo),
@@ -129,7 +157,7 @@ fn store_zip_entry(
         package_url,
         entry_path,
         store_dir,
-        file_mode::is_executable(file_mode),
+        file_mode::is_executable(pnpm_fs::FileMode::from_mode(file_mode)),
     )?;
     let info = written.index_entry(file_mode, checked_now());
     Ok((written.file, info))
@@ -138,8 +166,8 @@ fn store_zip_entry(
 /// The canonical, prefix-stripped path of one zip entry, or `None` when the
 /// entry carries no payload to store (a directory, the prefix directory
 /// itself, or an ignored file).
-fn zip_entry_path(
-    entry: &zip::read::ZipFile<'_, Cursor<Vec<u8>>>,
+pub(crate) fn zip_entry_path<Source: Read>(
+    entry: &zip::read::ZipFile<'_, Source>,
     package_url: &str,
     basename_prefix: Option<&str>,
     ignore_file_pattern: Option<&IgnoreEntryFilter>,
@@ -159,7 +187,7 @@ fn zip_entry_path(
         reason: "zip entry path is absolute or escapes the archive root",
     };
     // [`zip::read::ZipFile::enclosed_name`] returns `None` for
-    // absolute paths and any path with a `..` component — a
+    // absolute paths and any path with a `..` component, a
     // single check covers both forms of path traversal.
     let Some(enclosed) = entry.enclosed_name() else {
         return Err(traversal(raw_name));
@@ -214,7 +242,7 @@ fn zip_entry_path(
 /// Nothing in a zip archive bounds an entry's decompressed size:
 /// `uncompressed_size` in the central directory is a claim, and the
 /// deflate stream behind it keeps producing bytes for as long as it
-/// likes — a tar entry, by contrast, is raw bytes the header's size
+/// likes, a tar entry, by contrast, is raw bytes the header's size
 /// field genuinely delimits. Both branches below therefore read through
 /// a [`Read::take`] of the claim and reject an entry whose payload
 /// outruns it, rather than growing to whatever it decodes to.
@@ -290,7 +318,7 @@ pub(crate) fn write_zip_entry_to_cas(
 ///
 /// Writes directly into the CAS via [`StoreDir::write_cas_file`]
 /// rather than extracting to a temp dir and importing each file.
-// 8 arguments — over the default clippy threshold, but each is
+// 8 arguments, over the default clippy threshold, but each is
 // distinct (see the matching note on `fetch_and_extract_zip_with_retry`).
 #[expect(
     clippy::too_many_arguments,
@@ -302,9 +330,9 @@ pub(crate) async fn fetch_and_extract_zip_once<Reporter: self::Reporter>(
     package_integrity: &Integrity,
     package_id: &str,
     attempt: u32,
-    store_dir: &'static StoreDir,
+    store_dir: &StoreDir,
     auth_headers: &AuthHeaders,
-    archive_prefix: Option<&str>,
+    layout: BufferedLayout<'_>,
     ignore_file_pattern: Option<Arc<IgnoreEntryFilter>>,
     max_bytes: Option<usize>,
     limits: TarLimits,
@@ -334,7 +362,7 @@ pub(crate) async fn fetch_and_extract_zip_once<Reporter: self::Reporter>(
         buffer,
         package_integrity: package_integrity.clone(),
         package_url: package_url.to_string(),
-        archive_prefix: archive_prefix.map(str::to_string),
+        layout: layout.into(),
         ignore_file_pattern,
         limits,
     }
@@ -351,7 +379,7 @@ pub(crate) struct ZipExtraction {
     pub(crate) buffer: Vec<u8>,
     pub(crate) package_integrity: Integrity,
     pub(crate) package_url: String,
-    pub(crate) archive_prefix: Option<String>,
+    pub(crate) layout: OwnedBufferedLayout,
     pub(crate) ignore_file_pattern: Option<Arc<IgnoreEntryFilter>>,
     pub(crate) limits: TarLimits,
 }
@@ -359,27 +387,39 @@ pub(crate) struct ZipExtraction {
 impl ZipExtraction {
     pub(crate) async fn run(
         self,
-        store_dir: &'static StoreDir,
+        store_dir: &StoreDir,
     ) -> Result<(pnpm_fs::CasPaths, PackageFilesIndex), TarballError> {
         let permit =
             post_download_semaphore().acquire().await.expect("post-download semaphore stays open");
-        crate::extraction_task::spawn_extraction(permit, move || self.extract(store_dir))
+        let store_dir = store_dir.clone();
+        crate::extraction_task::spawn_extraction(permit, move || self.extract(&store_dir))
             .await
             .map_err(TarballError::TaskJoin)?
     }
 
     fn extract(
         self,
-        store_dir: &'static StoreDir,
+        store_dir: &StoreDir,
     ) -> Result<(pnpm_fs::CasPaths, PackageFilesIndex), TarballError> {
         crate::download::verify_tarball_integrity(
             &self.buffer,
             Some(self.package_integrity),
             self.package_url.clone(),
         )?;
-        // The buffer + ZipArchive are released on return — large runtime
+        // The buffer + ZipArchive are released on return, large runtime
         // archives (Node.js for Windows is ~30 MB) would otherwise keep
         // the buffer alive through the whole read.
+        let archive_prefix = match &self.layout {
+            OwnedBufferedLayout::Zip { prefix } => prefix.as_deref(),
+            OwnedBufferedLayout::Download(download) => {
+                return download.store(
+                    (&self.buffer, &self.package_url),
+                    store_dir,
+                    self.ignore_file_pattern.as_deref(),
+                    self.limits,
+                );
+            }
+        };
         let mut archive = zip::ZipArchive::new(Cursor::new(self.buffer))
             .map_err(|source| TarballError::ReadZipArchive {
                 url: self.package_url.clone(),
@@ -389,7 +429,7 @@ impl ZipExtraction {
             &mut archive,
             &self.package_url,
             store_dir,
-            self.archive_prefix.as_deref(),
+            archive_prefix,
             self.ignore_file_pattern.as_deref(),
             self.limits,
         )
@@ -401,7 +441,7 @@ impl ZipExtraction {
 /// permanent errors fail fast, while transient errors retry with
 /// exponential backoff until [`RetryOpts::retries`] is exhausted.
 /// On success, emit `pnpm:progress fetched` once per resolved package.
-// 10 arguments — over the default clippy threshold for the same
+// 10 arguments, over the default clippy threshold for the same
 // reason `fetch_and_extract_with_retry` is: each is distinct, and
 // bundling into a struct would just push the same fields into a
 // wrapper.
@@ -412,10 +452,10 @@ pub(crate) async fn fetch_and_extract_zip_with_retry<Reporter: self::Reporter>(
     package_integrity: &Integrity,
     package_id: &str,
     requester: &str,
-    store_dir: &'static StoreDir,
+    store_dir: &StoreDir,
     retry_opts: RetryOpts,
     auth_headers: &AuthHeaders,
-    archive_prefix: Option<&str>,
+    layout: BufferedLayout<'_>,
     ignore_file_pattern: Option<Arc<IgnoreEntryFilter>>,
     max_bytes: Option<usize>,
     limits: TarLimits,
@@ -435,7 +475,7 @@ pub(crate) async fn fetch_and_extract_zip_with_retry<Reporter: self::Reporter>(
                 attempt,
                 store_dir,
                 auth_headers,
-                archive_prefix,
+                layout,
                 ignore_file_pattern.clone(),
                 max_bytes,
                 limits,
@@ -450,7 +490,7 @@ pub(crate) async fn fetch_and_extract_zip_with_retry<Reporter: self::Reporter>(
 /// integrity hash, then walks zip entries and writes each to the CAFS.
 ///
 /// The store-index lookup, prefetch cache reuse, and store-index
-/// writer queueing match [`crate::download::IngestTarballToStore`] — runtime
+/// writer queueing match [`crate::download::IngestTarballToStore`], runtime
 /// artifacts share the same `index.db` schema as ordinary npm
 /// packages.
 #[must_use]
@@ -466,7 +506,7 @@ pub struct IngestZipArchiveToStore<'a> {
     /// consumers see paths relative to the package root rather than
     /// the runtime-version-stamped wrapper directory.
     pub archive_prefix: Option<&'a str>,
-    /// See [`crate::download::IngestTarballToStore::ignore_file_pattern`] — the
+    /// See [`crate::download::IngestTarballToStore::ignore_file_pattern`], the
     /// per-fetch archive filter is shared by both archive types.
     pub ignore_file_pattern: Option<Arc<IgnoreEntryFilter>>,
     /// Ecosystem-owned projection policy applied after verified extraction.
@@ -516,7 +556,7 @@ impl IngestZipArchiveToStore<'_> {
             store_projection: self.store_projection,
             format: crate::ingestion::ArchiveFormat::Zip {
                 integrity: self.package.integrity,
-                prefix: self.archive_prefix,
+                layout: BufferedLayout::Zip { prefix: self.archive_prefix },
                 max_bytes: self.package.max_bytes,
             },
         }
@@ -524,4 +564,6 @@ impl IngestZipArchiveToStore<'_> {
 }
 
 mod download;
+mod single_file;
+mod tar_xz;
 use download::download_zip_body;

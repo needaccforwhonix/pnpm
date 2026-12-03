@@ -2,19 +2,39 @@
 //! so the report of a stalled command shows whether it waits on one of them.
 
 use axum::{
-    body::{Body, HttpBody},
-    extract::{Request, State},
-    http::{HeaderValue, Method, header},
+    body::{
+        Body,
+        HttpBody,
+    },
+    extract::{
+        Request,
+        State,
+    },
+    http::{
+        HeaderValue,
+        Method,
+        header,
+    },
     middleware::Next,
     response::Response,
 };
 use bytes::Bytes;
-use futures_util::{Stream, StreamExt};
+use futures_util::{
+    Stream,
+    StreamExt,
+};
 use std::{
     fmt::Write as _,
     pin::Pin,
-    sync::{LazyLock, Mutex, PoisonError},
-    task::{Context, Poll},
+    sync::{
+        LazyLock,
+        Mutex,
+        PoisonError,
+    },
+    task::{
+        Context,
+        Poll,
+    },
     time::Instant,
 };
 
@@ -56,11 +76,7 @@ impl Entry {
 
 /// Middleware recording each request of the registry at `registry` in the
 /// journal, through the end of its response body.
-pub(crate) async fn track(
-    State(registry): State<String>,
-    request: Request,
-    next: Next,
-) -> Response {
+pub async fn track(State(registry): State<String>, request: Request, next: Next) -> Response {
     let index = record_start(registry, &request);
     let response = next.run(request).await;
     let status = response.status().as_u16();

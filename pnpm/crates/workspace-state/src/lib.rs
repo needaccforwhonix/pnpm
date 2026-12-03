@@ -10,16 +10,34 @@
 //! pnpm read state written by pacquet, which is what lets
 //! `verify-deps-before-run` stay enabled.
 
-use derive_more::{Display, Error};
+use derive_more::{
+    Display,
+    Error,
+};
 use indexmap::IndexMap;
-use pnpm_diagnostics::miette::{self, Diagnostic};
-use serde::{Deserialize, Serialize};
+use pnpm_diagnostics::miette::{
+    self,
+    Diagnostic,
+};
+use serde::{
+    Deserialize,
+    Serialize,
+};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Write},
-    path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    io::{
+        self,
+        Write,
+    },
+    path::{
+        Path,
+        PathBuf,
+    },
+    time::{
+        SystemTime,
+        UNIX_EPOCH,
+    },
 };
 
 /// Basename of the workspace-state file, written inside `node_modules/`.
@@ -49,7 +67,7 @@ pub struct ProjectEntry {
     pub has_modules_dir: bool,
 }
 
-/// A single `configDependencies` value — either a `VersionWithIntegrity`
+/// A single `configDependencies` value; either a `VersionWithIntegrity`
 /// string or a `{ tarball?, integrity }` object. Untagged so it
 /// round-trips both shapes verbatim; pnpm compares the recorded value
 /// against the live config with a deep, order-independent equality
@@ -71,8 +89,8 @@ pub struct ConfigDependencyDetail {
 
 /// Typed view of `.pnpm-workspace-state-v1.json`.
 ///
-/// `lastValidatedTimestamp` is JS `Date.now()` — milliseconds since the
-/// Unix epoch — so pnpm's freshness checks (`mtime > lastValidated`)
+/// `lastValidatedTimestamp` is JS `Date.now()` (milliseconds since the
+/// Unix epoch) so pnpm's freshness checks (`mtime > lastValidated`)
 /// stay consistent across the two implementations.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -226,7 +244,7 @@ pub struct FileSignature {
 /// track yet. pnpm iterates its full set of workspace-state setting
 /// keys and reads an omitted key as `undefined`, so a key pacquet omits
 /// stays compatible only while pnpm's resolved value for it is also
-/// `undefined`. Match what the install actually used — if pacquet's
+/// `undefined`. Match what the install actually used, if pacquet's
 /// resolved value differs from pnpm's, pnpm correctly reinstalls.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -247,6 +265,8 @@ pub struct WorkspaceStateSettings {
     pub allow_skills: Option<BTreeMap<String, serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_install_peers: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_exotic_subdeps: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalogs: Option<serde_json::Value>,
     /// `dangerouslyAllowAllBuilds`. An unset value reads as `false`. Turned
@@ -273,13 +293,15 @@ pub struct WorkspaceStateSettings {
     pub auto_dedupe: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dev: Option<bool>,
-    /// `None` and `Some(false)` both mean "global virtual store off" —
+    /// `None` and `Some(false)` both mean "global virtual store off",
     /// pnpm omits the key for its `undefined` default and only writes a
     /// concrete value when `--global` (always `true`) or CI (`false`)
     /// forces one. The freshness check coerces the two off-forms before
     /// comparing (see `enable_global_virtual_store_match`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_global_virtual_store: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_virtual_store_layout_version: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclude_links_from_lockfile: Option<bool>,
     /// `extendNodePath`, recorded only while it is off. It decides the
@@ -291,6 +313,9 @@ pub struct WorkspaceStateSettings {
     /// pnpm v11 has no such setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub global_virtual_store_dir: Option<String>,
+    /// The hash of each `ghReleaseTools` entry, by `<owner>/<repo>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gh_release_tools: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hoist_pattern: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -309,7 +334,12 @@ pub struct WorkspaceStateSettings {
     pub inject_workspace_packages: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_workspace_packages: Option<serde_json::Value>,
-    /// `lockfile.includeResolutionSettings`, recorded only while it is on.
+    /// The selected wanted lockfile format, recorded for a non-default format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockfile_format: Option<String>,
+    /// Whether the lockfile records the resolution settings, which
+    /// `lockfile.includeResolutionSettings` or `lockfile.format: v13` turns
+    /// on. Recorded only while it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lockfile_include_resolution_settings: Option<bool>,
     /// `lockfile.integrityTarget`, recorded only while it is not the
@@ -334,6 +364,12 @@ pub struct WorkspaceStateSettings {
     /// the recorded value is that resolved form, not the raw setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimum_release_age_strict: Option<bool>,
+    /// `referenceTime`, the fixed time lockfile verification checks
+    /// at. pnpm v11 has no such setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_download_mirrors: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_linker: Option<NodeLinker>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -377,12 +413,27 @@ pub struct WorkspaceStateSettings {
     /// every unscoped package again on each switch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry_routes: Option<BTreeMap<String, String>>,
+    /// The scope routes used by the install that validated the recorded projects,
+    /// when they differ from [`Self::registry_routes`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_registry_routes: Option<BTreeMap<String, String>>,
+    /// The validated importers were resolved under [`Self::installed_registry_routes`].
+    /// A frozen install can materialize the same routes without resolving any importer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub selected_registry_routes_resolved: bool,
     /// `runtime`, recorded only while it is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<bool>,
+    /// `runtimeOnFail`, recorded only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_on_fail: Option<RuntimeOnFail>,
     /// `skills.dirs`, recorded only when set. pnpm v11 has no such setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills_dirs: Option<Vec<String>>,
+    /// Configured `tools.<name>.mirror` / `channels` runtime mirrors, recorded
+    /// only when set. pnpm v11 has no such setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_mirrors: Option<BTreeMap<String, String>>,
     /// The store directory a configured `storeDir` resolves to, recorded
     /// only when set. The modules directory is linked from the store it was
     /// installed with, so a change must reach the install that recreates it.
@@ -394,14 +445,6 @@ pub struct WorkspaceStateSettings {
     /// are re-evaluated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supported_architectures: Option<serde_json::Value>,
-    /// The platform the install linked packages with platform variants
-    /// for: its `os`, `cpu`, and C library, and the versions its floors and
-    /// ABI were matched against when the lockfile has a variant that states
-    /// one. A different value, such as from a `node_modules` mounted into a
-    /// musl container, must invalidate the repeat-install fast path so the
-    /// install links the variant the platform now selects.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub linked_platform: Option<String>,
     /// `trustLockfile`, recorded only while it is on. Turned off, the lockfile
     /// that no install verified has to be verified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -419,6 +462,15 @@ pub struct WorkspaceStateSettings {
     /// Which global-virtual-store slots are project-scoped depends on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side_effects_cache_exclude: Option<Vec<String>>,
+    /// `sideEffectsCache.key.excludeNodeVersion`, recorded only while
+    /// `true`. It changes the cache keys and slots of built packages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_effects_cache_exclude_node_version: Option<bool>,
+    /// The hash of the variables `sideEffectsCache.key.env` lists,
+    /// recorded only when it lists any. A changed value means the linked
+    /// builds were made for another target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_effects_cache_env_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_policy_ignore_after: Option<u64>,
     /// The directory a configured `virtualStoreDir` resolves to, recorded
@@ -441,6 +493,33 @@ pub struct WorkspaceStateSettings {
 pub enum TrustPolicy {
     Off,
     NoDowngrade,
+}
+
+/// What to do when a runtime declared through `devEngines.runtime` or
+/// `engines.runtime` does not match the current process.
+///
+/// The `runtimeOnFail` setting overrides the manifest-level `onFail` value.
+/// `download` reifies the runtime as a dependency; the other modes leave it
+/// as an engine constraint only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeOnFail {
+    Download,
+    Error,
+    Warn,
+    Ignore,
+}
+
+impl RuntimeOnFail {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Download => "download",
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Ignore => "ignore",
+        }
+    }
 }
 
 /// pnpm's `nodeLinker: 'hoisted' | 'isolated' | 'pnp'`. Same wire
@@ -476,7 +555,7 @@ pub enum UpdateWorkspaceStateError {
 /// Write `state` to `<workspace_dir>/node_modules/.pnpm-workspace-state-v1.json`.
 ///
 /// Writes to a temporary file in the same directory, then atomically
-/// renames it into place, so a concurrent reader — pnpm or pacquet —
+/// renames it into place, so a concurrent reader (pnpm or pacquet)
 /// never observes a half-written file
 /// ([#12020](https://github.com/pnpm/pnpm/issues/12020)). Two pnpm
 /// processes installing one workspace at once both write it, so the

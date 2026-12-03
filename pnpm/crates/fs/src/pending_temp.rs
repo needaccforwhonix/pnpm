@@ -2,8 +2,8 @@
 //! interrupted.
 //!
 //! An atomic write stages its content in a temp file next to the target and
-//! publishes it by `rename`. A signal — `Ctrl+C` at the terminal, a service
-//! manager's `SIGTERM` — takes the process down without running destructors,
+//! publishes it by `rename`. A signal (`Ctrl+C` at the terminal, a service
+//! manager's `SIGTERM`) takes the process down without running destructors,
 //! so a temp file caught mid-write would stay behind in the project
 //! ([pnpm/pnpm#1418](https://github.com/pnpm/pnpm/issues/1418)). Writers
 //! register each staged temp file with [`track_temp_file`]; the handler this
@@ -17,8 +17,19 @@
 //! The relay ends the process through [`die_from_signal`], which unlinks
 //! the pending temp files; while it keeps waiting, the files stay, as
 //! unlinking them would pull them out from under writes that keep running.
-//! This handler chains to whatever disposition it replaced for the same
-//! reason, unlinking only before the reset-and-raise of the default one.
+//! This handler passes the signal on to whatever disposition it replaced
+//! for the same reason, unlinking only before the one that ends the
+//! process.
+//!
+//! A signal is handled on whichever thread it lands on while writes go on
+//! running on the others, so the cleanup that ends the process first closes
+//! a gate that every write passes before it creates a temp file. A write
+//! that finds the gate closed blocks until the process has ended. The
+//! cleanup then waits for the writes already past the gate, so that each
+//! has created and registered its temp file before the walk unlinks it.
+//! Without the gate, a write could create its temp file after the walk had
+//! unlinked the path, or register it in a slot the walk had already passed,
+//! and the file stayed behind.
 
 #![cfg_attr(
     not(unix),
@@ -28,159 +39,180 @@
     )
 )]
 
+use pnpm_signal_registry::SignalRegistry;
 use std::{
+    io,
     path::Path,
-    ptr,
-    sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
+    sync::atomic::{
+        AtomicBool,
+        AtomicUsize,
+        Ordering,
+    },
+    time::{
+        Duration,
+        Instant,
+    },
 };
 
-#[cfg(any(unix, windows))]
-use std::sync::Once;
-
-#[cfg(unix)]
-use std::sync::atomic::AtomicBool;
-
-/// The terminal and service-manager signals that end pnpm without running
-/// destructors.
-#[cfg(unix)]
-const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
-
-/// The disposition each handled signal had before this module's handler was
-/// installed, so the handler can pass the signal on after cleaning up.
-/// `SIG_DFL` (0) means death by the signal; anything else is a handler to
-/// call, as `SIG_IGN` dispositions are left untouched at install time.
-#[cfg(unix)]
-static PREVIOUS: [AtomicUsize; SIGNALS.len()] = [const { AtomicUsize::new(0) }; SIGNALS.len()];
-
-/// Whether the matching [`PREVIOUS`] entry was installed with `SA_SIGINFO`,
-/// and so takes three arguments rather than one.
-#[cfg(unix)]
-static PREVIOUS_TAKES_SIGINFO: [AtomicBool; SIGNALS.len()] =
-    [const { AtomicBool::new(false) }; SIGNALS.len()];
-
 /// The registered path as the cleanup reads it: a C string on Unix, where
-/// the reader is a signal handler and only `unlink` is async-signal-safe.
+/// the reader is a signal handler and encoding one would allocate.
 #[cfg(unix)]
 type StoredPath = std::ffi::CString;
 
 #[cfg(not(unix))]
 type StoredPath = std::path::PathBuf;
 
-/// How many cleanup walks are running. A released path is freed only while
-/// this is zero; otherwise a walk may still hold its pointer, and the path
-/// is leaked instead. All accesses are `SeqCst`, so a walk that starts after
-/// a release has seen zero here reads the released slot as empty.
-static ACTIVE_WALKS: AtomicUsize = AtomicUsize::new(0);
+static PENDING: PendingTempFiles = PendingTempFiles::new(EXIT_WAIT_LIMIT);
 
-/// One staged temp file: the path to unlink on interrupt, or null while the
-/// slot is free.
-///
-/// Entries form a list the signal handler walks, so they are leaked rather
-/// than freed, and a released slot is reused by the next write, so the list
-/// grows only to the peak number of concurrent writes. The handler then only
-/// touches atomics and unlinks, which is async-signal-safe.
-struct Entry {
-    path: AtomicPtr<StoredPath>,
-    next: AtomicPtr<Entry>,
+/// How long the cleanup that ends the process waits for the writes past the
+/// gate. A creation is one `open`, so the wait normally ends within
+/// microseconds. The limit covers a signal that lands on a thread mid
+/// creation, which cannot finish while the handler runs. That temp file is
+/// either registered and created, so the walk unlinks it, or never created.
+/// A create on another thread that outlasts the limit removes its own temp
+/// file.
+const EXIT_WAIT_LIMIT: Duration = Duration::from_millis(100);
+
+/// How long the cleanup sleeps between two checks of the writes past the
+/// gate.
+const EXIT_WAIT_STEP: Duration = Duration::from_millis(1);
+
+/// The temp files of in-flight atomic writes, and the gate that stops new
+/// ones once the process is ending.
+struct PendingTempFiles {
+    registry: SignalRegistry<StoredPath>,
+    /// Closed by the cleanup that ends the process. No write creates a temp
+    /// file once it is closed.
+    exiting: AtomicBool,
+    /// How many writes have passed the gate and not yet finished creating
+    /// their temp file.
+    creating: AtomicUsize,
+    exit_wait_limit: Duration,
 }
 
-static HEAD: AtomicPtr<Entry> = AtomicPtr::new(ptr::null_mut());
+impl PendingTempFiles {
+    const fn new(exit_wait_limit: Duration) -> Self {
+        Self {
+            registry: SignalRegistry::new(),
+            exiting: AtomicBool::new(false),
+            creating: AtomicUsize::new(0),
+            exit_wait_limit,
+        }
+    }
+
+    fn track<Created>(
+        &'static self,
+        path: &Path,
+        create: impl FnOnce() -> io::Result<Created>,
+    ) -> io::Result<(PendingTempFile, Created)> {
+        let creating = self.pass_gate();
+        // Registered before the create, so a signal landing on this thread
+        // between the two cannot leave the fresh temp file behind.
+        let registration = store_path(path).map(|path| self.registry.register(path));
+        // A failed create means the path was never ours. Returning drops the
+        // registration before `creating`, so the cleanup, which waits for
+        // `creating`, cannot unlink a file that belongs to someone else.
+        let created = create()?;
+        if self.exiting.load(Ordering::SeqCst) {
+            // The cleanup stops waiting at its limit, so it may have walked
+            // before this create finished.
+            drop(created);
+            let _ = std::fs::remove_file(path);
+            drop(registration);
+            drop(creating);
+            block_until_exit();
+        }
+        Ok((PendingTempFile { _registration: registration }, created))
+    }
+
+    /// Count this write among those creating a temp file, or block until
+    /// the process ends if the gate is closed.
+    ///
+    /// The increment comes before the load, and the cleanup's store comes
+    /// before its own load, all in `SeqCst`. Of the two loads, at least one
+    /// sees the other side's write: either this write sees the gate closed,
+    /// or the cleanup sees this write counted and waits for it.
+    fn pass_gate(&self) -> Creating<'_> {
+        self.creating.fetch_add(1, Ordering::SeqCst);
+        if self.exiting.load(Ordering::SeqCst) {
+            self.creating.fetch_sub(1, Ordering::SeqCst);
+            block_until_exit();
+        }
+        Creating { count: &self.creating }
+    }
+
+    /// Close the gate, wait up to the limit for the writes past it, then
+    /// unlink every registered temp file. For the path that ends the
+    /// process, since no temp file is created afterwards.
+    ///
+    /// Async-signal-safe: the wait reads an atomic and the monotonic clock
+    /// and sleeps, and `std::thread::sleep` is a `nanosleep` loop on Unix.
+    #[cfg_attr(
+        not(any(unix, windows, test)),
+        expect(dead_code, reason = "only the Unix and Windows interrupt handlers end the process")
+    )]
+    fn remove_before_exit(&self) {
+        self.exiting.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + self.exit_wait_limit;
+        while self.creating.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+            std::thread::sleep(EXIT_WAIT_STEP);
+        }
+        self.remove_all();
+    }
+
+    fn remove_all(&self) {
+        self.registry.for_each(unlink_stored);
+    }
+}
+
+/// Block the calling thread for the moment the process takes to end.
+fn block_until_exit() -> ! {
+    loop {
+        std::thread::park();
+    }
+}
+
+/// A write's place in the count of writes past the gate, given up when it
+/// is dropped.
+struct Creating<'files> {
+    count: &'files AtomicUsize,
+}
+
+impl Drop for Creating<'_> {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// A staged temp file's registration. Dropping it releases the slot: the
 /// write has published or removed the temp file itself.
 pub struct PendingTempFile {
-    entry: Option<&'static Entry>,
-}
-
-impl Drop for PendingTempFile {
-    fn drop(&mut self) {
-        let Some(entry) = self.entry else {
-            return;
-        };
-        let released = entry.path.swap(ptr::null_mut(), Ordering::SeqCst);
-        if ACTIVE_WALKS.load(Ordering::SeqCst) == 0 {
-            // SAFETY: `released` came from the `Box::into_raw` in
-            // `track_temp_file`, only this guard releases it, and no walk
-            // holds it: see `ACTIVE_WALKS`.
-            drop(unsafe { Box::from_raw(released) });
-        }
-    }
+    _registration: Option<pnpm_signal_registry::Registration<'static, StoredPath>>,
 }
 
 /// Register `path` as a temp file to unlink if the process is interrupted,
-/// until the returned guard is dropped.
-#[must_use]
-pub fn track_temp_file(path: &Path) -> PendingTempFile {
-    install_temp_file_cleanup();
-    let Some(stored) = store_path(path) else {
-        return PendingTempFile { entry: None };
-    };
-    PendingTempFile { entry: Some(claim_entry(Box::into_raw(Box::new(stored)))) }
-}
-
-/// Unlink every temp file still registered.
+/// then create it with `create`. The registration lasts until the returned
+/// guard is dropped. A failed `create` releases it at once, since the path
+/// then belongs to whoever created it.
 ///
-/// Async-signal-safe: the walk only touches atomics and unlinks. Called
-/// from this module's own handler on the path that ends the process, and
-/// through [`die_from_signal`] by `pnpm-executor`'s relay when it is the
-/// handler that ends the process.
+/// Once an interrupt has started ending the process, this blocks until the
+/// process has ended rather than create a temp file the cleanup would miss.
+pub fn track_temp_file<Created>(
+    path: &Path,
+    create: impl FnOnce() -> io::Result<Created>,
+) -> io::Result<(PendingTempFile, Created)> {
+    install_temp_file_cleanup();
+    PENDING.track(path, create)
+}
+
+/// Unlink every temp file still registered, leaving writes free to create
+/// more. The cleanup that ends the process goes through [`die_from_signal`]
+/// instead, which first stops them.
+///
+/// Async-signal-safe: the walk takes no lock and allocates nothing, and
+/// `unlink` is safe to call from a handler.
 pub fn remove_pending_temp_files() {
-    ACTIVE_WALKS.fetch_add(1, Ordering::SeqCst);
-    let mut next = HEAD.load(Ordering::Acquire);
-    // SAFETY: every pointer in the list came from the `Box::leak` in
-    // `push_entry` and is never freed, so it stays dereferenceable.
-    while let Some(entry) = unsafe { next.as_ref() } {
-        let path = entry.path.load(Ordering::SeqCst);
-        // SAFETY: a non-null stored path came from `track_temp_file`, and
-        // `ACTIVE_WALKS` keeps it from being freed until this walk ends.
-        if let Some(stored) = unsafe { path.as_ref() } {
-            unlink_stored(stored);
-        }
-        next = entry.next.load(Ordering::Acquire);
-    }
-    ACTIVE_WALKS.fetch_sub(1, Ordering::SeqCst);
-}
-
-/// Take the first free slot for `stored`, or extend the list with one. A
-/// slot is claimed with a single compare-and-swap, so the handler either
-/// still reads null or reads the published path, never a half-claimed slot.
-fn claim_entry(stored: *mut StoredPath) -> &'static Entry {
-    let mut next = HEAD.load(Ordering::Acquire);
-    // SAFETY: as in `remove_pending_temp_files`, list entries are leaked and
-    // stay dereferenceable for the life of the process.
-    while let Some(entry) = unsafe { next.as_ref() } {
-        if entry.path
-            .compare_exchange(ptr::null_mut(), stored, Ordering::SeqCst, Ordering::Acquire)
-            .is_ok()
-        {
-            return entry;
-        }
-        next = entry.next.load(Ordering::Acquire);
-    }
-    push_entry(stored)
-}
-
-/// Add an entry for `stored` at the head of the list. `path` is set before
-/// the head swings, so a handler walking the list concurrently either
-/// misses the new entry entirely or reads a complete one.
-fn push_entry(stored: *mut StoredPath) -> &'static Entry {
-    let entry: &'static Entry = Box::leak(Box::new(Entry {
-        path: AtomicPtr::new(stored),
-        next: AtomicPtr::new(ptr::null_mut()),
-    }));
-    let mut head = HEAD.load(Ordering::Acquire);
-    loop {
-        entry.next.store(head, Ordering::Release);
-        match HEAD.compare_exchange_weak(
-            head,
-            ptr::from_ref(entry).cast_mut(),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return entry,
-            Err(current) => head = current,
-        }
-    }
+    PENDING.remove_all();
 }
 
 #[cfg(unix)]
@@ -191,17 +223,20 @@ fn store_path(path: &Path) -> Option<StoredPath> {
 }
 
 #[cfg(not(unix))]
+#[cfg_attr(
+    dylint_lib = "perfectionist",
+    expect(
+        perfectionist::needless_borrowed_parameters,
+        reason = "the `cfg(unix)` twin encodes this parameter into a `CString` rather than owning it, and both must offer one signature to the shared call site"
+    )
+)]
 fn store_path(path: &Path) -> Option<StoredPath> {
     Some(path.to_path_buf())
 }
 
 #[cfg(unix)]
 fn unlink_stored(path: &StoredPath) {
-    // SAFETY: `path` is a valid C string for the duration of the walk, and
-    // `unlink` is async-signal-safe.
-    unsafe {
-        libc::unlink(path.as_ptr());
-    }
+    pnpm_ffi_fs::unlink_without_allocating(path);
 }
 
 #[cfg(not(unix))]
@@ -209,51 +244,23 @@ fn unlink_stored(path: &StoredPath) {
     let _ = std::fs::remove_file(path);
 }
 
+/// The terminal and service-manager interrupts that end pnpm without
+/// running destructors.
+#[cfg(unix)]
+const INTERRUPTS: [pnpm_ffi_signal::Interrupt; 3] = [
+    pnpm_ffi_signal::Interrupt::Interrupt,
+    pnpm_ffi_signal::Interrupt::Terminate,
+    pnpm_ffi_signal::Interrupt::Hangup,
+];
+
 /// Install the handler that unlinks the pending temp files on interrupt.
 /// [`track_temp_file`] installs it on first use. A module that installs its
 /// own handler for the same signals calls this first, so the two
 /// read-then-replace sequences cannot interleave and lose one handler.
 #[cfg(unix)]
 pub fn install_temp_file_cleanup() {
-    static INSTALLED: Once = Once::new();
-    INSTALLED.call_once(|| {
-        for (index, signal) in SIGNALS.iter().enumerate() {
-            install_handler_for(index, *signal);
-        }
-    });
-}
-
-#[cfg(unix)]
-fn install_handler_for(index: usize, signal: libc::c_int) {
-    // SAFETY: both calls take stack locals that outlive them, and a null
-    // `act` only reads the current disposition back.
-    unsafe {
-        let mut previous: libc::sigaction = std::mem::zeroed();
-        if libc::sigaction(signal, ptr::null(), &raw mut previous) != 0 {
-            return;
-        }
-        // A signal pnpm was started with ignored stays ignored, so pnpm
-        // under `nohup` or in a background job keeps that disposition.
-        if previous.sa_sigaction == libc::SIG_IGN {
-            return;
-        }
-        PREVIOUS[index].store(previous.sa_sigaction, Ordering::Release);
-        PREVIOUS_TAKES_SIGINFO[index].store(
-            previous.sa_flags & libc::SA_SIGINFO != 0,
-            Ordering::Release,
-        );
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = clean_temp_files as *const () as usize;
-        // `SA_SIGINFO` so the handler receives the delivery's `siginfo_t`
-        // and context, which is what lets it pass them on to a replaced
-        // handler that was itself installed with `SA_SIGINFO`.
-        //
-        // `SA_RESTART` keeps the in-flight syscalls underneath from failing
-        // with `EINTR` when the handler fires.
-        action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
-        libc::sigemptyset(&raw mut action.sa_mask);
-        libc::sigaction(signal, &raw const action, ptr::null_mut());
-    }
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| pnpm_ffi_signal::install(&INTERRUPTS, clean_temp_files));
 }
 
 /// Pass the signal on to the disposition this handler replaced, unlinking
@@ -261,98 +268,40 @@ fn install_handler_for(index: usize, signal: libc::c_int) {
 /// default dies by the signal, so it gets the cleanup first, while a
 /// handler installed earlier may keep the process alive, and unlinking now
 /// would pull temp files out from under writes that keep running.
-///
-/// Everything up to the chained call is async-signal-safe: atomic loads and
-/// `unlink`.
 #[cfg(unix)]
-extern "C" fn clean_temp_files(
-    signal: libc::c_int,
-    siginfo: *mut libc::siginfo_t,
-    context: *mut libc::c_void,
-) {
-    let Some(index) = SIGNALS
-        .iter()
-        .position(|candidate| *candidate == signal)
-    else {
-        remove_pending_temp_files();
-        return;
-    };
-    let previous = PREVIOUS[index].load(Ordering::Acquire);
-    if previous == libc::SIG_DFL {
-        die_from_signal(signal);
+fn clean_temp_files(interrupt: pnpm_ffi_signal::Interrupt, replaced: pnpm_ffi_signal::Replaced) {
+    if replaced.ends_the_process() {
+        die_from_signal(signal_number(interrupt));
     }
-    if previous == libc::SIG_IGN {
-        // Never installed over an ignored signal, so unreachable; treating
-        // it as handled beats calling address 1 if that ever changes.
-        return;
-    }
-    if PREVIOUS_TAKES_SIGINFO[index].load(Ordering::Acquire) {
-        // SAFETY: `previous` is the `sa_sigaction` read back at install time
-        // from a disposition whose `sa_flags` carried `SA_SIGINFO`, so it is
-        // the address of a function of exactly this signature, and a handler
-        // stays installed for the life of the process. The two pointers are
-        // the ones this delivery was handed, which is what that signature is
-        // called with.
-        let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
-            unsafe { std::mem::transmute(previous) };
-        handler(signal, siginfo, context);
-    } else {
-        // SAFETY: `previous` is the `sa_sigaction` read back at install time
-        // from a disposition whose `sa_flags` did not carry `SA_SIGINFO`, so
-        // the union held `sa_handler`: the address of a function of exactly
-        // this signature. A handler stays installed for the life of the
-        // process.
-        let handler: extern "C" fn(libc::c_int) = unsafe { std::mem::transmute(previous) };
-        handler(signal);
+    replaced.pass_on();
+}
+
+#[cfg(unix)]
+fn signal_number(interrupt: pnpm_ffi_signal::Interrupt) -> i32 {
+    match interrupt {
+        pnpm_ffi_signal::Interrupt::Interrupt => libc::SIGINT,
+        pnpm_ffi_signal::Interrupt::Terminate => libc::SIGTERM,
+        pnpm_ffi_signal::Interrupt::Hangup => libc::SIGHUP,
     }
 }
 
-/// Unlink the pending temp files, then end the process as `signal` would
-/// have ended it without a handler, without dumping pnpm's own core. For a
-/// signal handler or child-status exit that decides the process dies.
+/// Stop writes from creating temp files, unlink the pending ones, then end
+/// the process as `signal` would have ended it without a handler, without
+/// dumping pnpm's own core. For a signal handler or child-status exit that
+/// decides the process dies.
 ///
-/// Async-signal-safe. The signal is unblocked first because a handler runs
-/// with its own signal blocked: `raise` would otherwise leave it pending
-/// until the handler returned, and the `_exit` below would report a plain
-/// exit code where the caller expects death by a signal.
+/// Async-signal-safe.
 #[cfg(unix)]
-pub fn die_from_signal(signal: libc::c_int) -> ! {
-    remove_pending_temp_files();
-    suppress_core_dump();
-    // SAFETY: `sigprocmask`, `signal`, `raise` and `_exit` are all
-    // async-signal-safe, and the set is a stack local that outlives the
-    // call. `raise` does not return once the signal is unblocked and back
-    // at its default disposition; `_exit` covers the impossible case.
-    unsafe {
-        let mut unblocked: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&raw mut unblocked);
-        libc::sigaddset(&raw mut unblocked, signal);
-        libc::signal(signal, libc::SIG_DFL);
-        libc::sigprocmask(libc::SIG_UNBLOCK, &raw const unblocked, ptr::null_mut());
-        libc::raise(signal);
-        libc::_exit(128 + signal);
-    }
-}
-
-/// A core-dumping signal re-raised here (`SIGABRT`, `SIGSEGV`, `SIGQUIT`,
-/// ...) is a child's status being reported on pnpm's own exit: the child
-/// already had its chance to dump core, and a dump of pnpm would record a
-/// crash of pnpm in `systemd-coredump` or overwrite the child's `core` file
-/// ([pnpm/pnpm#17204](https://github.com/pnpm/pnpm/issues/17204)).
-///
-/// `RLIMIT_CORE` stops file-based dumps across Unix; Linux's `do_coredump`
-/// ignores it when `core_pattern` pipes to a helper such as
-/// `systemd-coredump`, so `PR_SET_DUMPABLE` is cleared there as well.
-#[cfg(unix)]
-fn suppress_core_dump() {
-    // SAFETY: both syscalls only adjust process attributes and take a
-    // stack local that outlives the call.
-    unsafe {
-        let zero = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-        libc::setrlimit(libc::RLIMIT_CORE, &raw const zero);
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
-    }
+pub fn die_from_signal(signal: i32) -> ! {
+    PENDING.remove_before_exit();
+    // A core-dumping signal re-raised here (`SIGABRT`, `SIGSEGV`,
+    // `SIGQUIT`, ...) is a child's status being reported as pnpm's own
+    // exit. The child already had its chance to dump core, and a dump here
+    // would record a crash of pnpm in `systemd-coredump` or overwrite the
+    // child's own `core` file
+    // ([pnpm/pnpm#17204](https://github.com/pnpm/pnpm/issues/17204)).
+    pnpm_ffi_process::suppress_core_dump();
+    pnpm_ffi_signal::die_from(signal)
 }
 
 /// Install the handler that unlinks the pending temp files on a console
@@ -361,30 +310,18 @@ fn suppress_core_dump() {
 /// handler after calling this sees each event before the cleanup does.
 #[cfg(windows)]
 pub fn install_temp_file_cleanup() {
-    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
-
-    static INSTALLED: Once = Once::new();
-    INSTALLED.call_once(|| {
-        // SAFETY: the handler is a plain `extern "system"` function whose
-        // only state is this module's atomics.
-        unsafe {
-            SetConsoleCtrlHandler(Some(clean_temp_files), 1);
-        }
-    });
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| pnpm_ffi_signal::on_console_event(clean_temp_files));
 }
 
-/// Remove the pending temp files, then pass the event on to the default
-/// termination. `pnpm-executor`'s relay, registered after this handler,
-/// sees the event first and stops it here while children are running.
+/// Stop writes from creating temp files and remove the pending ones, then
+/// pass the event on to the default termination. `pnpm-executor`'s relay,
+/// registered after this handler, sees the event first and stops it there
+/// while children are running.
 #[cfg(windows)]
-unsafe extern "system" fn clean_temp_files(event: u32) -> windows_sys::core::BOOL {
-    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
-
-    if !matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT) {
-        return 0;
-    }
-    remove_pending_temp_files();
-    0
+fn clean_temp_files(_interrupt: pnpm_ffi_signal::Interrupt) -> pnpm_ffi_signal::Handled {
+    PENDING.remove_before_exit();
+    pnpm_ffi_signal::Handled::No
 }
 
 #[cfg(not(any(unix, windows)))]

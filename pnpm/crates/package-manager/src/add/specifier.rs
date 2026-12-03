@@ -1,28 +1,51 @@
 pub(super) use super::protocol_selector::ProtocolSelector;
 use super::{
-    AddError, AddResolveInputs,
-    alias::{npm_alias_target, resolve_npm_alias_save_specifier},
+    AddError,
+    AddResolveInputs,
+    alias::{
+        npm_alias_target,
+        resolve_npm_alias_save_specifier,
+    },
     manifest::apply_catalog_decision,
     protocol_selector::resolve_jsr_save_specifier,
     range_fallback::add_range_fallback,
-    registry::{pick_latest_range, resolve_explicit_registry_spec},
+    registry::{
+        pick_latest_range,
+        resolve_explicit_registry_spec,
+    },
     selector::AddSelector,
     workspace_specifier::workspace_save_specifier,
 };
+#[cfg(feature = "runtime-provisioning")]
+use crate::resolution_policy::create_configured_node_resolver;
 use crate::{
-    CatalogModeDep, decide_catalog_outcome,
-    runtime_specifier::{node_runtime_version_spec, runtime_save_specifier},
+    CatalogModeDep,
+    decide_catalog_outcome,
+    runtime_specifier::{
+        node_runtime_version_spec,
+        runtime_save_specifier,
+    },
 };
 use pnpm_catalogs_types::Catalogs;
-use pnpm_config::Tool;
-use pnpm_engine_runtime_node_resolver::NodeResolver;
-use pnpm_package_manifest::{DependencyGroup, PackageManifest};
+use pnpm_package_manifest::{
+    DependencyGroup,
+    PackageManifest,
+};
 use pnpm_reporter::LogEvent;
-use pnpm_resolving_git_resolver::{HostedGit, HostedOpts};
+use pnpm_resolving_git_resolver::{
+    HostedGit,
+    HostedOpts,
+};
+#[cfg(feature = "runtime-provisioning")]
+use pnpm_resolving_resolver_base::ResolutionPolicyOptions;
+use pnpm_tool_protocol::RegistryToolRequest;
 
 pub(super) struct ResolvedAddedDependency {
     pub(super) package_name: String,
     pub(super) manifest_specifier: String,
+    /// Whether the dependency is an `aqua:` tool. The manifest specifier
+    /// does not tell when catalog mode saves it as `catalog:`.
+    pub(super) is_tool: bool,
     pub(super) updated_catalogs: Catalogs,
     pub(super) warnings: Vec<LogEvent>,
     pub(super) types_selector: Option<String>,
@@ -53,6 +76,7 @@ pub(super) async fn resolve_added_dependency(
         inputs,
     )
     .await?;
+    let is_tool = RegistryToolRequest::parse(&bare_specifier).is_some();
     let types_selector =
         super::types::resolve_types_selector(package_name, &bare_specifier, manifest, inputs)
             .await?;
@@ -73,6 +97,7 @@ pub(super) async fn resolve_added_dependency(
     Ok(ResolvedAddedDependency {
         package_name: package_name.to_string(),
         manifest_specifier,
+        is_tool,
         updated_catalogs,
         warnings,
         types_selector,
@@ -144,7 +169,7 @@ fn resolve_catalog_and_warnings(
 /// `^<latest>`. The scan order matches pnpm's `findSpec` /
 /// `guessDependencyType` (`DEPENDENCIES_OR_PEER_FIELDS`):
 /// `optionalDependencies`, `dependencies`, `devDependencies`,
-/// `peerDependencies` — the first-found specifier wins even when the
+/// `peerDependencies`, the first-found specifier wins even when the
 /// add targets a different group ([`PackageManifest::add_dependency`]
 /// then removes the entry from its old group).
 pub(super) fn declared_specifier(manifest: &PackageManifest, package_name: &str) -> Option<String> {
@@ -161,8 +186,8 @@ pub(super) fn declared_specifier(manifest: &PackageManifest, package_name: &str)
 /// The bare specifier to reconcile against the catalogs:
 /// - an explicit `@<version>` is resolved to a concrete version and
 ///   recorded with the range operator it (or the existing entry)
-///   pins — `pnpm add foo@^7` records `^7.8.4`, not
-///   `^7`. An `npm:` alias records its target the same way —
+///   pins, `pnpm add foo@^7` records `^7.8.4`, not
+///   `^7`. An `npm:` alias records its target the same way,
 ///   `pnpm add v2@npm:foo@1` records `npm:foo@^1.0.0`. Other protocols
 ///   stay verbatim;
 /// - an explicit `node@runtime:<spec>` is likewise pinned to the
@@ -172,13 +197,13 @@ pub(super) fn declared_specifier(manifest: &PackageManifest, package_name: &str)
 /// - an explicit `deno` / `bun` `tool:` or `runtime:` request is saved as
 ///   `runtime:`, the spelling its folded declaration reads back as;
 /// - a `jsr:` selector is pinned the same way and rendered back under
-///   its protocol — `pnpm add jsr:@scope/pkg` records `jsr:^1.2.3`;
+///   its protocol, `pnpm add jsr:@scope/pkg` records `jsr:^1.2.3`;
 /// - a re-add with no version keeps the dependency's current
 ///   specifier verbatim (a `catalog:` reference, a range, or an
-///   exact pin) — `pnpm add <existing>` without a
+///   exact pin), `pnpm add <existing>` without a
 ///   version leaves the declared range untouched;
 /// - a brand-new dependency the catalog already lists takes the
-///   `catalog:` reference — naming no version asks for whatever the
+///   `catalog:` reference, naming no version asks for whatever the
 ///   workspace agreed on, which is the entry, not the `latest` range
 ///   it happens to resolve to today;
 /// - any other brand-new dependency takes the range the workspace
@@ -197,6 +222,11 @@ pub(super) async fn bare_save_specifier(
     if let Some(ProtocolSelector::Npm { name, spec }) = npm_alias_target(package_selector)? {
         return resolve_npm_alias_save_specifier(&name, spec, prev_specifier, manifest, inputs)
             .await;
+    }
+    // `AddSelector::parse` already resolved a registry tool to the specifier
+    // it saves.
+    if let Some(spec) = explicit_spec.filter(|spec| RegistryToolRequest::parse(spec).is_some()) {
+        return Ok(spec.to_string().into());
     }
     if let Some(workspace_specifier) = workspace_save_specifier(
         package_name,
@@ -346,43 +376,49 @@ pub(super) fn listing_catalog_name<'a>(
     Some(catalog_name)
 }
 
+#[cfg(feature = "runtime-provisioning")]
 pub(super) async fn resolve_node_runtime_specifier(
     version_spec: &str,
     prev_specifier: Option<&str>,
     inputs: &AddResolveInputs<'_, '_>,
 ) -> Result<String, AddError> {
     let config = inputs.add.config;
-    let mut node_resolver = NodeResolver::new_with_auth(
+    let node_resolver = create_configured_node_resolver(
+        config,
         std::sync::Arc::clone(&inputs.owned.http_client_arc),
-        std::sync::Arc::clone(&config.auth_headers),
     );
-    node_resolver.node_download_mirrors.clone_from(&config.node_download_mirrors);
-    node_resolver.mirror = config.tool_mirror(Tool::Node).map(ToString::to_string);
-    node_resolver.channel_mirrors = config.tool_channel_mirrors(Tool::Node);
-    node_resolver.offline = config.offline;
-    node_resolver.cache_dir = Some(config.cache_dir.clone());
+    let pick_policy = super::registry::add_pick_policy(inputs, "node")?;
+    let policy = ResolutionPolicyOptions {
+        published_by: pick_policy.published_by,
+        published_by_exclude: pick_policy.published_by_exclude,
+        ..ResolutionPolicyOptions::default()
+    };
     node_resolver
-        .resolve_save_specifier(version_spec, prev_specifier)
+        .resolve_save_specifier(version_spec, prev_specifier, &policy)
         .await
         .map_err(AddError::ResolveRuntimeSpec)
 }
+
+#[cfg(not(feature = "runtime-provisioning"))]
+pub(super) async fn resolve_node_runtime_specifier(
+    _version_spec: &str,
+    _prev_specifier: Option<&str>,
+    _inputs: &AddResolveInputs<'_, '_>,
+) -> Result<String, AddError> {
+    Err(AddError::RuntimeProvisioningUnavailable)
+}
 /// Split a `pacquet add` argument into its package name and optional
-/// `@<version>` part. The version separator is the first `@` at or after
-/// index 1, so a leading scope `@` (`@scope/pkg`) is never mistaken for a
-/// version.
+/// `@<version>` part, without mistaking a leading scope `@` (`@scope/pkg`)
+/// for a version separator.
 pub(super) fn split_name_spec(input: &str) -> (&str, Option<&str>) {
-    match input
-        .get(1..)
-        .and_then(|rest| rest.find('@'))
-        .map(|offset| offset + 1)
-    {
+    match pnpm_deps_path::version_separator_index(input) {
         Some(idx) => (&input[..idx], Some(&input[idx + 1..])),
         None => (input, None),
     }
 }
 /// The specifier `pacquet add <name>@<spec>` saves when `<spec>` isn't a plain
-/// registry range. A hosted-git request — a bare `owner/repo#committish`
-/// shorthand or a GitHub / GitLab / Bitbucket URL — is rewritten to its
+/// registry range. A hosted-git request (a bare `owner/repo#committish`
+/// shorthand or a GitHub / GitLab / Bitbucket URL) is rewritten to its
 /// `github:` / `gitlab:` / `bitbucket:` shortcut form. Everything else
 /// (`file:`, `link:`, `workspace:`, `npm:` aliases, tarball URLs) is
 /// kept verbatim.
@@ -399,3 +435,6 @@ pub(super) fn normalized_save_specifier(spec: &str) -> String {
         _ => spec.to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,19 +1,32 @@
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+};
 
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{
+    StreamExt,
+    TryStreamExt,
+    stream,
+};
 use pnpm_config::Config;
 use pnpm_publish::{
-    PublishNetwork, PublishPackedPkgOptions, find_registry_info, publish_config_registry,
+    PublishNetwork,
+    PublishPackedPkgOptions,
+    find_registry_info,
+    publish_config_registry,
     wait_for_published_packages,
 };
 use pnpm_reporter::Reporter;
 
-use super::{PublishArgs, recursive::publish_eligible};
+use super::{
+    PublishArgs,
+    recursive::publish_eligible,
+};
 
 impl PublishArgs {
     pub(super) async fn wait_for_existing_projects<Reporter: self::Reporter>(
         &self,
-        graph: &pnpm_workspace_projects_filter::ProjectGraph<pnpm_workspace::GraphPkg<'_>>,
+        graph: &pnpm_workspace_projects_filter::ProjectGraph<pnpm_package_manager::GraphPkg<'_>>,
         to_publish: &HashSet<PathBuf>,
         config: &Config,
         opts: &PublishPackedPkgOptions,

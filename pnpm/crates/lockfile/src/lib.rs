@@ -12,7 +12,9 @@ pub use lazy_lockfile::*;
 pub use load_lockfile::*;
 pub use lockfile_version::*;
 pub use merge_lockfile_changes::*;
+pub use next_format::*;
 pub use package_metadata::*;
+pub use package_root_link::*;
 pub use patched_dep_paths::*;
 pub use peer_bindings::*;
 pub use peer_edges::*;
@@ -22,6 +24,14 @@ pub use pkg_name_suffix::*;
 pub use pkg_name_ver::*;
 pub use pkg_name_ver_peer::*;
 pub use pkg_ver_peer::*;
+pub use pnpm_local_spec::{
+    escapes_workspace_root,
+    is_drive_letter_prefix,
+    is_host_filesystem_specifier,
+    is_non_local_filesystem_subdep_spec,
+    is_tarball_filename,
+    strip_package_name_from_local_spec,
+};
 pub use project_snapshot::*;
 pub use prune_env_lockfile::*;
 pub use prune_time::*;
@@ -29,6 +39,7 @@ pub use prune_undeclared_importer_deps::*;
 pub use resolution::*;
 pub use resolution_settings::*;
 pub use resolved_dependency::*;
+pub use restore_moved_links::*;
 pub use save_lockfile::*;
 pub use snapshot_dep_ref::*;
 pub use snapshot_entry::*;
@@ -41,13 +52,18 @@ mod filter_by_importers;
 mod freshness;
 mod git_branch_lockfile;
 mod git_merge_file;
+mod implied_version;
 mod injected_deps;
 mod integrity_target;
+mod json_document;
 mod lazy_lockfile;
 mod load_lockfile;
 mod lockfile_version;
 mod merge_lockfile_changes;
+mod next_format;
 mod package_metadata;
+mod package_root_link;
+mod parallel_parse;
 mod patched_dep_paths;
 mod peer_bindings;
 mod peer_edges;
@@ -64,6 +80,7 @@ mod prune_undeclared_importer_deps;
 mod resolution;
 mod resolution_settings;
 mod resolved_dependency;
+mod restore_moved_links;
 mod save_lockfile;
 mod serialize_yaml;
 mod snapshot_dep_ref;
@@ -72,8 +89,15 @@ mod yaml_documents;
 mod yaml_emit;
 
 use indexmap::IndexMap;
-use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use serde::{
+    Deserialize,
+    Deserializer,
+    Serialize,
+};
+use std::collections::{
+    BTreeMap,
+    HashMap,
+};
 
 /// Package key used by the `packages:` and `snapshots:` maps.
 ///
@@ -113,7 +137,7 @@ pub struct LockfileSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_scoped_optional_peers: Option<bool>,
     /// `injectWorkspacePackages` recorded by the install that wrote
-    /// this lockfile. `false` round-trips as a missing key — the key
+    /// this lockfile. `false` round-trips as a missing key, the key
     /// is stripped on save so historic v9 lockfiles (which never
     /// carried it) stay byte-identical after a re-save. The drift
     /// gate reads the value as a boolean, so a missing key and `false`
@@ -129,6 +153,12 @@ pub struct LockfileSettings {
     /// entries pin tar hashes, omitted otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity_target: Option<IntegrityTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolve_platforms: Option<Vec<String>>,
+    /// The hash of each `ghReleaseTools` entry the lockfile's `gh-release:`
+    /// tools were resolved with, by `<owner>/<repo>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gh_release_tools: Option<BTreeMap<String, String>>,
     #[serde(flatten)]
     pub resolution: ResolutionSettings,
 }
@@ -157,9 +187,20 @@ impl Lockfile {
 /// were read. See [`Lockfile::extra`].
 pub type LockfileExtra = IndexMap<String, serde_json::Value>;
 
-/// A pnpm lockfile using a supported wire format.
+/// A pnpm lockfile, with peer-suffixed keys.
+pub type Lockfile = LockfileDocument;
+
+/// A lockfile document. `Importer`, `Snapshot` and `Settings` are the shapes
+/// of the parts the formats differ in. [`Lockfile`] holds the peer-suffixed ones,
+/// and [`NextLockfile`] those of [the next format](crate::NEXT_LOCKFILE_MAJOR).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(bound(
+    serialize = "Importer: Serialize + Sync, Snapshot: Serialize + Sync, Package: Serialize + Sync, \
+                 Settings: Serialize",
+    deserialize = "Importer: Deserialize<'de>, Snapshot: Deserialize<'de>, Package: Deserialize<'de>, \
+                   Settings: Deserialize<'de>",
+))]
 #[cfg_attr(
     dylint_lib = "perfectionist",
     expect(
@@ -167,13 +208,18 @@ pub type LockfileExtra = IndexMap<String, serde_json::Value>;
         reason = "The fields mirror the pnpm-lock.yaml format."
     )
 )]
-pub struct Lockfile {
+pub struct LockfileDocument<
+    Importer = ProjectSnapshot,
+    Snapshot = SnapshotEntry,
+    Package = PackageMetadata,
+    Settings = LockfileSettings,
+> {
     pub lockfile_version: LockfileVersion<9>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub settings: Option<LockfileSettings>,
+    pub settings: Option<Settings>,
 
-    /// `catalogs:` snapshot — the resolved specifier + version for every
+    /// `catalogs:` snapshot, the resolved specifier + version for every
     /// catalog-referenced direct dependency. Sits between `settings` and
     /// `overrides` in the root-key order, so the field is declared here
     /// to serialize in the same position.
@@ -182,7 +228,7 @@ pub struct Lockfile {
 
     /// `overrides` recorded by the install that wrote this lockfile.
     /// Kept in an [`IndexMap`] so the entries serialize in the order
-    /// the user declared them — this map is **not** sorted (it is the
+    /// the user declared them; this map is **not** sorted (it is the
     /// one lockfile map left out of the root-key sort), so preserving
     /// insertion order is what keeps the lockfile byte-stable.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -193,27 +239,27 @@ pub struct Lockfile {
     /// install, drift between this value and the freshly-computed
     /// checksum of `Config::package_extensions` is what
     /// [`crate::check_lockfile_settings`] flags as outdated. `None`
-    /// when no `packageExtensions` were configured at write time — the
+    /// when no `packageExtensions` were configured at write time, the
     /// checksum short-circuits to nothing on empty input, so an empty
     /// `packageExtensions` round-trips identically.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub package_extensions_checksum: Option<String>,
 
     /// `pnpmfileChecksum` recorded by the install that wrote this
-    /// lockfile — the normalized-content hash of the project's
+    /// lockfile, the normalized-content hash of the project's
     /// `.pnpmfile.{cjs,mjs}` when it exports hooks. Top-level in the v9
     /// wire shape, serialized right after `packageExtensionsChecksum`
     /// in the root-key order. `None` when the project has no pnpmfile
-    /// (or one without a `hooks` export) — the key is omitted in that
+    /// (or one without a `hooks` export), the key is omitted in that
     /// case.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pnpmfile_checksum: Option<String>,
 
     /// `ignoredOptionalDependencies` recorded by the install that
-    /// wrote this lockfile. Top-level in the v9 wire shape —
+    /// wrote this lockfile. Top-level in the v9 wire shape,
     /// **not** inside `settings`. On a subsequent install, drift
     /// between this set and `Config::ignored_optional_dependencies` is
-    /// what `satisfies_package_manifest` flags as outdated.
+    /// what [`satisfies_package_manifest`] flags as outdated.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ignored_optional_dependencies: Option<Vec<String>>,
 
@@ -235,21 +281,23 @@ pub struct Lockfile {
         skip_serializing_if = "HashMap::is_empty",
         serialize_with = "crate::serialize_yaml::sorted_map"
     )]
-    pub importers: HashMap<String, ProjectSnapshot>,
+    /// `importers` in today's format and `projects` in the next.
+    #[serde(alias = "projects")]
+    pub importers: HashMap<String, Importer>,
 
     #[serde(
         skip_serializing_if = "Option::is_none",
         serialize_with = "crate::serialize_yaml::sorted_map_opt"
     )]
-    pub packages: Option<HashMap<PackageKey, PackageMetadata>>,
+    pub packages: Option<HashMap<PackageKey, Package>>,
 
     #[serde(
         skip_serializing_if = "Option::is_none",
         serialize_with = "crate::serialize_yaml::sorted_map_opt"
     )]
-    pub snapshots: Option<HashMap<PackageKey, SnapshotEntry>>,
+    pub snapshots: Option<HashMap<PackageKey, Snapshot>>,
 
-    /// `time:` — the publish date of every direct dependency, recorded
+    /// `time:`: the publish date of every direct dependency, recorded
     /// by a `resolutionMode: time-based` install. It is the fallback
     /// source of a package's publish date when the registry's
     /// abbreviated metadata carries none, so the cutoff a later
@@ -264,8 +312,8 @@ pub struct Lockfile {
     /// round trip does not delete them.
     ///
     /// Tools that drive pnpm programmatically record their own state
-    /// alongside the lockfile — Bit writes a `bit:` block listing the
-    /// dependencies whose build scripts it has approved — and a lockfile
+    /// alongside the lockfile. Bit writes a `bit:` block listing the
+    /// dependencies whose build scripts it has approved, and a lockfile
     /// rewrite that silently dropped it would lose that state on every
     /// install. Serialized last, after every key pnpm defines, which is
     /// where such a block already sits in the files pnpm's own consumers
@@ -281,8 +329,8 @@ pub struct Lockfile {
 /// metadata for the same key. Passing them as one value is what keeps a
 /// caller from pairing one lockfile's snapshots with another's
 /// metadata, and it lets a phase that must be handed *the same* maps
-/// twice — `CasPrefetch` derives a cache key per snapshot that
-/// `CreateVirtualStore` then consumes — take one argument instead of
+/// twice (`CasPrefetch` derives a cache key per snapshot that
+/// `CreateVirtualStore` then consumes) take one argument instead of
 /// two that must agree.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LockfileEntries<'a> {
@@ -382,7 +430,7 @@ impl Lockfile {
     /// and `dependencies` only, but its in-memory `specifiers` map
     /// spans every dependency group; pacquet's v9-inline model leaves
     /// `specifiers` unpopulated, so the equivalent check here inspects
-    /// all three group maps — otherwise a dev-only install would
+    /// all three group maps; otherwise a dev-only install would
     /// misread as empty and delete its current lockfile.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -428,6 +476,7 @@ impl Lockfile {
             packages
                 .entry(key)
                 .or_insert_with(|| PackageMetadata {
+                    specifiers: None,
                     resolution: LockfileResolution::Directory(directory_resolution),
                     version: None,
                     engines: None,
@@ -448,10 +497,10 @@ impl Lockfile {
 /// Accepts both shapes a lockfile can carry for a `patchedDependencies`
 /// entry: the bare patch-file hash pnpm writes today, and the
 /// `{hash, path}` mapping pnpm 10 wrote. The mapping collapses to its
-/// hash — the path is redundant, since patch paths come from the
-/// project's `patchedDependencies` config — so a lockfile committed by
+/// hash (the path is redundant, since patch paths come from the
+/// project's `patchedDependencies` config) so a lockfile committed by
 /// pnpm 10 installs unchanged and normalizes the next time it is saved.
-fn deserialize_patched_dependencies<'de, Deser>(
+pub(crate) fn deserialize_patched_dependencies<'de, Deser>(
     deserializer: Deser,
 ) -> Result<Option<BTreeMap<String, String>>, Deser::Error>
 where

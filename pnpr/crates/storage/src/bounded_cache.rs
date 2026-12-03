@@ -1,5 +1,9 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    borrow::Borrow,
+    collections::{
+        HashMap,
+        VecDeque,
+    },
     hash::Hash,
 };
 
@@ -28,8 +32,35 @@ impl<Key, Value> Default for BoundedCache<Key, Value> {
 
 impl<Key: Clone + Eq + Hash, Value> BoundedCache<Key, Value> {
     /// The value stored for `key`.
-    pub fn get(&self, key: &Key) -> Option<&Value> {
+    pub fn get<Query>(&self, key: &Query) -> Option<&Value>
+    where
+        Key: Borrow<Query>,
+        Query: Eq + Hash + ?Sized,
+    {
         self.entries.get(key).map(|entry| &entry.value)
+    }
+
+    /// Remove and return the value stored for `key`.
+    pub fn remove<Query>(&mut self, key: &Query) -> Option<Value>
+    where
+        Key: Borrow<Query>,
+        Query: Eq + Hash + ?Sized,
+    {
+        let removed = self.entries.remove(key)?;
+        self.weight -= removed.weight;
+        Some(removed.value)
+    }
+
+    /// Number of entries currently retained.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the cache retains no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     /// Insert an entry no heavier than `budget`, evicting oldest entries to fit.

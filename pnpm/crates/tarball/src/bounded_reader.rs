@@ -1,4 +1,7 @@
-use std::io::{self, Read};
+use std::io::{
+    self,
+    Read,
+};
 
 /// A stream that ends in an error once it has given out more than `limit`
 /// bytes, for unpacking an archive whose compressed size does not bound
@@ -19,7 +22,9 @@ impl<Stream: Read> Read for BoundedReader<Stream> {
         let read = self.inner.read(buffer)?;
         self.left = self.left
             .checked_sub(read as u64)
-            .ok_or_else(|| io::Error::other("it unpacks to more than it may"))?;
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::FileTooLarge, "it unpacks to more than it may")
+            })?;
         Ok(read)
     }
 }

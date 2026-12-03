@@ -1,8 +1,12 @@
 use pnpm_config::Config;
 use pnpm_fs::lexical_normalize;
 use std::{
-    ffi::{OsStr, OsString},
-    path::{Path, PathBuf},
+    collections::BTreeSet,
+    ffi::OsString,
+    path::{
+        Path,
+        PathBuf,
+    },
 };
 
 /// The modules directory of each importer of a lockfile.
@@ -14,31 +18,31 @@ pub struct ImporterModulesDirs {
     lockfile_dir: PathBuf,
     root: PathBuf,
     project_relative: OsString,
-    importer_dirs: Vec<PathBuf>,
+    importer_dirs: BTreeSet<PathBuf>,
 }
 
 impl ImporterModulesDirs {
     /// `root` is resolved against `lockfile_dir` when relative, and
     /// normalized.
     #[must_use]
-    pub fn new(lockfile_dir: &Path, root: &Path, project_relative: &OsStr) -> Self {
+    pub fn new(lockfile_dir: &Path, root: &Path, project_relative: OsString) -> Self {
         ImporterModulesDirs {
             lockfile_dir: lockfile_dir.to_path_buf(),
             root: lexical_normalize(&lockfile_dir.join(root)),
-            project_relative: project_relative.to_os_string(),
-            importer_dirs: vec![lexical_normalize(lockfile_dir)],
+            project_relative,
+            importer_dirs: BTreeSet::from([lexical_normalize(lockfile_dir)]),
         }
     }
 
     /// Every importer keeps its dependencies in `node_modules`.
     #[must_use]
     pub fn node_modules(lockfile_dir: &Path) -> Self {
-        Self::new(lockfile_dir, Path::new("node_modules"), OsStr::new("node_modules"))
+        Self::new(lockfile_dir, Path::new("node_modules"), OsString::from("node_modules"))
     }
 
     #[must_use]
     pub fn from_config(config: &Config, lockfile_dir: &Path) -> Self {
-        Self::new(lockfile_dir, &config.modules_dir, config.modules_dir_name())
+        Self::new(lockfile_dir, &config.modules_dir, config.modules_dir_name().to_os_string())
     }
 
     /// Records the directories of the lockfile's importers, so
@@ -61,8 +65,9 @@ impl ImporterModulesDirs {
     pub fn holds_importer(&self, dir: &Path) -> bool {
         let dir = lexical_normalize(dir);
         self.importer_dirs
-            .iter()
-            .any(|importer_dir| importer_dir.starts_with(&dir))
+            .range(dir.clone()..)
+            .next()
+            .is_some_and(|importer_dir| importer_dir.starts_with(&dir))
     }
 
     /// The modules directory of the importer whose directory is
@@ -82,6 +87,26 @@ impl ImporterModulesDirs {
     #[must_use]
     pub fn of_importer_id(&self, importer_id: &str) -> PathBuf {
         self.of(&self.lockfile_dir.join(importer_id))
+    }
+
+    /// The directory that removals under `dir` must stay inside: the
+    /// lockfile directory for a path inside it, else the root's modules
+    /// directory for a path inside that one, else the lockfile directory.
+    #[must_use]
+    pub fn removal_bound(&self, dir: &Path) -> &Path {
+        let dir = lexical_normalize(dir);
+        if !dir.starts_with(lexical_normalize(&self.lockfile_dir)) && dir.starts_with(&self.root) {
+            &self.root
+        } else {
+            &self.lockfile_dir
+        }
+    }
+
+    /// The canonical path of `modules_dir` when it resolves inside its
+    /// [`Self::removal_bound`]. See [`crate::confined_modules_dir`].
+    #[must_use]
+    pub fn confined(&self, modules_dir: &Path) -> Option<PathBuf> {
+        crate::confined_modules_dir(modules_dir, self.removal_bound(modules_dir))
     }
 
     #[must_use]

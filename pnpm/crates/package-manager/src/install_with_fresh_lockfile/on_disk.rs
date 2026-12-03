@@ -2,16 +2,30 @@ pub(super) use projects::OnDiskProjects;
 
 mod projects;
 
-use super::{FreshInputs, errors::InstallWithFreshLockfileError, resolver_setup};
-use crate::{CreateVirtualStore, CreateVirtualStoreOutput, SkippedSnapshots};
-use pnpm_config::{Config, NodeLinker};
+use super::{
+    FreshInputs,
+    errors::InstallWithFreshLockfileError,
+    resolver_setup,
+};
+use crate::{
+    CreateVirtualStore,
+    CreateVirtualStoreOutput,
+    SkippedSnapshots,
+};
+use pnpm_config::{
+    Config,
+    NodeLinker,
+};
 use pnpm_lockfile::LockfileEntries;
-use pnpm_reporter::{LogEvent, LogLevel, Reporter, Stage, StageLog};
+use pnpm_reporter::Reporter;
 use pnpm_tarball::MemCache;
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{Arc, atomic::AtomicU8},
+    sync::{
+        Arc,
+        atomic::AtomicU8,
+    },
 };
 
 /// Write the freshly-built wanted lockfile to `target`, first running the
@@ -95,6 +109,7 @@ pub(super) struct OnDiskRuntime<'a> {
         Option<pnpm_deps_restorer::materialization_plan::DeferredEngineName>,
     pub(super) known_requires_build: Option<&'a pnpm_deps_restorer::RequiresBuildBySnapshot>,
     pub(super) known_bins: Option<&'a pnpm_deps_restorer::PackageBins>,
+    pub(super) latest_versions: Option<&'a pnpm_deps_restorer::LatestVersions>,
 }
 
 /// What the on-disk phases leave for the install's result.
@@ -105,12 +120,6 @@ pub(super) struct OnDiskOutput {
     pub(super) skipped: SkippedSnapshots,
 }
 impl<'a> OnDiskInputs<'a> {
-    /// See `linking::run_link_phase` for why this anchors on
-    /// `Config::modules_dir_anchor` rather than the install root.
-    fn symlink_root(&self) -> &'a Path {
-        self.ctx.config.modules_dir_anchor().unwrap_or(self.ctx.workspace_root)
-    }
-
     /// Materialize the virtual store. Skipped snapshots stay out of every
     /// map the output carries; the fetch failures it reports are folded into
     /// the skip set by the caller before anything links.
@@ -137,9 +146,9 @@ impl<'a> OnDiskInputs<'a> {
                 skipped,
                 include_optional: self.include_transitive_optional_dependencies,
                 supported_architectures: self.install.projects.supported_architectures,
-                platform_lockfile: Some(self.projects.platform_lockfile),
                 known_requires_build: self.runtime.known_requires_build,
                 known_bins: self.runtime.known_bins,
+                rebuild: None,
             },
             ctx: self.ctx,
 
@@ -154,7 +163,7 @@ impl<'a> OnDiskInputs<'a> {
             // batch's only on-disk dedup is the store-index row, which the
             // prefetcher's writer commits asynchronously. Without the
             // shared cache a snapshot whose prefetch hasn't committed its
-            // row yet is classified cold and re-downloaded — a race that
+            // row yet is classified cold and re-downloaded, a race that
             // routing the cold batch through the mem cache fixes by
             // reusing the in-flight download instead.
 
@@ -180,6 +189,7 @@ impl<'a> OnDiskInputs<'a> {
     fn link_lockfiles<'b>(
         &self,
         materialized_snapshots: &'b [pnpm_lockfile::PackageKey],
+        selected_snapshots: Option<&'b [pnpm_lockfile::PackageKey]>,
     ) -> pnpm_deps_restorer::LinkLockfiles<'b>
     where
         'a: 'b,
@@ -190,6 +200,7 @@ impl<'a> OnDiskInputs<'a> {
             materialized_snapshots: (!self.install.prior.relink_every_slot_bin).then_some(
                 materialized_snapshots,
             ),
+            selected_snapshots,
             sidecar_lockfile: self.projects.materialization_lockfile,
         }
     }
@@ -211,19 +222,23 @@ impl<'a> OnDiskInputs<'a> {
 
         let linked = pnpm_deps_restorer::linking::run_link_phase::<Reporter>(
             pnpm_deps_restorer::linking::LinkPhaseInputs {
-                graph: self.link_lockfiles(&materialized.materialized_snapshots),
+                graph: self.link_lockfiles(
+                    &materialized.snapshot_placement.materialized,
+                    materialized.snapshot_placement.loaded.as_deref(),
+                ),
                 packages: pnpm_deps_restorer::LinkPackageData {
                     package_manifests: &materialized.package_manifests,
                     package_bins: Some(&materialized.package_bins),
                     requires_build_by_snapshot: Some(&materialized.requires_build_by_snapshot),
                     cas_paths_by_pkg_id: materialized.cas_paths_by_pkg_id.take(),
+                    cas_paths_by_snapshot: materialized.cas_paths_by_snapshot.take(),
+                    latest_versions: self.runtime.latest_versions,
                 },
                 prior: self.install.prior.link_state(),
                 projects: pnpm_deps_restorer::LinkProjects {
                     manifests: &project_manifests,
                     package_map_manifests: &package_map_project_manifests,
                     dependency_groups: self.install.projects.dependency_groups,
-                    symlink_root: self.symlink_root(),
                     trusted_importer_ids: self.projects.project_anchor_importer_ids,
                     root_component_importers: &root_component_importers,
                 },
@@ -235,16 +250,13 @@ impl<'a> OnDiskInputs<'a> {
             skipped,
         )
         .map_err(InstallWithFreshLockfileError::LinkPhase)?;
-        if let Some(observer) = self.store.resolution_observer {
-            observer.flush_progress();
-        }
-        Reporter::emit(&LogEvent::Stage(StageLog {
-            level: LogLevel::Debug,
-            prefix: self.ctx.requester.to_string(),
-            stage: Stage::ImportingDone,
-        }));
+        super::report_importing_done::<Reporter>(
+            self.store.resolution_observer,
+            self.ctx.requester.to_owned(),
+        );
         Ok(linked)
     }
+
     fn build_graph<'b>(
         &'b self,
         materialized: &'b CreateVirtualStoreOutput,
@@ -252,14 +264,14 @@ impl<'a> OnDiskInputs<'a> {
     ) -> pnpm_deps_restorer::BuildPhaseGraph<'b> {
         pnpm_deps_restorer::BuildPhaseGraph {
             trusted_importer_ids: self.projects.project_anchor_importer_ids,
-            loaded_snapshots: self.ctx.select_loaded_snapshots(
-                self.projects.materialization_lockfile.snapshots.as_ref(),
-            ),
+            loaded_snapshots: materialized.snapshot_placement.loaded.as_deref(),
             snapshots: self.projects.materialization_lockfile.snapshots.as_ref(),
             packages: self.projects.materialization_lockfile.packages.as_ref(),
             importers: &self.projects.materialization_lockfile.importers,
             dependency_groups: self.install.projects.dependency_groups,
-            materialized_snapshots: linked.build_snapshots(&materialized.materialized_snapshots),
+            materialized_snapshots: linked.build_snapshots(
+                &materialized.snapshot_placement.materialized,
+            ),
             build_scope: linked.build_scope.as_ref(),
         }
     }
@@ -267,9 +279,7 @@ impl<'a> OnDiskInputs<'a> {
     /// Run lifecycle scripts, report ignored builds, and re-link top-level
     /// bins: the build phase the frozen path runs, so `pacquet add esbuild`
     /// reports the blocked `esbuild` build (and builds approved packages)
-    /// exactly like `pnpm`. Scripts see the install root as `INIT_CWD`; the
-    /// post-build bin link anchors on [`Self::symlink_root`], where this
-    /// path placed `node_modules`.
+    /// exactly like `pnpm`. Scripts see the install root as `INIT_CWD`.
     ///
     /// Consumes the inputs: the store-index writer handle is dropped once
     /// the side-effects-cache rows are queued, so the channel closes and
@@ -281,7 +291,6 @@ impl<'a> OnDiskInputs<'a> {
         linked: &pnpm_deps_restorer::linking::LinkPhaseOutput,
         skipped: &SkippedSnapshots,
     ) -> Result<crate::BuildModulesOutput, InstallWithFreshLockfileError> {
-        let top_level_bin_root = self.symlink_root();
         let engine_name = settle_engine_name(
             self.runtime.deferred_engine_name.take(),
             self.runtime.engine_name.take(),
@@ -291,17 +300,14 @@ impl<'a> OnDiskInputs<'a> {
         .await;
         let extra_env =
             build_extra_env(self.ctx.config, self.ctx.linker.kind, self.ctx.workspace_root);
-        publish_deps_requiring_build(
-            self.deps_requiring_build_sink.as_ref(),
-            &materialized.requires_build_by_snapshot,
-        );
+        publish_deps_requiring_build(self.deps_requiring_build_sink.as_ref(), materialized);
         let built = crate::install_frozen_lockfile::run_build_phase::<Reporter>(
             &crate::install_frozen_lockfile::BuildPhaseInputs {
                 cache: materialized.build_cache(
                     engine_name.as_deref(),
                     &self.store.store_index_writer,
                 ),
-                directories: build_directories(self.ctx, linked, top_level_bin_root),
+                directories: build_directories(self.ctx, linked),
                 graph: self.build_graph(materialized, linked),
                 policy: pnpm_deps_restorer::BuildPhasePolicy {
                     config: self.ctx.config,
@@ -395,17 +401,19 @@ pub(super) async fn finish_early_materialization<Reporter: self::Reporter + 'sta
         "phase complete",
     );
 }
-/// `CreateVirtualStore` keeps skipped snapshots out of this map, so it holds
-/// only what the install put on disk. See [`crate::DepsRequiringBuildSink`].
+/// `CreateVirtualStore` keeps skipped snapshots out of its output, so this
+/// lists only what the install placed. See [`crate::DepsRequiringBuildSink`].
 pub(super) fn publish_deps_requiring_build(
     sink: Option<&crate::DepsRequiringBuildSink>,
-    requires_build_by_snapshot: &HashMap<pnpm_lockfile::PackageKey, bool>,
+    materialized: &CreateVirtualStoreOutput,
 ) {
     let Some(sink) = sink else { return };
-    let deps_requiring_build = requires_build_by_snapshot
+    let deps_requiring_build = materialized.requires_build_by_snapshot
         .iter()
         .filter(|(_, requires_build)| **requires_build)
-        .map(|(snapshot_key, _)| snapshot_key.to_string())
+        .map(|(snapshot_key, _)| snapshot_key)
+        .chain(&materialized.snapshot_placement.loaded_builds)
+        .map(ToString::to_string)
         .collect();
     *sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(deps_requiring_build);
 }
@@ -432,8 +440,9 @@ impl<'a> super::FreshPriorInstall<'a> {
             prune: self.prune,
             hoisted_dependencies: self.hoisted_dependencies,
             hoisted_locations: self.hoisted_locations,
-            // Rebuilds take the frozen path; a policy change rebuilds present packages here.
-            build_present_packages: self.allow_builds_changed,
+            rebuild: None,
+            // Rebuilds take the frozen path; changed builds rebuild present packages here.
+            present_builds: self.present_builds,
             unbuilt_builds: self.unbuilt_builds,
             previously_skipped: self.previously_skipped,
         }
@@ -443,11 +452,9 @@ impl<'a> super::FreshPriorInstall<'a> {
 fn build_directories<'a>(
     ctx: &'a pnpm_deps_restorer::InstallContext<'a>,
     linked: &'a pnpm_deps_restorer::linking::LinkPhaseOutput,
-    top_level_bin_root: &'a Path,
 ) -> pnpm_deps_restorer::BuildPhaseDirectories<'a> {
     pnpm_deps_restorer::BuildPhaseDirectories {
         workspace_root: ctx.workspace_root,
-        top_level_bin_root,
         layout: ctx.linker.layout,
         hoisted_pkg_roots_by_key: linked.hoisted_pkg_roots_by_key.as_ref(),
         is_hoisted: ctx.is_hoisted(),

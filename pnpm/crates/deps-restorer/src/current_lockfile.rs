@@ -3,35 +3,51 @@
 //!
 //! Rather than re-running the engine + `supportedArchitectures` +
 //! `skipped` checks at filter time, reuse the [`SkippedSnapshots`]
-//! set produced during install — its
+//! set produced during install; its
 //! [transient subset][`SkippedSnapshots::transient_only`], since
 //! installability skips stay in the file.
 //!
 //! The output drives the **next** install's diff. Without this
 //! filter, pacquet's current lockfile recorded every snapshot the
 //! resolver imagined, including ones `--no-optional` or a failed
-//! optional fetch dropped — so a follow-up install would think
+//! optional fetch dropped, so a follow-up install would think
 //! those slots were already on disk and skip work that should
 //! actually run.
 
-pub use missing_projects::missing_project_importers;
-pub use platform_archives::{KeptArchive, PlatformArchivesInput, StoredArchive, platform_archives};
-pub use reachability::{GroupSelection, ReachableLockfileGraph, VariantWalk, collect_reachable};
-pub use variant_snapshots::{has_variant_snapshots, with_selected_variant_snapshots};
+pub use missing_projects::{
+    directory_peer_catalog_references,
+    missing_project_importers,
+};
+pub use reachability::{
+    GroupSelection,
+    ReachableLockfileGraph,
+    collect_reachable,
+};
+pub use runtime_dependencies::runtime_dependency_alias;
 
 mod missing_projects;
-mod platform_archives;
 mod reachability;
-mod variant_snapshots;
+mod runtime_dependencies;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{
+        HashMap,
+        HashSet,
+    },
     path::Path,
 };
 
-use derive_more::{Display, Error};
+use derive_more::{
+    Display,
+    Error,
+};
 use miette::Diagnostic;
-use pnpm_lockfile::{Lockfile, PackageKey, Prefix, ProjectSnapshot, ResolvedDependencyMap};
+use pnpm_lockfile::{
+    Lockfile,
+    PackageKey,
+    ProjectSnapshot,
+    ResolvedDependencyMap,
+};
 use pnpm_modules_yaml::IncludedDependencies;
 
 use crate::SkippedSnapshots;
@@ -63,19 +79,12 @@ pub fn materialization_closure(
     groups: &GroupSelection,
     skipped: &SkippedSnapshots,
 ) -> MaterializationClosure {
-    // A platform variant with dependencies of its own is wired as its own
-    // snapshot. The walk follows the variant the install links.
-    let selected = match groups.variant_walk {
-        VariantWalk::Linked => with_selected_variant_snapshots(lockfile, &groups.walked_platform()),
-        VariantWalk::Every => None,
-    };
-    let lockfile = selected.as_ref().unwrap_or(lockfile);
     let reachable =
         collect_reachable(lockfile, workspace_root, initial_importer_ids, groups, |key| {
             skipped.contains(key)
         });
     // Package metadata survives an installability skip and a failed fetch but
-    // not an optional exclusion, so it needs its own reachability walk —
+    // not an optional exclusion, so it needs its own reachability walk,
     // unless those two subsets are empty, in which case the second walk would
     // retrace the first over the whole graph.
     let metadata_walk = (!skipped.optional_exclusions_are_the_only_skips()).then(|| {
@@ -128,7 +137,9 @@ fn retained_snapshots(
 /// narrow the filter is, so `pnpm install --filter` never truncates the
 /// entries of the projects it did not touch. An importer `previous_wanted`
 /// records for a project outside `real_importer_ids`, such as one a sparse
-/// checkout leaves off disk, keeps its entry and the catalog entries it uses.
+/// checkout leaves off disk, receives updated registry resolutions when catalogs
+/// or overrides change. Its local dependencies survive unless an override
+/// removes them according to `removes_dependency`.
 ///
 /// `freshly_resolved` must contain an entry for every id in
 /// `real_importer_ids`, not just the selected ones: when a global
@@ -143,19 +154,38 @@ pub fn merge_filtered_wanted_lockfile(
     real_importer_ids: &HashSet<String>,
     selected_importer_ids: &HashSet<String>,
     workspace_root: &Path,
+    removes_dependency: impl Fn(pnpm_package_manifest::DependencyGroup, &str, &str) -> bool,
 ) -> Result<Lockfile, MergeFilteredWantedLockfileError> {
     let missing_project_importers = missing_projects::retain_importers(
         previous_wanted,
         real_importer_ids,
+        workspace_root,
         &mut freshly_resolved,
+        removes_dependency,
     );
-    let can_reuse_unselected_importers = previous_wanted.is_some_and(|previous| {
-        resolution_inputs_match(previous, &freshly_resolved)
-    });
+    freshly_resolved.importers = merge_on_disk_importers(
+        previous_wanted,
+        &mut freshly_resolved,
+        real_importer_ids,
+        selected_importer_ids,
+    )?;
+    freshly_resolved.importers.extend(missing_project_importers);
+    overlay_previous_packages(&mut freshly_resolved, previous_wanted);
+    Ok(full_closure(&freshly_resolved, workspace_root))
+}
+
+fn merge_on_disk_importers(
+    previous_wanted: Option<&Lockfile>,
+    freshly_resolved: &mut Lockfile,
+    real_importer_ids: &HashSet<String>,
+    selected_importer_ids: &HashSet<String>,
+) -> Result<HashMap<String, ProjectSnapshot>, MergeFilteredWantedLockfileError> {
+    let can_reuse_unselected_importers =
+        previous_wanted.is_some_and(|previous| resolution_inputs_match(previous, freshly_resolved));
     let mut fresh_importers = std::mem::take(&mut freshly_resolved.importers);
     let mut importer_ids = real_importer_ids.iter().collect::<Vec<_>>();
     importer_ids.sort();
-    freshly_resolved.importers = importer_ids
+    importer_ids
         .into_iter()
         .map(|importer_id| {
             let previous_importer =
@@ -163,7 +193,12 @@ pub fn merge_filtered_wanted_lockfile(
             let importer = match previous_importer {
                 Some(previous_importer)
                     if can_reuse_unselected_importers
-                        && !selected_importer_ids.contains(importer_id) =>
+                        && !selected_importer_ids.contains(importer_id)
+                        && pnpm_lockfile::inconsistent_catalog_dependency(
+                            previous_importer,
+                            freshly_resolved.catalogs.as_ref(),
+                        )
+                        .is_none() =>
                 {
                     previous_importer.clone()
                 }
@@ -175,16 +210,7 @@ pub fn merge_filtered_wanted_lockfile(
             };
             Ok((importer_id.clone(), importer))
         })
-        .collect::<Result<_, MergeFilteredWantedLockfileError>>()?;
-    freshly_resolved.importers.extend(missing_project_importers);
-    overlay_previous_packages(&mut freshly_resolved, previous_wanted);
-    // The wanted lockfile is the same on every platform, so it keeps what
-    // any variant installs, not only the variant this host links.
-    Ok(full_closure(
-        &freshly_resolved,
-        workspace_root,
-        &GroupSelection::all().walking_every_variant(),
-    ))
+        .collect()
 }
 
 /// Fill in the `packages` and `snapshots` entries `previous_wanted` recorded
@@ -234,7 +260,7 @@ pub fn merge_filtered_current_lockfile(
     let retained = retained_closure(previous_current, &selected.importer_ids, workspace_root);
     let selected_packages = selected.lockfile.packages.clone();
     let merged = overlay_lockfiles(wanted, previous_current, retained, selected.lockfile);
-    let mut final_lockfile = full_closure(&merged, workspace_root, &GroupSelection::all());
+    let mut final_lockfile = full_closure(&merged, workspace_root);
     if let Some(selected_packages) = selected_packages {
         final_lockfile.packages.get_or_insert_default().extend(selected_packages);
     }
@@ -290,7 +316,7 @@ fn overlay_lockfiles(
 }
 
 /// The closure over every importer and dependency group of `lockfile`.
-fn full_closure(lockfile: &Lockfile, workspace_root: &Path, groups: &GroupSelection) -> Lockfile {
+fn full_closure(lockfile: &Lockfile, workspace_root: &Path) -> Lockfile {
     let importer_ids = lockfile.importers
         .keys()
         .cloned()
@@ -299,7 +325,7 @@ fn full_closure(lockfile: &Lockfile, workspace_root: &Path, groups: &GroupSelect
         lockfile,
         workspace_root,
         &importer_ids,
-        groups,
+        &GroupSelection::all(),
         &SkippedSnapshots::new(),
     )
     .lockfile
@@ -336,7 +362,7 @@ fn restore_skipped_package_metadata(
 /// optional package is skipped, its own dependency subtree is not
 /// materialized either, and both stacks must record the same set.
 ///
-/// Only the persisted `installability` subset seeds the closure — and
+/// Only the persisted `installability` subset seeds the closure, and
 /// only that subset receives the additions. Transient skips
 /// (`--no-optional`, `--no-runtime`, a failed optional fetch) must not
 /// leak into `.modules.yaml`, or a later install's seed would keep their
@@ -429,8 +455,8 @@ pub fn filter_lockfile_for_current(
     // Every importer is a root here, so no importer has to be *discovered*
     // through a `link:` dep and the walk needs no real workspace root to
     // resolve those links against. The empty root keeps the walk in the
-    // lockfile-relative space importer IDs already use — `importer_root_dir("", id)`
-    // is `id` — so link resolution stays correct rather than merely unused.
+    // lockfile-relative space importer IDs already use (`importer_root_dir("", id)`
+    // is `id`) so link resolution stays correct rather than merely unused.
     materialization_closure(
         lockfile,
         Path::new(""),
@@ -474,7 +500,7 @@ fn retain_reachable(
         if retain_non_runtime
             && spec.version
                 .ver_peer()
-                .is_none_or(|version| version.prefix() != Prefix::Runtime)
+                .is_none_or(|version| !version.prefix().is_tool())
         {
             return true;
         }

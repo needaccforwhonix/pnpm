@@ -1,4 +1,4 @@
-//! `pacquet docs` / `pacquet home` — open the documentation of a package
+//! `pacquet docs` / `pacquet home`: open the documentation of a package
 //! in the browser.
 //!
 //! The browser-opening success path is covered by the unit tests
@@ -8,7 +8,7 @@
 
 use assert_cmd::prelude::*;
 use command_extra::CommandExtra;
-use pnpm_testing_utils::bin::CommandTempCwd;
+use pnpm_testing_utils_registry::bin::CommandTempCwd;
 use std::process::Command;
 
 fn pacquet(workspace: &std::path::Path) -> Command {

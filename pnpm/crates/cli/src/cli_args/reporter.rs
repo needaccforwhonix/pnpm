@@ -4,13 +4,26 @@ mod skipped_downloads;
 
 use clap::ValueEnum;
 use pnpm_config::ColorMode;
-use pnpm_default_reporter::{DefaultReporter, MaxLogLevel, SummaryScope};
+use pnpm_default_reporter::{
+    DefaultReporter,
+    MaxLogLevel,
+    SummaryScope,
+};
 use pnpm_reporter::{
-    GlobalLog, LogEvent, LogLevel, NdjsonReporter, PnpmLog, Reporter, SilentReporter,
+    GlobalLog,
+    LogEvent,
+    LogLevel,
+    NdjsonReporter,
+    PnpmLog,
+    Reporter,
+    SilentReporter,
 };
 use std::{
     path::Path,
-    sync::atomic::{AtomicU8, Ordering},
+    sync::atomic::{
+        AtomicU8,
+        Ordering,
+    },
 };
 
 /// Output format for progress and log messages.
@@ -23,7 +36,7 @@ pub enum ReporterType {
     /// not a terminal.
     #[default]
     Default = 0,
-    /// Like `default` but forces the append-only rendering even on a TTY —
+    /// Like `default` but forces the append-only rendering even on a TTY;
     /// one line per update, no cursor movement.
     AppendOnly = 1,
     /// Newline-delimited JSON on stderr.
@@ -222,7 +235,8 @@ pub(crate) enum EventFilter {
     /// The lockfile-only comparison pass: hide the install-tree events and the
     /// terminal "Already up to date".
     GlobalUpdateResolution = 1,
-    /// A materializing pass: `update -g` prints one summary of its own.
+    /// A materializing pass: `add -g` and `update -g` print one summary of
+    /// their own.
     GlobalUpdateMaterialization = 2,
     /// Work that runs quietly regardless of `--reporter`, such as provisioning
     /// the pnpm version a project pins.
@@ -300,10 +314,11 @@ pub(crate) struct LifecycleReporterSetup {
     pub(crate) stream_output: bool,
     pub(crate) aggregate_output: bool,
     pub(crate) hide_prefix: bool,
+    pub(crate) summarize_scripts: bool,
 }
 
 /// Seed the process-global default-reporter state that can't be recovered
-/// from events. Idempotent — the first call wins, so it has to run before
+/// from events. Idempotent, the first call wins, so it has to run before
 /// anything can emit.
 pub(crate) fn configure_default_reporter(setup: &DefaultReporterSetup<'_>) {
     pnpm_default_reporter::set_cwd(setup.dir.to_string_lossy().into_owned());
@@ -319,6 +334,9 @@ pub(crate) fn configure_default_reporter(setup: &DefaultReporterSetup<'_>) {
     if setup.lifecycle.hide_prefix {
         pnpm_default_reporter::hide_lifecycle_prefix();
     }
+    if setup.lifecycle.summarize_scripts {
+        pnpm_default_reporter::summarize_scripts();
+    }
     pnpm_default_reporter::set_summary_scope(setup.summary_scope);
     pnpm_default_reporter::set_reports_scope(setup.reports_scope);
     pnpm_default_reporter::set_hide_added_pkgs_progress(setup.hide_added_pkgs_progress);
@@ -328,9 +346,18 @@ pub(crate) fn configure_default_reporter(setup: &DefaultReporterSetup<'_>) {
     }
 }
 
+/// Drop the project prefix from progress lines when the workspace shares
+/// one lockfile: its directory is then the only project that reports
+/// progress, so the prefix names nothing.
+pub(crate) fn configure_progress_prefix(config: &pnpm_config::Config) {
+    if config.workspace_dir.is_some() && config.shared_workspace_lockfile {
+        pnpm_default_reporter::hide_progress_prefix();
+    }
+}
+
 /// Seed the default reporter's verbosity ceiling from the `--loglevel`
 /// value. `silent` and an absent flag leave the [`MaxLogLevel::Info`]
-/// default in place — `silent` never reaches the default reporter (see
+/// default in place, `silent` never reaches the default reporter (see
 /// [`ReporterFlags::resolve`]).
 pub(crate) fn configure_max_log_level(loglevel: Option<LogLevelSetting>) {
     if let Some(level) = loglevel.and_then(LogLevelSetting::as_max_log_level) {

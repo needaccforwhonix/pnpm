@@ -1,23 +1,46 @@
 use super::{
     super::{
-        Install, PROJECT_LIFECYCLE_STAGES, PROJECT_POST_UNINSTALL_STAGES,
-        PROJECT_PRE_UNINSTALL_STAGES, ProjectMutation, configured_or_discovered_workspace_dir,
-        load_workspace_projects, project_requires_lifecycle_scripts,
+        Install,
+        PROJECT_LIFECYCLE_STAGES,
+        PROJECT_POST_UNINSTALL_STAGES,
+        PROJECT_PRE_UNINSTALL_STAGES,
+        ProjectMutation,
+        configured_or_discovered_workspace_dir,
+        load_workspace_projects,
+        project_requires_lifecycle_scripts,
     },
-    InstallDirs, empty_test_lockfile, install_with_pnpmfile,
+    InstallDirs,
+    empty_test_lockfile,
+    install_with_pnpmfile,
     install_workspace_member_with_pnpmfile,
 };
 use crate::PolicyExcludes;
 use pnpm_config::Config;
-use pnpm_lockfile::{Lockfile, MaybeLazyLockfile};
-use pnpm_modules_yaml::Modules;
-use pnpm_package_manifest::{DependencyGroup, PackageManifest};
-use pnpm_reporter::{LogEvent, Reporter, SilentReporter};
-use pnpm_testing_utils::registry::TestRegistry;
-use pnpm_workspace_state::{
-    self as workspace_state, NodeLinker as WorkspaceStateNodeLinker, load_workspace_state,
+use pnpm_lockfile::{
+    Lockfile,
+    MaybeLazyLockfile,
 };
-use std::{fs, sync::Mutex, time::Duration};
+use pnpm_modules_yaml::Modules;
+use pnpm_package_manifest::{
+    DependencyGroup,
+    PackageManifest,
+};
+use pnpm_reporter::{
+    LogEvent,
+    Reporter,
+    SilentReporter,
+};
+use pnpm_testing_utils_registry::registry::TestRegistry;
+use pnpm_workspace_state::{
+    self as workspace_state,
+    NodeLinker as WorkspaceStateNodeLinker,
+    load_workspace_state,
+};
+use std::{
+    fs,
+    sync::Mutex,
+    time::Duration,
+};
 use tempfile::tempdir;
 use text_block_macros::text_block;
 
@@ -105,9 +128,10 @@ fn workspace_without_packages_field_enumerates_root_only() {
         .expect("read workspace manifest")
         .expect("workspace manifest present");
 
-    let projects = load_workspace_projects(dir.path(), Some(&manifest), &[])
-        .expect("load workspace projects")
-        .expect("workspace projects");
+    let projects =
+        load_workspace_projects(dir.path(), Some(&manifest), &pnpm_config::Config::new())
+            .expect("load workspace projects")
+            .expect("workspace projects");
     let names: Vec<&str> = projects
         .iter()
         .filter_map(|project| {
@@ -120,7 +144,7 @@ fn workspace_without_packages_field_enumerates_root_only() {
 
     assert_eq!(names, vec!["root"]);
 }
-/// Loose-mode counterpart of the strict test above —
+/// Loose-mode counterpart of the strict test above,
 /// [pnpm/pnpm#13687](https://github.com/pnpm/pnpm/issues/13687).
 #[tokio::test]
 async fn fresh_install_persists_loose_minimum_release_age_picks_to_workspace_manifest() {
@@ -147,6 +171,7 @@ async fn fresh_install_persists_loose_minimum_release_age_picks_to_workspace_man
             frozen: false,
             prefer_frozen: Some(false),
             ignore_manifest_check: false,
+            ignore_settings_check: false,
             trust: false,
             update_checksums: false,
             excludes: PolicyExcludes::Persist,
@@ -162,6 +187,7 @@ async fn fresh_install_persists_loose_minimum_release_age_picks_to_workspace_man
         },
         resolution: crate::ResolutionInputs {
             update_seed_policy: crate::UpdateSeedPolicy::KeepAll,
+            local_filesystem_policy: Default::default(),
             preferred_versions_override: None,
             auth_override: None,
             observer: None,
@@ -212,7 +238,7 @@ async fn fresh_install_persists_loose_minimum_release_age_picks_to_workspace_man
 /// moment `<workspaceDir>/node_modules/.pnpm-workspace-state-v1.json`
 /// is missing. Pacquet must write it on every install so pnpm can
 /// fast-path the check after pacquet has materialized the modules
-/// tree — that's the gap behind the
+/// tree; that's the gap behind the
 /// `pnpm_config_verify_deps_before_run: false` workaround in pnpm's
 /// own CI.
 #[tokio::test]
@@ -221,7 +247,7 @@ async fn install_writes_workspace_state() {
 
     let manifest_path = dirs.path().join("package.json");
     let manifest = PackageManifest::create_if_needed(manifest_path).unwrap();
-    pnpm_testing_utils::fs::set_mtime(
+    pnpm_testing_utils_registry::fs::set_mtime(
         manifest.path(),
         std::time::SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 500_000),
     );
@@ -248,6 +274,7 @@ async fn install_writes_workspace_state() {
             frozen: true,
             prefer_frozen: None,
             ignore_manifest_check: false,
+            ignore_settings_check: false,
             trust: false,
             update_checksums: false,
             excludes: PolicyExcludes::Persist,
@@ -263,6 +290,7 @@ async fn install_writes_workspace_state() {
         },
         resolution: crate::ResolutionInputs {
             update_seed_policy: crate::UpdateSeedPolicy::KeepAll,
+            local_filesystem_policy: Default::default(),
             preferred_versions_override: None,
             auth_override: None,
             observer: None,
@@ -373,6 +401,8 @@ fn filtered_modules_metadata_preserves_only_retained_unselected_entries() {
         )
     };
     let retained = "retained@1.0.0";
+    let retained_peer = "peered@1.0.0(peer@1.0.0)";
+    let removed_peer = "peered@1.0.0(peer@2.0.0)";
     let selected = "selected@2.0.0";
     let shared = "shared@1.0.0";
     let stale_selected = "selected@1.0.0";
@@ -380,8 +410,13 @@ fn filtered_modules_metadata_preserves_only_retained_unselected_entries() {
     let selected_file = package_key("selected-file", "file:packages/selected-source");
     let shared_file = package_key("shared-file", "file:packages/shared-source");
     let current = Lockfile {
+        packages: Some(std::collections::HashMap::from([(
+            package_key("peered", "1.0.0"),
+            serde_saphyr::from_str("{resolution: {integrity: sha512-AA==}}").unwrap(),
+        )])),
         snapshots: Some(std::collections::HashMap::from([
             (package_key("retained", "1.0.0"), Default::default()),
+            (package_key("peered", "1.0.0(peer@1.0.0)"), Default::default()),
             (package_key("selected", "2.0.0"), Default::default()),
             (package_key("shared", "1.0.0"), Default::default()),
             (retained_file, Default::default()),
@@ -425,13 +460,16 @@ fn filtered_modules_metadata_preserves_only_retained_unselected_entries() {
         ]),
         hoisted_locations: Some(std::collections::BTreeMap::from([
             (retained.to_string(), vec!["retained/location".to_string()]),
+            (retained_peer.to_string(), vec!["retained/peer/location".to_string()]),
+            (removed_peer.to_string(), vec!["removed/peer/location".to_string()]),
             (shared.to_string(), vec!["stale/shared/location".to_string()]),
         ])),
         pending_builds: vec![retained.to_string(), shared.to_string(), stale_selected.to_string()],
         ignored_builds: Some(
             [retained, shared, stale_selected]
                 .into_iter()
-                .map(|value| pnpm_modules_yaml::DepPath::from(value.to_string()))
+                .map(std::string::ToString::to_string)
+                .map(pnpm_modules_yaml::DepPath::from)
                 .collect(),
         ),
         skipped: vec![retained.to_string(), shared.to_string(), stale_selected.to_string()],
@@ -481,6 +519,7 @@ fn filtered_modules_metadata_preserves_only_retained_unselected_entries() {
         next.hoisted_locations.as_ref().unwrap(),
         &std::collections::BTreeMap::from([
             (retained.to_string(), vec!["retained/location".to_string()]),
+            (retained_peer.to_string(), vec!["retained/peer/location".to_string()]),
             (selected.to_string(), vec!["selected/location".to_string()]),
         ]),
     );
@@ -536,7 +575,7 @@ fn filtered_modules_metadata_keeps_empty_optional_maps_omitted() {
 ///    writes `pnpm-lock.yaml` next to the manifest, lays out
 ///    `node_modules`, and records `.pnpm-workspace-state-v1.json`.
 /// 2. A second [`Install::run`] against the same manifest must hit
-///    the optimistic fast path — emit `Already up to date` and skip
+///    the optimistic fast path, emit `Already up to date` and skip
 ///    every install-setup event (`pnpm:context`, `pnpm:stage`,
 ///    `pnpm:lockfile-verification`).
 ///
@@ -573,6 +612,7 @@ async fn optimistic_repeat_install_round_trips_on_single_project_install() {
             frozen: false,
             prefer_frozen: None,
             ignore_manifest_check: false,
+            ignore_settings_check: false,
             trust: false,
             update_checksums: false,
             excludes: PolicyExcludes::Persist,
@@ -588,6 +628,7 @@ async fn optimistic_repeat_install_round_trips_on_single_project_install() {
         },
         resolution: crate::ResolutionInputs {
             update_seed_policy: crate::UpdateSeedPolicy::KeepAll,
+            local_filesystem_policy: Default::default(),
             preferred_versions_override: None,
             auth_override: None,
             observer: None,
@@ -652,6 +693,7 @@ async fn optimistic_repeat_install_round_trips_on_single_project_install() {
             frozen: false,
             prefer_frozen: None,
             ignore_manifest_check: false,
+            ignore_settings_check: false,
             trust: false,
             update_checksums: false,
             excludes: PolicyExcludes::Persist,
@@ -667,6 +709,7 @@ async fn optimistic_repeat_install_round_trips_on_single_project_install() {
         },
         resolution: crate::ResolutionInputs {
             update_seed_policy: crate::UpdateSeedPolicy::KeepAll,
+            local_filesystem_policy: Default::default(),
             preferred_versions_override: None,
             auth_override: None,
             observer: None,
@@ -678,7 +721,7 @@ async fn optimistic_repeat_install_round_trips_on_single_project_install() {
             config,
             manifest: &manifest,
             emit_initial_manifest: true,
-            // Don't pass the in-memory lockfile — the optimistic check
+            // Don't pass the in-memory lockfile, the optimistic check
             // doesn't need it, and we want to prove the fast path runs
             // *before* the lockfile is even loaded. (Matching pnpm's
             // dispatch ordering: `checkDepsStatus` runs before any
@@ -930,9 +973,10 @@ fn load_workspace_projects_discovers_symlinked_packages() {
         .expect("read workspace manifest")
         .expect("workspace manifest present");
 
-    let projects = load_workspace_projects(dir.path(), Some(&manifest), &[])
-        .expect("load workspace projects")
-        .expect("workspace projects");
+    let projects =
+        load_workspace_projects(dir.path(), Some(&manifest), &pnpm_config::Config::new())
+            .expect("load workspace projects")
+            .expect("workspace projects");
 
     let names: Vec<&str> = projects
         .iter()
@@ -978,6 +1022,7 @@ async fn install_succeeds_even_when_workspace_state_write_fails() {
             frozen: false,
             prefer_frozen: None,
             ignore_manifest_check: false,
+            ignore_settings_check: false,
             trust: false,
             update_checksums: false,
             excludes: PolicyExcludes::Persist,
@@ -993,6 +1038,7 @@ async fn install_succeeds_even_when_workspace_state_write_fails() {
         },
         resolution: crate::ResolutionInputs {
             update_seed_policy: crate::UpdateSeedPolicy::KeepAll,
+            local_filesystem_policy: Default::default(),
             preferred_versions_override: None,
             auth_override: None,
             observer: None,

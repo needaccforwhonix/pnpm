@@ -2,22 +2,37 @@
 //! lacks, with the remote side-effects resolution alongside.
 
 use super::{
-    CasIndexes, ColdInputs, ConcurrentCheck, CreateVirtualStore, CreateVirtualStoreError,
-    partition, run_checked,
+    CasIndexes,
+    ColdInputs,
+    ConcurrentCheck,
+    CreateVirtualStore,
+    CreateVirtualStoreError,
+    partition,
+    run_checked,
 };
 use crate::{
     InstallPackageBySnapshot,
     create_virtual_store::{
         RemoteSideEffectsQuarantineBySnapshot,
-        cold::{ColdBatch, ColdBatchState, run_cold_batch, unlink_fetch_failed_children},
+        cold::{
+            ColdBatch,
+            ColdBatchState,
+            run_cold_batch,
+            unlink_fetch_failed_children,
+        },
     },
-    platform_selection::VariantPlatforms,
+    install_package_by_snapshot::runtime_platform_selector,
     shared_side_effects::{
-        PreparedSharedSideEffects, ResolvedSharedSideEffects, resolve_prepared_side_effects,
+        PreparedSharedSideEffects,
+        ResolvedSharedSideEffects,
+        resolve_prepared_side_effects,
     },
 };
 use futures_util::FutureExt;
-use pnpm_lockfile::PackageKey;
+use pnpm_lockfile::{
+    PackageKey,
+    PlatformSelector,
+};
 use pnpm_reporter::Reporter;
 use std::collections::HashSet;
 
@@ -87,15 +102,22 @@ impl<'a> CreateVirtualStore<'a> {
         indexes: &mut CasIndexes,
         check: &mut Option<ConcurrentCheck<'_>>,
     ) -> Result<HashSet<PackageKey>, CreateVirtualStoreError> {
-        let variant_platforms = VariantPlatforms::of(self.selection.supported_architectures);
+        let runtime_platform_selector =
+            runtime_platform_selector(self.selection.supported_architectures);
+        let installer = self.cold_installer(&inputs, &runtime_platform_selector);
+        run_checked(
+            check,
+            Box::pin(self.fetch_tool_variants::<Reporter>(&installer, inputs.wanted)),
+        )
+        .await?;
         let mut fetch_failed = HashSet::new();
         let mut cold_cas_paths = Vec::new();
         run_cold_batch::<Reporter>(
             ColdBatch {
                 cold: &partition.cold,
-                installer: self.cold_installer(&inputs, &variant_platforms),
-                reuse: self.slot_reuse(inputs.wanted.packages),
-                marker_source: inputs.marker_source,
+                installer,
+                reuse: self.slot_reuse(inputs.wanted.packages, inputs.links),
+                slot_builds: inputs.slot_builds,
                 removed_aliases_by_key: &inputs.links.removed_aliases_by_key,
                 link_template: &inputs.links.template,
                 shared_packages: inputs.links.shared_packages.as_ref(),
@@ -113,19 +135,69 @@ impl<'a> CreateVirtualStore<'a> {
         .await?;
         indexes.add_cold(cold_cas_paths);
         unlink_fetch_failed_children(self.ctx, inputs.wanted.snapshots, &fetch_failed)?;
-        // Every install passes here, warm or cold, so the archives kept for
-        // the other listed platforms are checked on each.
-        let stored =
-            self.store_platform_archives::<Reporter>(inputs.wanted.snapshots, &inputs.store);
-        run_checked(check, stored).await?;
         Ok(fetch_failed)
+    }
+
+    pub(super) fn fetches_only_foreign_tools(&self) -> bool {
+        self.ctx.config.virtual_store_only
+            && self.selection.supported_architectures.is_some_and(|supported| {
+                supported.policy().is_some_and(|policy| policy.fetch.is_some())
+                    && !supported
+                        .host_platforms()
+                        .iter()
+                        .map(pnpm_config::Config::platform_selector)
+                        .any(|target| {
+                            target == crate::install_package_by_snapshot::host_platform_selector()
+                        })
+            })
+    }
+
+    async fn fetch_tool_variants<Reporter: self::Reporter>(
+        &self,
+        installer: &InstallPackageBySnapshot<'_>,
+        wanted: super::WantedEntries<'_>,
+    ) -> Result<(), CreateVirtualStoreError> {
+        let Some(supported) = self.selection.supported_architectures else { return Ok(()) };
+        let targets: Vec<_> = supported
+            .host_platforms()
+            .iter()
+            .map(pnpm_config::Config::platform_selector)
+            .collect();
+        let materialized =
+            (!self.fetches_only_foreign_tools()).then_some(installer.runtime_platform_selector);
+        let foreign: Vec<_> = targets
+            .iter()
+            .filter(|target| Some(*target) != materialized)
+            .collect();
+        if foreign.is_empty() {
+            return Ok(());
+        }
+        let mut downloads = Vec::new();
+        for key in wanted.snapshots
+            .keys()
+            .filter(|key| {
+                key.suffix.registry_tool().is_some() && !self.selection.skipped.contains(key)
+            })
+        {
+            let Some(metadata) = wanted.packages.get(&key.without_peer()) else { continue };
+            let pnpm_lockfile::LockfileResolution::Variations(variants) = &metadata.resolution
+            else {
+                continue;
+            };
+            for binary in foreign_binaries(variants, materialized, &foreign) {
+                downloads.push(installer.fetch_binary::<Reporter>(binary, key));
+            }
+        }
+        futures_util::future::try_join_all(downloads).await
+            .map_err(CreateVirtualStoreError::InstallPackageBySnapshot)?;
+        Ok(())
     }
 
     // Defer slot links to the cold link thread, outside the cooperative download tasks.
     fn cold_installer<'i>(
         &'i self,
         inputs: &'i ColdInputs<'_, 'a>,
-        variant_platforms: &'i VariantPlatforms,
+        runtime_platform_selector: &'i PlatformSelector,
     ) -> InstallPackageBySnapshot<'i> {
         InstallPackageBySnapshot {
             fetching: crate::SnapshotFetchContext {
@@ -142,7 +214,7 @@ impl<'a> CreateVirtualStore<'a> {
 
             skipped: self.selection.skipped,
             include_optional_dependencies: self.selection.include_optional,
-            variant_platforms,
+            runtime_platform_selector,
 
             // The slot link is deferred to the link thread of
             // `run_cold_batch` so it doesn't block this cooperative
@@ -152,6 +224,31 @@ impl<'a> CreateVirtualStore<'a> {
             link_concurrency_probe: self.link_concurrency_probe,
         }
     }
+}
+
+fn foreign_binaries<'a>(
+    variants: &'a pnpm_lockfile::VariationsResolution,
+    host: Option<&PlatformSelector>,
+    targets: &[&PlatformSelector],
+) -> Vec<&'a pnpm_lockfile::BinaryResolution> {
+    let host =
+        host.and_then(|host| pnpm_lockfile::select_platform_variant(&variants.variants, host));
+    let mut binaries = Vec::new();
+    for target in targets {
+        let Some(variant) = pnpm_lockfile::select_platform_variant(&variants.variants, target)
+        else {
+            continue;
+        };
+        if host == Some(variant) {
+            continue;
+        }
+        if let pnpm_lockfile::LockfileResolution::Binary(binary) = &variant.resolution
+            && !binaries.contains(&binary)
+        {
+            binaries.push(binary);
+        }
+    }
+    binaries
 }
 
 /// The resolution task is never cancelled, so a join error is its panic.

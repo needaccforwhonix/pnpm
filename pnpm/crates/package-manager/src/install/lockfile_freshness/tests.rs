@@ -1,10 +1,74 @@
-use super::{WantedLockfileSatisfactionCheck, wanted_lockfile_satisfies_workspace};
+use super::{
+    WantedLockfileSatisfactionCheck,
+    wanted_lockfile_satisfies_workspace,
+};
+use indexmap::IndexMap;
 use pnpm_catalogs_types::Catalogs;
 use pnpm_config::Config;
 use pnpm_lockfile::Lockfile;
 use pnpm_package_manifest::PackageManifest;
-use std::fs;
+use pnpm_reporter::SilentReporter;
+use serde_json::json;
+use std::{
+    fs,
+    path::{
+        Path,
+        PathBuf,
+    },
+};
 use tempfile::tempdir;
+
+pub(crate) async fn check_frozen_fixture(
+    check: &WantedLockfileSatisfactionCheck<'_>,
+    manifests: &[(String, PackageManifest)],
+) -> Result<(), String> {
+    let manifests: Vec<_> = manifests
+        .iter()
+        .map(|(id, manifest)| (id.clone(), manifest))
+        .collect();
+    let declared: Vec<_> = manifests
+        .iter()
+        .map(|(_, manifest)| {
+            (
+                manifest
+                    .path()
+                    .parent()
+                    .unwrap()
+                    .to_path_buf(),
+                *manifest,
+            )
+        })
+        .collect();
+    let unresolved = super::check_lockfile_freshness(
+        check.lockfile,
+        &super::LockfileFreshnessInputs {
+            lockfile_dir: check.config.workspace_dir.as_deref().unwrap(),
+            manifests: &manifests,
+            workspace_packages: None,
+            dependency_manifests: super::DependencyManifestSources {
+                declared: &declared,
+                injected: None,
+            },
+            config: check.config,
+            catalogs: check.catalogs,
+            pnpmfile_hook: None,
+            scope: super::FreshnessScope {
+                fetch_only: false,
+                ignore_manifest_check: false,
+                ignore_settings_check: false,
+                allow_missing_dependency_free_importers: false,
+                frozen_lockfile: true,
+                prune_stale_importers: true,
+                patches_only: false,
+                locked_registries: None,
+            },
+        },
+    )
+    .await
+    .map_err(|error| format!("{error:?}"))?;
+    assert!(unresolved.is_empty());
+    Ok(())
+}
 
 #[tokio::test]
 async fn workspace_satisfaction_uses_pinned_lockfile_dir_for_local_overrides() {
@@ -112,6 +176,7 @@ importers:
             importer_id: ".",
             config,
             workspace: super::WorkspaceProjects {
+                peer_children: Box::leak(Box::default()),
                 packages: None,
                 manifests_by_dir: Box::leak(Box::default()),
                 directory_manifests: crate::install::DirectoryManifests::none(),
@@ -120,7 +185,7 @@ importers:
                 registries: Box::leak(Box::default()),
             },
             optional_exclusions: super::OptionalDependencyExclusions { ignored, frozen_lockfile },
-            parsed_overrides: None,
+            overrider: None,
         }
     }
     let fixture = (&lockfile, root.path(), &config);
@@ -162,4 +227,72 @@ importers:
         ),
         "expected only is-odd reported as added, got {error:?}",
     );
+}
+
+const OVERRIDDEN_LOCKFILE: &str = r"
+lockfileVersion: '9.0'
+overrides:
+  foo: 2.0.0
+importers:
+  .:
+    dependencies:
+      foo:
+        specifier: 2.0.0
+        version: 2.0.0
+      bar:
+        specifier: ^1.0.0
+        version: 1.0.0
+packages:
+  foo@2.0.0:
+    resolution:
+      integrity: sha512-foo
+  bar@1.0.0:
+    resolution:
+      integrity: sha512-bar
+snapshots:
+  foo@2.0.0: {}
+  bar@1.0.0: {}
+";
+
+#[tokio::test]
+async fn fast_update_reads_the_manifests_with_the_overrides_applied() {
+    let manifest = PackageManifest::from_value(
+        PathBuf::from("/project/package.json"),
+        json!({ "name": "root", "dependencies": { "foo": "^1.0.0" } }),
+    );
+    let mut config = Config::new();
+    config.ignore_pnpmfile = true;
+    config.overrides = Some(IndexMap::from([("foo".to_string(), "2.0.0".to_string())]));
+    let lockfile: Lockfile = serde_saphyr::from_str(OVERRIDDEN_LOCKFILE).expect("parse lockfile");
+    let manifests = [(".".to_string(), &manifest)];
+    let project_manifests = [(PathBuf::from("/project"), &manifest)];
+    let catalogs = Catalogs::new();
+
+    let updated =
+        super::try_fast_update_lockfile::<SilentReporter>(super::FastUpdateLockfileOptions {
+            lockfile: Some(&lockfile),
+            project_manifests: &project_manifests,
+            freshness: super::LockfileFreshnessInputs {
+                lockfile_dir: Path::new("/project"),
+                manifests: &manifests,
+                workspace_packages: None,
+                dependency_manifests: super::DependencyManifestSources {
+                    declared: &project_manifests,
+                    injected: None,
+                },
+                config: &config,
+                catalogs: &catalogs,
+                pnpmfile_hook: None,
+                scope: super::FreshnessScope { prune_stale_importers: true, ..Default::default() },
+            },
+        })
+        .await
+        .expect("the removal is absorbed once `foo` reads as its override");
+
+    let snapshots = updated.snapshots.expect("snapshots");
+    let keys: Vec<_> = snapshots
+        .keys()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(keys, vec!["foo@2.0.0".to_string()]);
 }

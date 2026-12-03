@@ -92,8 +92,9 @@ jobs:
               - '.config/pnpm/**'
               - 'rust-toolchain.toml'
               - 'rustfmt.toml'
-              - 'crate-layers.toml'
-              - 'deny.toml'
+              - '.config/crate-layers.toml'
+              - '.config/deny.toml'
+              - '.config/clippy.toml'
               - 'dylint.toml'
               - '.taplo.toml'
               - '.typos.toml'
@@ -101,8 +102,6 @@ jobs:
               - '.cargo/**'
               - '.config/nextest.toml'
               - 'fixtures/**'
-              - 'pnpm11/installing/deps-installer/test/fixtures/patch-pkg/**'
-              - 'pnpm11/deps/compliance/commands/test/sbom/fixtures/**'
               - '.github/actions/rustup/**'
               - '.github/actions/binstall/**'
               - '.github/actions/install-crates/**'
@@ -148,15 +147,7 @@ jobs:
               - 'pnpm/crates/cli/tests/suite/version.rs'
               - 'pnpm/crates/testing-utils/**'
               - 'pnpm/crates/config/**'
-              - 'pnpm11/deps/status/**'
-              - 'pnpm11/exec/commands/**'
-              - 'pnpm11/installing/**'
-              - 'pnpm11/config/reader/**'
-              - 'pnpm11/pnpm/src/**'
-              - 'pnpm11/lockfile/**'
-              - 'pnpm11/resolving/**'
-              - 'pnpm11/releasing/commands/src/deploy/**'
-              - 'pnpm11/workspace/state/**'
+              - 'pnpm/test-oracles/**'
               - 'pnpr/.fixtures/**'
               - '.config/nextest.toml'
               - '.github/workflows/pacquet-ci.yml'
@@ -171,7 +162,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install pnpm
-        uses: pnpm/setup@fa36a5ef7dcdefc3a7cb25655c122e00cf6e636e # v3.1.2
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
         with:
           install: false
       - name: Validate changeset files
@@ -196,6 +187,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
       RUST_TEST_SHARED_BUILD: ${{ matrix.shared_test_build }}
+      # Jitter entropy initialization aborts on Windows runners: pnpm/tasks#239.
+      AWS_LC_SYS_NO_JITTER_ENTROPY: ${{ matrix.os_label == 'windows' && '1' || '' }}
       # Main only restores compiler cache entries that main wrote.
       SCCACHE_SCOPE: ${{ github.event.pull_request.number && format('pr{0}', github.event.pull_request.number) || github.ref_name }}
     strategy:
@@ -239,7 +232,7 @@ jobs:
           save-cache: ${{ github.ref_name == 'main' }}
 
       - name: Install pnpm (for compatibility check)
-        uses: pnpm/setup@fa36a5ef7dcdefc3a7cb25655c122e00cf6e636e # v3.1.2
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
         with:
           install: false
 
@@ -260,7 +253,7 @@ jobs:
         continue-on-error: true
 
       - name: Install just
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: just
 
@@ -279,7 +272,7 @@ jobs:
           just install
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-nextest,sccache@0.17.0
 
@@ -369,6 +362,11 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 #v7.1.0  v6
         with:
           python-version: '3.13'
+
+      - name: Check tarball compatibility snapshots against npm
+        if: runner.os == 'Linux'
+        working-directory: ${{ runner.temp }}
+        run: npm exec --yes --package=npm@10.9.9 -- node "$GITHUB_WORKSPACE/pnpm/crates/tarball/fixtures/npm-compat/reference.mjs"
 
       - name: Test pacquet
         shell: bash
@@ -482,6 +480,67 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  metadata-databases:
+    name: Rust CI / Metadata databases
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust == 'true' }}
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -ptest"
+          --health-interval 5s --health-timeout 5s --health-retries 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/rustup
+      - uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          install: false
+      - run: pnpm runtime set node 22 --global
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: just,cargo-nextest
+      - name: Install dependencies
+        run: |
+          unset PNPM_HOME XDG_DATA_HOME
+          just install
+      - name: Build pnpr binaries for scheme checks
+        run: |
+          cargo build --locked -p pnpr --bin pnpr --no-default-features
+          cp target/debug/pnpr "$RUNNER_TEMP/pnpr-sqlite-only"
+          cargo build --locked --release -p pnpr --bin pnpr
+          cp target/release/pnpr "$RUNNER_TEMP/pnpr-release"
+      - name: Run metadata conformance and release binary scheme checks
+        env:
+          PNPR_TEST_POSTGRES_URL: postgres://postgres:test@localhost:5432/postgres
+          PNPR_TEST_MYSQL_URL: mysql://root:test@localhost:3306/mysql
+          PNPR_TEST_RELEASE_BIN: ${{ runner.temp }}/pnpr-release
+          PNPR_TEST_SQLITE_ONLY_BIN: ${{ runner.temp }}/pnpr-sqlite-only
+        run: >-
+          pnpm test:rust -p 'pnpr*'
+          -E 'test(on_postgres::) | test(on_mysql) | test(release_databases::)'
+          --test-threads 8 --run-ignored ignored-only
+
   # The peer convergence and repeat-install oracle harnesses, and the
   # repeat-install read-set test, through pnpm v11 as well as v12, so a resolution, lockfile, or workspace-state change in
   # either stack cannot make them drift apart. Both harnesses also run through
@@ -509,7 +568,7 @@ jobs:
         uses: $/.github/actions/rustup
 
       - name: Install pnpm
-        uses: pnpm/setup@fa36a5ef7dcdefc3a7cb25655c122e00cf6e636e # v3.1.2
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
         with:
           install: false
 
@@ -517,7 +576,7 @@ jobs:
         run: pnpm runtime set node 22 --global
 
       - name: Install just
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: just,cargo-nextest
 
@@ -527,16 +586,11 @@ jobs:
           unset XDG_DATA_HOME
           just install
 
-      - name: Bundle pnpm v11
-        run: |
-          pnpm --filter pnpm exec tsgo --build
-          pnpm --filter pnpm run bundle
-
       - name: Run the convergence harnesses through v11 and v12
         run: |
           unset PNPM_HOME
           unset XDG_DATA_HOME
-          PNPM_V11_BUNDLE="$PWD/pnpm11/pnpm/dist/pnpm.mjs" \
+          PNPM_V11_BUNDLE="$PWD/pnpm/test-oracles/node_modules/pnpm-v11/dist/pnpm.mjs" \
             pnpm test:rust -p pnpm-cli --run-ignored all -E 'test(/^peer_convergence::/) or test(/^repeat_install_oracle::/) or test(/^repeat_install_read_set::/) or test(/^pnpm_compatibility::/) or test(/^injected_freshness_matrix::/) or test(/^version::switches_up_to_a_newer_pnpm/) or test(/^version::v11_switches_up/)'
 
   clippy:
@@ -544,9 +598,9 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.outputs.rust == 'true') }}
     environment: ${{ (github.event_name == 'merge_group' || github.event_name == 'push') && 'remote-cache' || '' }}
-    # `#[cfg(windows)]` code is invisible to a Linux-only lint, and the test
-    # job only type-checks it, so Windows gets its own Clippy row. macOS does
-    # not: it shares the `#[cfg(unix)]` blocks the Ubuntu row already lints.
+    # A run lints only the code compiled for its own target, so Windows and
+    # macOS each get a row for their `#[cfg(windows)]` and
+    # `#[cfg(target_os = "macos")]` code.
     strategy:
       fail-fast: false
       matrix:
@@ -555,6 +609,8 @@ jobs:
             os_label: ubuntu
           - os: blacksmith-4vcpu-windows-2025
             os_label: windows
+          - os: blacksmith-12vcpu-macos-latest
+            os_label: macos
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -576,7 +632,7 @@ jobs:
           clippy: true
 
       - name: Install pnpm
-        uses: pnpm/setup@fa36a5ef7dcdefc3a7cb25655c122e00cf6e636e # v3.1.2
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
         with:
           install: false
 
@@ -590,6 +646,10 @@ jobs:
 
       - name: Clippy
         run: pnpm pipeline rust-clippy --include-workspace-root --full
+
+      - name: Clippy (pnpr without optional database drivers)
+        if: runner.os == 'Linux'
+        run: cargo clippy --locked -p pnpr --bin pnpr --no-default-features -- -D warnings
 
   doc:
     name: Rust CI / Doc / ${{ matrix.os_label }}
@@ -619,7 +679,7 @@ jobs:
           docs: true
 
       - name: Install pnpm
-        uses: pnpm/setup@fa36a5ef7dcdefc3a7cb25655c122e00cf6e636e # v3.1.2
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
         with:
           install: false
 
@@ -669,7 +729,7 @@ jobs:
       # project, which is what pins the repository's runtime, and get-pnpm's
       # TypeScript tests need 22.18 or newer.
       - name: Install pnpm and Node
-        uses: pnpm/setup@fa36a5ef7dcdefc3a7cb25655c122e00cf6e636e # v3.1.2
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
         with:
           runtime: node@24
           install: false
@@ -679,7 +739,7 @@ jobs:
       # filter does not narrow the Cargo half of the install, which is why the
       # step above provisions Rust.
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile --filter "pacquet..."
+        run: pnpm install --frozen-lockfile --filter "pnpm..."
 
       # Builds get-pnpm before running its tests, and leaves the build output
       # the wrapper's tests bundle.
@@ -737,7 +797,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: crate-ci/typos@4c8b7f51ca60df14e3c5ca82770dfbbe6c3dae85 # v1.52.0
+      - uses: crate-ci/typos@530a344fe896d73d3051f14d9985d10463c95fba # v1.53.0
         with:
           files: pnpm pnpr
 
@@ -758,7 +818,7 @@ jobs:
           filters: |
             src:
               - 'Cargo.lock'
-              - 'deny.toml'
+              - '.config/deny.toml'
 
       # `pnpm pipeline` installs before it runs anything, and that install
       # runs `cargo`. Provision the pinned toolchain first so it does not race
@@ -771,13 +831,13 @@ jobs:
 
       - name: Install pnpm
         if: github.event_name == 'merge_group' || steps.filter.outputs.src == 'true'
-        uses: pnpm/setup@fa36a5ef7dcdefc3a7cb25655c122e00cf6e636e # v3.1.2
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
         with:
           install: false
 
       - name: Install cargo-deny
         if: github.event_name == 'merge_group' || steps.filter.outputs.src == 'true'
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-deny
 
@@ -793,6 +853,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The dependency structure matrix reads co-changes from the
+          # latest 1000 commits, the default of its `--commits`. It leaves
+          # out the oldest commit of a shallow clone.
+          fetch-depth: 1001
 
       - name: Install Rust
         uses: $/.github/actions/rustup
@@ -800,11 +864,26 @@ jobs:
           restore-cache: false
 
       - name: Install pnpm
-        uses: pnpm/setup@fa36a5ef7dcdefc3a7cb25655c122e00cf6e636e # v3.1.2
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
         with:
           install: false
 
       - run: pnpm pipeline rust-layers --include-workspace-root --full --no-cache
+
+      # Runs before the shallow fetch below, which can cut the history short.
+      - name: Write the dependency structure matrix
+        if: ${{ !cancelled() }}
+        run: cargo run --locked --quiet -p pnpm-crate-layers -- dsm --output crate-dsm.html
+
+      - name: Upload the dependency structure matrix
+        if: ${{ !cancelled() }}
+        # The page is a report, so an upload failure leaves the check green.
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crate-dsm
+          path: crate-dsm.html
+          retention-days: 30
 
       # Lists the crate dependency edges the pull request adds or removes, so
       # a review sees a new coupling even when it points downward.
@@ -837,7 +916,7 @@ jobs:
           packages: taplo-cli@0.8.1
 
       - name: Install pnpm
-        uses: pnpm/setup@fa36a5ef7dcdefc3a7cb25655c122e00cf6e636e # v3.1.2
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
         with:
           install: false
 
@@ -867,8 +946,9 @@ jobs:
     name: Rust CI / Dylint / ${{ matrix.os_label }}
     needs: changes
     if: ${{ always() && !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.outputs.rust == 'true' || needs.changes.result != 'success') }}
-    # Windows gets its own row for the same reason Clippy does: a Linux-only
-    # run never compiles `#[cfg(windows)]` code, so its findings go unseen.
+    # A run lints only the code compiled for its own target, so Windows and
+    # macOS each get a row for their `#[cfg(windows)]` and
+    # `#[cfg(target_os = "macos")]` code.
     strategy:
       fail-fast: false
       matrix:
@@ -877,6 +957,8 @@ jobs:
             os_label: ubuntu
           - os: blacksmith-4vcpu-windows-2025
             os_label: windows
+          - os: blacksmith-12vcpu-macos-latest
+            os_label: macos
     runs-on: ${{ matrix.os }}
     steps:
       - name: Verify change detection
@@ -943,7 +1025,7 @@ jobs:
           packages: cargo-dylint@6.3.0 dylint-link@6.3.0
 
       - name: Install pnpm
-        uses: pnpm/setup@fa36a5ef7dcdefc3a7cb25655c122e00cf6e636e # v3.1.2
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
         with:
           install: false
 
@@ -973,6 +1055,7 @@ jobs:
       - change-check
       - test
       - convergence
+      - metadata-databases
       - npm-wrapper
       - clippy
       - doc

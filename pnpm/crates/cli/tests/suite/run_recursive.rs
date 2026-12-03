@@ -5,7 +5,10 @@
 //! process-group tests stay Unix-only, and they say so where they sit.
 
 use crate::_utils::{
-    CHILD_DEADLINE, append_line_script, wait_for_child_with_deadline, wait_for_marker_script,
+    CHILD_DEADLINE,
+    append_line_script,
+    wait_for_child_with_deadline,
+    wait_for_marker_script,
     write_marker_script,
 };
 use assert_cmd::prelude::*;
@@ -14,14 +17,23 @@ use pnpm_cmd_shim::ScriptRuntime;
 #[cfg(unix)]
 use pnpm_cmd_shim::generate_sh_shim;
 #[cfg(windows)]
-use pnpm_cmd_shim::{CmdShimBatch, generate_cmd_shim};
-use pnpm_testing_utils::bin::CommandTempCwd;
-use serde_json::{Value, json};
+use pnpm_cmd_shim::{
+    CmdShimBatch,
+    generate_cmd_shim,
+};
+use pnpm_testing_utils_registry::bin::CommandTempCwd;
+use serde_json::{
+    Value,
+    json,
+};
 use std::{
     collections::HashMap,
     fs,
     path::Path,
-    process::{Command, Stdio},
+    process::{
+        Command,
+        Stdio,
+    },
     time::Duration,
 };
 
@@ -40,6 +52,49 @@ fn write_workspace(workspace: &Path, manifests: &[(&str, Value)]) {
         fs::create_dir_all(&dir).expect("create project dir");
         fs::write(dir.join("package.json"), manifest.to_string()).expect("write package.json");
     }
+}
+
+#[test]
+fn recursive_run_checks_node_engines_against_each_projects_runtime() {
+    let CommandTempCwd { pacquet, root, workspace, .. } = CommandTempCwd::init();
+    write_workspace(
+        &workspace,
+        &[
+            (
+                "project-1",
+                json!({
+                    "name": "project-1",
+                    "engines": { "node": "22.20.0" },
+                    "devEngines": { "runtime": { "name": "node", "version": "22.20.0", "onFail": "download" } },
+                    "scripts": { "test": r#"node -e "require('fs').writeFileSync('runtime.txt', process.version)""# },
+                }),
+            ),
+            (
+                "project-2",
+                json!({
+                    "name": "project-2",
+                    "engines": { "node": "24.0.0" },
+                    "devEngines": { "runtime": { "name": "node", "version": "24.0.0", "onFail": "download" } },
+                    "scripts": { "test": r#"node -e "require('fs').writeFileSync('runtime.txt', process.version)""# },
+                }),
+            ),
+        ],
+    );
+    fs::write(
+        workspace.join("pnpm-workspace.yaml"),
+        "packages:\n  - project-1\n  - project-2\nengineStrict: true\n",
+    )
+    .expect("write workspace settings");
+
+    let output = pacquet
+        .with_args(["run", "-r", "test"])
+        .output()
+        .expect("run recursive script");
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(fs::read_to_string(workspace.join("project-1/runtime.txt")).unwrap(), "v22.20.0");
+    assert_eq!(fs::read_to_string(workspace.join("project-2/runtime.txt")).unwrap(), "v24.0.0");
+    drop(root);
 }
 
 /// Place a runnable `name` in `bin_dir` whose program is the Node source
@@ -642,9 +697,9 @@ fn assert_recursive_run_bail_cancels_in_flight(shell_emulator: bool) {
             "run",
             "build",
         ])
-        .env("HOLD_MS", hold_ms.to_string())
-        .stdout(Stdio::null())
-        .stderr(fs::File::create(&stderr_path).expect("create the run output"))
+        .with_env("HOLD_MS", hold_ms.to_string())
+        .with_stdout(Stdio::null())
+        .with_stderr(fs::File::create(&stderr_path).expect("create the run output").into())
         .spawn()
         .expect("spawn pacquet");
     let status = wait_for_child_with_deadline(&mut run, cancellation_deadline);
@@ -803,9 +858,9 @@ fn recursive_run_silent_suppresses_no_match_notice() {
     drop(root);
 }
 
-/// The top-level `--if-present` spelling with a shorthand script — the
+/// The top-level `--if-present` spelling with a shorthand script (the
 /// shape the repo's own `test-pkgs-branch` script uses
-/// (`pnpm --workspace-concurrency=1 --no-sort --if-present <script>`) —
+/// (`pnpm --workspace-concurrency=1 --no-sort --if-present <script>`))
 /// is the same clean no-op when no package defines the script.
 #[test]
 fn recursive_top_level_if_present_is_a_noop_when_no_package_has_the_script() {
@@ -1062,6 +1117,10 @@ fn sorted_lines(stdout: &[u8]) -> Vec<String> {
 }
 
 mod selection;
+
+mod since_catalogs;
+
+mod filter_prod_exclusions;
 
 mod task_graph;
 

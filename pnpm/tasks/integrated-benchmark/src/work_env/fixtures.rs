@@ -1,12 +1,22 @@
-use super::{PEER_HEAVY_PROVIDER, PEER_HEAVY_VERSION, PEER_HEAVY_WIDTH};
+use super::{
+    PEER_HEAVY_PROVIDER,
+    PEER_HEAVY_VERSION,
+    PEER_HEAVY_WIDTH,
+};
 use crate::{
     cli_args::BenchmarkScenario,
     fixtures::PACKAGE_JSON,
-    workspace_manifest::{CargoSettings, MinimalWorkspaceManifest},
+    workspace_manifest::{
+        CargoSettings,
+        MinimalWorkspaceManifest,
+    },
 };
 use serde_json::Value;
 use std::{
-    fs::{self, File},
+    fs::{
+        self,
+        File,
+    },
     io::Write,
     path::Path,
 };
@@ -107,7 +117,7 @@ pub(super) fn save_pristine_copies(dir: &Path) {
 /// leak in (Copilot review on [#296](https://github.com/pnpm/pacquet/pull/296)).
 ///
 /// If a custom fixture's workspace file already declares `storeDir`,
-/// trust it — that's the user opting into a different store layout
+/// trust it; that's the user opting into a different store layout
 /// (e.g. shared store across revisions to test a specific scenario).
 ///
 /// Also mirrors the `.npmrc` settings into the workspace file as camelCase
@@ -119,7 +129,7 @@ pub(super) fn save_pristine_copies(dir: &Path) {
 pub(super) fn create_pnpm_workspace(
     dst_dir: &Path,
     src_dir: Option<&Path>,
-    registry: &str,
+    registry: String,
     scenario: BenchmarkScenario,
 ) {
     let dst = dst_dir.join("pnpm-workspace.yaml");
@@ -135,7 +145,7 @@ pub(super) fn create_pnpm_workspace(
     if manifest.packages.is_none() {
         manifest.packages = Some(vec![".".to_string()]);
     }
-    manifest.registry = Some(registry.to_string());
+    manifest.registry = Some(registry);
     manifest.auto_install_peers = Some(true);
     manifest.ignore_scripts = Some(true);
     manifest.lockfile = Some(scenario.lockfile_enabled());
@@ -184,7 +194,7 @@ pub(super) fn fixture_workspace_manifest(
         serde_saphyr::from_str(&text).expect("parse fixture pnpm-workspace.yaml");
     if parsed.store_dir.is_none() {
         eprintln!(
-            "warn: fixture's pnpm-workspace.yaml has no top-level `storeDir:` — \
+            "warn: fixture's pnpm-workspace.yaml has no top-level `storeDir:`, \
              injecting `storeDir: ./store-dir` so per-revision store isolation works",
         );
     }

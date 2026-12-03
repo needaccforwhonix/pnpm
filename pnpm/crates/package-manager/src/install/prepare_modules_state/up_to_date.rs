@@ -1,14 +1,38 @@
 use super::super::{
-    Arc, Config, InstallError, Lockfile, LogEvent, LogLevel, Path, PnpmLog, Reporter,
-    ResolutionVerifier, Stage, StageLog, SystemTime, frozen_tree_intact, gvs_build_marker_present,
-    has_newly_allowed_ignored_builds, hoisted_linker_workspace_links_intact,
-    hoisted_workspace_packages_present, map_frozen_lockfile_error, modules_consistent_with,
-    moved_tree_is_reusable, recorded_allow_builds_differ, unapproved_recorded_ignored_builds,
-    update_workspace_state_or_warn, verify_lockfile_eagerly,
+    Arc,
+    Config,
+    ExoticSubdepsPolicy,
+    InstallError,
+    Lockfile,
+    LogEvent,
+    LogLevel,
+    Path,
+    PnpmLog,
+    Reporter,
+    ResolutionVerifier,
+    Stage,
+    StageLog,
+    SystemTime,
+    frozen_tree_intact,
+    has_newly_allowed_ignored_builds,
+    hoisted_linker_workspace_links_intact,
+    hoisted_workspace_packages_present,
+    map_frozen_lockfile_error,
+    modules_consistent_with,
+    moved_tree_is_reusable,
+    recorded_allow_builds_differ,
+    unapproved_recorded_ignored_builds,
+    update_workspace_state_or_warn,
+    verify_lockfile_eagerly,
 };
 use crate::install_state::{
-    filesystem_now_ms_in_modules, materialized_shape_matches,
-    validation::{project_bins_digest, project_bins_match, workspace_bins_digest},
+    filesystem_now_ms_in_modules,
+    materialized_shape_matches,
+    validation::{
+        project_bins_digest,
+        project_bins_match,
+        workspace_bins_digest,
+    },
 };
 use pnpm_workspace::importer_id_from_root_dir;
 
@@ -46,13 +70,15 @@ pub(super) fn frozen_tree_up_to_date<'a>(
         || context.repeat.filtered
         || context.repeat.disable_optimistic_check
         || config.force
+        || config.prune_direct_dependencies
     {
         return None;
     }
-    if !workspace_bins_unchanged(context) {
+    if !workspace_layout_unchanged(context) {
         return None;
     }
-    let (wanted_lockfile, current) = (context.lockfile?, context.current_lockfile?);
+    let wanted_lockfile = context.lockfile?;
+    let current = context.current_lockfile?;
     // Past this gate `current` is the graph this install would
     // materialize, so every probe below reads it instead of the wanted
     // lockfile: a snapshot no importer reaches has no slot on disk and no
@@ -65,8 +91,7 @@ pub(super) fn frozen_tree_up_to_date<'a>(
     // has to be retaken; the TypeScript CLI has no gate at this level at
     // all and instead forces every directory dep through materialization
     // in `lockfileToDepGraph`.
-    let shape = (context.tree.included, context.repeat.supported_architectures);
-    if !materialized_shape_matches(wanted_lockfile, current, shape, config)
+    if !materialized_shape_matches(wanted_lockfile, current, context.tree.included, config)
         || has_directory_snapshot(current)
     {
         return None;
@@ -76,16 +101,15 @@ pub(super) fn frozen_tree_up_to_date<'a>(
     // `extendNodePath` change the bin shims, without touching the lockfile or
     // `.modules.yaml`, so the unchanged-layout premise doesn't hold.
     if !modules_consistent_with(modules, config, context.tree.node_linker, context.tree.included)
-        || !crate::install_state::recorded_platforms_match(
+        || !crate::install_state::recorded_supported_architectures_match(
             context.recorded.state,
             context.repeat.supported_architectures,
-            Some(wanted_lockfile),
         )
         || !crate::install_state::recorded_extend_node_path_matches(
             context.recorded.state,
             config.extend_node_path,
         )
-        || !build_state_unchanged(context, current, modules)
+        || !build_state_unchanged(context, modules)
     {
         return None;
     }
@@ -98,8 +122,13 @@ pub(super) fn frozen_tree_up_to_date<'a>(
     tree_intact.then_some((wanted_lockfile, modules))
 }
 
-fn workspace_bins_unchanged(context: &FrozenTreeUpToDate<'_>) -> bool {
+fn workspace_layout_unchanged(context: &FrozenTreeUpToDate<'_>) -> bool {
     let Some(state) = context.recorded.state else { return false };
+    if state.settings.global_virtual_store_layout_version
+        != crate::install_state::settings::global_virtual_store_layout_version(context.tree.config)
+    {
+        return false;
+    }
     let bins = workspace_bins_digest(context.tree.workspace_root, context.recorded.bin_projects);
     context.recorded.projects
         .iter()
@@ -158,7 +187,6 @@ fn bins_resolve_where_the_tree_is(context: &FrozenTreeUpToDate<'_>, current: &Lo
 /// records on its own.
 fn build_state_unchanged(
     context: &FrozenTreeUpToDate<'_>,
-    current: &Lockfile,
     modules: &pnpm_modules_yaml::ModulesLayout,
 ) -> bool {
     let config = context.tree.config;
@@ -169,16 +197,18 @@ fn build_state_unchanged(
         // hashes its slots on the set, so a flipped decision leaves the
         // tree in a slot this install would no longer produce.
         && !recorded_allow_builds_differ(modules, config)
-        // A build marker lives in the shared slot, outside every
-        // project-state input checked above. Let materialization inspect
-        // buildable and patched GVS slots instead of declaring the local
-        // tree complete from importer links alone.
-        && !gvs_build_marker_present(
-            current,
+        // The linked builds were made for the target the recorded
+        // `sideEffectsCache.key` names.
+        && crate::install_state::recorded_side_effects_cache_key_matches(
+            context.recorded.state,
             config,
-            context.tree.workspace_root,
-            context.repeat.effective_node_version,
         )
+        // A global virtual store keeps a build an `--ignore-scripts`
+        // install withheld in the slot of the unbuilt package, so the tree
+        // moves to the built slot only through materialization.
+        && (!config.enable_global_virtual_store
+            || config.ignore_scripts
+            || modules.pending_builds.is_empty())
 }
 pub(super) fn modules_cache_prune_due(
     config: &Config,
@@ -227,6 +257,11 @@ pub(super) async fn report_up_to_date<Reporter: self::Reporter + 'static>(
 ) -> Result<(), InstallError> {
     pnpm_lockfile_verification::verify_lockfile_dependency_names(context.wanted_lockfile)
         .map_err(InstallError::LockfileVerification)?;
+    pnpm_lockfile_verification::verify_lockfile_local_resolutions(
+        context.wanted_lockfile,
+        Some(context.verification.local_policy.clone()),
+    )
+    .map_err(InstallError::LockfileVerification)?;
     pnpm_lockfile_verification::verify_lockfile_importer_snapshot_links(context.wanted_lockfile)
         .map_err(InstallError::LockfileVerification)?;
     // Nothing to materialize means no fetch to overlap; verify
@@ -235,7 +270,8 @@ pub(super) async fn report_up_to_date<Reporter: self::Reporter + 'static>(
         context.wanted_lockfile,
         context.verification.override_check.take(),
         context.verification.verifiers,
-        (context.verification.path, &context.tree.config.cache_dir),
+        (context.verification.exotic_subdeps.clone(), context.verification.local_policy.clone()),
+        (context.verification.source, &context.tree.config.cache_dir),
     )
     .await?;
     enforce_recorded_build_policy(&context)?;
@@ -292,20 +328,14 @@ pub(super) fn refresh_up_to_date_workspace<Reporter: self::Reporter>(
         filesystem_now_ms: filesystem_now_ms_in_modules(
             &context.tree.config.workspace_state_modules_dir(context.tree.workspace_root),
         ),
-        carried: crate::install::CarriedSettings {
-            established_auto_dedupe: context.carried_state.recorded_auto_dedupe,
-            registry_keys_verified: crate::install::registry_keys_current(
-                context.tree.config,
-                Some(context.wanted_lockfile),
-            ),
-            registry_routes: Some(crate::install_state::recorded_registry_routes_after_install(
-                context.tree.config,
-                context.carried_state.recorded_registry_routes.as_ref(),
-                Some(context.wanted_lockfile),
-                crate::install_state::ResolvedImporters::None,
-            )),
-            kept_settings: None,
-        },
+        carried: crate::install::CarriedSettings::after_install(
+            context.tree.config,
+            Some(context.wanted_lockfile),
+            context.carried_state.recorded_registry_routes.as_ref(),
+            crate::install_state::ResolvedImporters::None,
+            context.verification.trust_lockfile,
+            context.carried_state.recorded_auto_dedupe,
+        ),
         vouched: &crate::install_state::validation::Vouched::All,
     });
     update_workspace_state_or_warn::<Reporter>(
@@ -318,15 +348,15 @@ pub(super) async fn verify_up_to_date_lockfile<Reporter: self::Reporter + 'stati
     wanted_lockfile: &Lockfile,
     lockfile_verification_override: Option<super::super::LockfileVerificationOverride<'_>>,
     resolution_verifiers: &[Arc<dyn ResolutionVerifier>],
-    paths: (Option<&Path>, &Path),
+    policies: (ExoticSubdepsPolicy, pnpm_lockfile_verification::LocalResolutionPolicy),
+    paths: (Option<pnpm_lockfile_verification::LockfileCacheSource<'_>>, &Path),
 ) -> Result<(), InstallError> {
-    let (derived_lockfile_path, cache_dir) = paths;
     let Some(lockfile_verification_override) = lockfile_verification_override else {
         return verify_lockfile_eagerly::<Reporter>(
             wanted_lockfile,
             resolution_verifiers,
-            derived_lockfile_path,
-            cache_dir,
+            policies,
+            paths,
         )
         .await;
     };
@@ -348,7 +378,8 @@ pub(super) fn save_merged_wanted_lockfile(
         && save_lockfile
     {
         wanted_lockfile
-            .save_to_path(
+            .save_to_path_as(
+                config.lockfile_format,
                 &workspace_root.join(config.wanted_lockfile_name()),
                 config.symlinked_lockfile(),
             )

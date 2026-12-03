@@ -1,18 +1,42 @@
 use super::{
-    ChildSeedScope, DependencySpec, HashSet, NodeKind, NodeSeed, ParentPkgAliases, Pipe,
-    PkgNameVerPeer, ResolveOptions, Resolver, TreeCtx, WantedDependency, WantedKey,
-    async_recursion, child_wanted, children_warmup_claimed, claim_children_warmup,
-    declaring_manifest_dir, extract_children, future, is_update_target, landed_on_prior_entry,
-    node_depends_on_changed_direct_dep, opts_relative_to_declaring_manifest,
-    peer_shadowed_dependencies, project_relative_cache_scope, resolve_wanted_cached,
-    resolves_children_through_catalogs, try_reuse_node, walk_child_specs, wanted_package_root_link,
+    ChildSeedScope,
+    DependencySpec,
+    HashSet,
+    NodeKind,
+    NodeSeed,
+    ParentPkgAliases,
+    Pipe,
+    PkgNameVerPeer,
+    ResolveOptions,
+    Resolver,
+    TreeCtx,
+    WantedDependency,
+    WantedKey,
+    async_recursion,
+    child_wanted,
+    children_warmup_claimed,
+    claim_children_warmup,
+    declaring_manifest_dir,
+    extract_children,
+    future,
+    is_update_target,
+    landed_on_prior_entry,
+    node_depends_on_changed_direct_dep,
+    opts_for_child_spec,
+    peer_shadowed_dependencies,
+    project_relative_cache_scope,
+    resolve_wanted_cached,
+    resolves_children_through_catalogs,
+    try_reuse_node,
+    walk_child_specs,
+    wanted_package_root_link,
 };
 
 /// Speculatively warm a freshly-seeded node's whole subtree so its
 /// packuments download while the level barriers wait for their
-/// slowest members. Results are discarded — the real picks run in the
+/// slowest members. Results are discarded (the real picks run in the
 /// walk phase with the level's preferred-versions overlay and hit the
-/// warm metadata caches — and errors are swallowed: a speculative
+/// warm metadata caches) and errors are swallowed: a speculative
 /// fetch must never fail the install (the real resolve will surface
 /// it). Recovers the cross-level pipelining the postponed-resolution
 /// barrier otherwise serializes; pure overlap, no behavioral effect.
@@ -42,6 +66,11 @@ pub(in super::super) async fn warm_children_resolutions<Chain>(
         return;
     }
     let NodeSeed::Pending(pending) = seed else { return };
+    if pending.ancestry.current_is_optional
+        && ctx.workspace.hooks.manifests.optional_platform_filter.is_some()
+    {
+        return;
+    }
     match pending.kind {
         NodeKind::Link => return,
         NodeKind::Leaf | NodeKind::Branch => {}
@@ -126,8 +155,17 @@ pub(super) async fn warm_result_children<Chain>(
     let declaring_dir = declaring_manifest_dir(&ctx.importer.lockfile_dir, parent.result);
     warmed
         .into_iter()
+        // A link into the declaring package is never resolved; see
+        // `package_root_link_result`.
+        .filter(|(wanted, _)| wanted_package_root_link(wanted).is_none())
         .map(|(wanted, prior)| {
-            let opts = opts_relative_to_declaring_manifest(opts, &wanted, declaring_dir.as_deref());
+            let mut wanted = wanted;
+            let opts = opts_for_child_spec(
+                opts,
+                &mut wanted,
+                declaring_dir.as_deref(),
+                Some(&ctx.importer.lockfile_dir),
+            );
             async move { warm_child(ctx, resolver, wanted, opts.as_ref(), depth, prior).await }
         })
         .pipe(future::join_all)
@@ -166,7 +204,7 @@ fn children_to_warm(
 
 /// The child edges a warm-up walks: the declared children minus the ones a
 /// peer shadows, with `catalog:` ranges dereferenced. `None` when the
-/// manifest or a catalog reference cannot be read — the real walk reports it.
+/// manifest or a catalog reference cannot be read, the real walk reports it.
 pub(super) fn warm_child_specs(
     ctx: &TreeCtx,
     result: &pnpm_resolving_resolver_base::ResolveResult,
@@ -191,11 +229,6 @@ pub(super) async fn warm_child<Chain>(
 ) where
     Chain: Resolver + ?Sized,
 {
-    // A link into the declaring package is never resolved; see
-    // `package_root_link_result`.
-    if wanted_package_root_link(&wanted).is_some() {
-        return;
-    }
     let project_scope = project_relative_cache_scope(&wanted, opts);
     let cache_key = WantedKey::new((
         wanted.alias.clone(),
@@ -217,6 +250,11 @@ pub(super) async fn warm_child<Chain>(
     else {
         return;
     };
+    if wanted.optional.unwrap_or(false)
+        && ctx.workspace.hooks.manifests.optional_platform_filter.is_some()
+    {
+        return;
+    }
     // Claimed by the resolver's raw id: the patch-qualified
     // id is only built on the real walk, whose bookkeeping
     // decides which patches count as applied.
@@ -252,7 +290,7 @@ async fn warm_grandchildren<Chain>(
     let parent = WarmedParent {
         result: child,
         peer_shadowed: &child_peer_shadowed,
-        through_catalogs: resolves_children_through_catalogs(child),
+        through_catalogs: resolves_children_through_catalogs(ctx, child),
         claim_id: child.id.as_str(),
     };
     warm_result_children(

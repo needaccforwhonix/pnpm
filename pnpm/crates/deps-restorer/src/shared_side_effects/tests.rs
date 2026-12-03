@@ -1,5 +1,14 @@
-use super::{package_version, platform::validate_windows_kernel_version};
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test setup starts processes the executor does not run"
+)]
+use super::{
+    package_version,
+    platform::validate_windows_kernel_version,
+};
 use crate::shared_side_effects::platform::parse_macos_product_version;
+#[cfg(not(windows))]
+use command_extra::CommandExtra;
 use pnpm_lockfile::PackageKey;
 use std::collections::HashMap;
 
@@ -39,8 +48,14 @@ fn package_identity_uses_the_manifest_version_for_non_registry_sources() {
 /// the store already held.
 #[test]
 fn an_artifact_digest_addresses_the_file_the_store_wrote() {
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-    use sha2::{Digest as _, Sha512};
+    use base64::{
+        Engine as _,
+        engine::general_purpose::STANDARD as BASE64,
+    };
+    use sha2::{
+        Digest as _,
+        Sha512,
+    };
 
     let store = tempfile::tempdir().unwrap();
     let store_dir = pnpm_store_dir::StoreDir::new(store.path());
@@ -51,7 +66,10 @@ fn an_artifact_digest_addresses_the_file_the_store_wrote() {
     let mut located_by_mode = Vec::new();
     for mode in [0o755, 0o644, 0o744] {
         let written = store_dir
-            .write_cas_file(bytes, pnpm_fs::file_mode::is_executable(mode))
+            .write_cas_file(
+                bytes,
+                pnpm_fs::file_mode::is_executable(pnpm_fs::FileMode::from_mode(mode)),
+            )
             .unwrap()
             .file;
         let located = store_dir
@@ -73,8 +91,14 @@ fn an_artifact_digest_addresses_the_file_the_store_wrote() {
 /// installing whatever happens to sit there.
 #[tokio::test]
 async fn corrupted_store_content_is_not_reused() {
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-    use sha2::{Digest as _, Sha512};
+    use base64::{
+        Engine as _,
+        engine::general_purpose::STANDARD as BASE64,
+    };
+    use sha2::{
+        Digest as _,
+        Sha512,
+    };
 
     let store = tempfile::tempdir().unwrap();
     let store_dir = pnpm_store_dir::StoreDir::new(store.path());
@@ -98,8 +122,14 @@ async fn corrupted_store_content_is_not_reused() {
 /// path is a miss the download and CAS write can repair.
 #[tokio::test]
 async fn a_non_regular_file_is_not_reused_as_store_content() {
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-    use sha2::{Digest as _, Sha512};
+    use base64::{
+        Engine as _,
+        engine::general_purpose::STANDARD as BASE64,
+    };
+    use sha2::{
+        Digest as _,
+        Sha512,
+    };
 
     let store = tempfile::tempdir().unwrap();
     let store_dir = pnpm_store_dir::StoreDir::new(store.path());
@@ -117,7 +147,7 @@ async fn a_non_regular_file_is_not_reused_as_store_content() {
         let fifo = store.path().join("fifo");
         assert!(
             std::process::Command::new("mkfifo")
-                .arg(&fifo)
+                .with_arg(&fifo)
                 .status()
                 .unwrap()
                 .success(),
@@ -143,7 +173,12 @@ async fn a_non_regular_file_is_not_reused_as_store_content() {
 /// which the overlay names by the link's path rather than by the blob's.
 #[tokio::test]
 async fn a_persisted_symlink_entry_is_valid_while_its_target_blob_is_stored() {
-    use pnpm_store_dir::{CafsFileInfo, SYMLINK_MODE, SideEffectsDiff, SideEffectsOverlay};
+    use pnpm_store_dir::{
+        CafsFileInfo,
+        SYMLINK_MODE,
+        SideEffectsDiff,
+        SideEffectsOverlay,
+    };
 
     let store = tempfile::tempdir().unwrap();
     let store_dir = pnpm_store_dir::StoreDir::new(store.path());
@@ -197,8 +232,11 @@ async fn a_persisted_symlink_entry_is_valid_while_its_target_blob_is_stored() {
 #[tokio::test]
 #[cfg(unix)]
 async fn checking_a_persisted_overlay_records_the_modes_it_read() {
-    use pnpm_store_dir::{CafsFileInfo, SideEffectsDiff, SideEffectsOverlay};
-    use std::os::unix::fs::MetadataExt;
+    use pnpm_store_dir::{
+        CafsFileInfo,
+        SideEffectsDiff,
+        SideEffectsOverlay,
+    };
 
     let store = tempfile::tempdir().unwrap();
     let store_dir = pnpm_store_dir::StoreDir::new(store.path());
@@ -231,7 +269,8 @@ async fn checking_a_persisted_overlay_records_the_modes_it_read() {
             .unwrap(),
     );
 
-    let on_disk = std::fs::metadata(&blob.path).unwrap().mode();
+    let on_disk =
+        pnpm_fs::FileMode::from_permissions(&std::fs::metadata(&blob.path).unwrap().permissions());
     assert_eq!(shared.files[&name].mode(), Some(on_disk));
 }
 
@@ -239,32 +278,74 @@ async fn checking_a_persisted_overlay_records_the_modes_it_read() {
 /// libc, operating-system, and architecture combinations have no restore to
 /// observe, so the platform gates below make that boundary visible to tests.
 mod restore {
-    use crate::{AllowBuildPolicy, RequiresBuildBySnapshot, SideEffectsMapsBySnapshot};
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+    use crate::{
+        AllowBuildPolicy,
+        RequiresBuildBySnapshot,
+        SideEffectsMapsBySnapshot,
+    };
+    use base64::{
+        Engine as _,
+        engine::general_purpose::STANDARD as BASE64,
+    };
     use p256::{
         SecretKey,
-        pkcs8::{EncodePrivateKey as _, EncodePublicKey as _},
+        pkcs8::{
+            EncodePrivateKey as _,
+            EncodePublicKey as _,
+        },
     };
-    use pnpm_config::{Config, RemoteCacheSettings, RemoteSideEffectsCacheSettings};
+    use pnpm_config::{
+        Config,
+        RemoteCacheSettings,
+        RemoteSideEffectsCacheSettings,
+    };
     use pnpm_lockfile::{
-        ImporterDepVersion, PackageKey, PackageMetadata, ProjectSnapshot, ResolvedDependencySpec,
+        ImporterDepVersion,
+        PackageKey,
+        PackageMetadata,
+        ProjectSnapshot,
+        ResolvedDependencySpec,
         SnapshotEntry,
     };
     use pnpm_pnpr_client::{
-        ARTIFACT_KIND, ArtifactBlobSource, ArtifactCandidate, ArtifactFile, ArtifactManifest,
-        ArtifactPayload, ArtifactPublication, ArtifactStore, ArtifactSubject, BuilderProfile,
-        CompatibilityConstraints, OwnerScope, ResolveArtifactsRequest, SignedArtifactEnvelope,
+        ARTIFACT_KIND,
+        ArtifactBlobSource,
+        ArtifactCandidate,
+        ArtifactFile,
+        ArtifactManifest,
+        ArtifactPayload,
+        ArtifactPublication,
+        ArtifactStore,
+        ArtifactSubject,
+        BuilderProfile,
+        CompatibilityConstraints,
+        OwnerScope,
+        ResolveArtifactsRequest,
+        SignedArtifactEnvelope,
         TurborepoArtifactStore,
     };
     use pnpm_shared_artifact_protocol::{
-        ArtifactVariant, ResolveArtifactsResponse, ResolvedArtifact,
+        ArtifactVariant,
+        ResolveArtifactsResponse,
+        ResolvedArtifact,
     };
     use pnpm_store_dir::{
-        CafsFileInfo, RemoteSideEffectsOrigin, SYMLINK_MODE, SideEffectsDiff, StoreDir,
+        CafsFileInfo,
+        RemoteSideEffectsOrigin,
+        SYMLINK_MODE,
+        SideEffectsDiff,
+        StoreDir,
     };
-    use pnpm_testing_utils::turborepo_cache::TurborepoCache;
-    use sha2::{Digest as _, Sha512};
-    use std::collections::{BTreeMap, HashMap, HashSet};
+    use pnpm_testing_utils_registry::turborepo_cache::TurborepoCache;
+    use sha2::{
+        Digest as _,
+        Sha512,
+    };
+    use std::collections::{
+        BTreeMap,
+        HashMap,
+        HashSet,
+    };
 
     const PACKAGE: &str = "native-addon";
     const SNAPSHOT: &str = "native-addon@1.0.0";
@@ -432,7 +513,7 @@ mod restore {
             manifest,
         };
         // Signed the way a publisher signs, so the fixture cannot drift from
-        // the wire format the client verifies — and so a payload this test
+        // the wire format the client verifies, and so a payload this test
         // builds wrong fails here rather than being silently discarded as an
         // unverifiable variant.
         SignedArtifactEnvelope::sign(
@@ -545,9 +626,10 @@ mod restore {
     fn assert_restored_mode_is_known(restored: &pnpm_fs::StoreFile) {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-            let on_disk = std::fs::metadata(&restored.path).expect("stat restored").mode();
-            assert_eq!(restored.mode().map(|mode| mode & 0o777), Some(on_disk & 0o777));
+            let on_disk = pnpm_fs::FileMode::from_permissions(
+                &std::fs::metadata(&restored.path).expect("stat restored").permissions(),
+            );
+            assert_eq!(restored.mode(), Some(on_disk));
         }
         #[cfg(not(unix))]
         let _ = restored;
@@ -574,13 +656,30 @@ mod restore {
         blobs: BTreeMap<String, Vec<u8>>,
         expected_downloads: usize,
     ) -> SideEffectsMapsBySnapshot {
-        let compatibility_tag = fixture_platform_tag();
+        apply_configured(
+            store_dir,
+            (manifest, blobs, expected_downloads),
+            &crate::SideEffectsCacheKey::default(),
+            |_| {},
+        )
+        .await
+    }
+
+    /// [`apply`] with `configure` applied to the config, and the artifact
+    /// tagged for the platform `cache_key` presents.
+    async fn apply_configured(
+        store_dir: &StoreDir,
+        (manifest, blobs, expected_downloads): (ArtifactManifest, BTreeMap<String, Vec<u8>>, usize),
+        cache_key: &crate::SideEffectsCacheKey,
+        configure: impl FnOnce(&mut Config),
+    ) -> SideEffectsMapsBySnapshot {
+        let compatibility_tag = platform_tag(cache_key);
 
         let mut server = mockito::Server::new_async().await;
         let handshake = server
             .mock("GET", "/-/pnpr")
             .with_header("content-type", "application/json")
-            .with_body(r#"{"pnpr":{"versions":[0],"artifacts":[0]}}"#)
+            .with_body(r#"{"pnpr":{"protocols":{"resolver":{"versions":[0],"features":["projectTransforms"]},"artifacts":{"versions":[0]}}}}"#)
             .create_async()
             .await;
         let resolve = server
@@ -597,21 +696,30 @@ mod restore {
             .create_async()
             .await;
         let blob = server
-            .mock("POST", "/-/pnpr/v0/artifacts/blob")
+            .mock("GET", mockito::Matcher::Regex("^/-/pnpr/v0/artifacts/blobs/[^/]+/".into()))
             .with_body_from_request(move |request| {
-                let request: pnpm_pnpr_client::ArtifactBlobRequest =
-                    serde_json::from_slice(request.body().expect("blob body"))
-                        .expect("blob request");
+                let (_, segment) = request
+                    .path()
+                    .rsplit_once('/')
+                    .expect("blob path");
                 blobs
-                    .get(&request.integrity)
+                    .iter()
+                    .find(|(integrity, _)| {
+                        url::form_urlencoded::byte_serialize(integrity.as_bytes())
+                            .collect::<String>()
+                            == segment
+                    })
                     .expect("a blob the manifest names")
+                    .1
                     .clone()
             })
             .expect(expected_downloads)
             .create_async()
             .await;
 
-        let side_effects = apply_with_config(&config(&server.url(), store_dir)).await;
+        let mut config = config(&server.url(), store_dir);
+        configure(&mut config);
+        let side_effects = apply_with_config(&config).await;
 
         handshake.assert_async().await;
         resolve.assert_async().await;
@@ -621,17 +729,74 @@ mod restore {
 
     /// The tag a build of the fixture on this machine is published under.
     fn fixture_platform_tag() -> String {
-        let platform = super::super::artifact_platform(&importers())
-            .expect("the host compatibility floor must be readable on a supported platform");
+        let platform =
+            super::super::artifact_platform(&importers(), &crate::SideEffectsCacheKey::default())
+                .expect("the host compatibility floor must be readable on a supported platform");
         assert_eq!(
             platform.node_major(),
-            22,
+            Some(22),
             "the lockfile's Node pin, not the machine's Node, must decide the platform",
         );
-        platform
+        platform_tag(&crate::SideEffectsCacheKey::default())
+    }
+
+    fn platform_tag(cache_key: &crate::SideEffectsCacheKey) -> String {
+        super::super::artifact_platform(&importers(), cache_key)
+            .expect("the host compatibility floor must be readable on a supported platform")
             .supported_tags()
             .expect("supported tags")
             .swap_remove(0)
+    }
+
+    /// A project that sets `sideEffectsCache.key` presents tags without the
+    /// Node.js dimension, and files a restored build under its own local
+    /// key: the host part without the Node.js major, then the env hash.
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(
+            all(
+                target_os = "linux",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")),
+            all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64"))
+        )),
+        ignore = "the remote side-effects cache only serves glibc Linux, macOS, and Windows on x64 and arm64"
+    )]
+    async fn a_restored_build_is_filed_under_the_configured_key() {
+        let store = tempfile::tempdir().expect("tempdir");
+        let store_dir = StoreDir::new(store.path());
+        let configure = |config: &mut Config| {
+            config.side_effects_cache_key = Some(pnpm_config::SideEffectsCacheKeySettings {
+                env: Some(pnpm_config::ForEveryPackage(vec!["BUILD_TARGET".to_string()])),
+                exclude_node_version: Some(pnpm_config::ForEveryPackage(true)),
+            });
+            config.extra_env.insert("BUILD_TARGET".to_string(), "electron".to_string());
+        };
+        let mut configured = Config::new();
+        configure(&mut configured);
+        let cache_key = crate::SideEffectsCacheKey::from_config(&configured);
+        let env_hash = cache_key.env_hash.clone().expect("a listed variable");
+        assert!(!platform_tag(&cache_key).contains("-node"));
+
+        let side_effects = apply_configured(
+            &store_dir,
+            (built_manifest(), built_blobs(), 1),
+            &cache_key,
+            configure,
+        )
+        .await;
+
+        let snapshot_key: PackageKey = SNAPSHOT.parse().expect("snapshot key");
+        let maps = side_effects.get(&snapshot_key).expect("the snapshot must be restored");
+        let local_key = maps
+            .keys()
+            .next()
+            .expect("one cache key");
+        let host = pnpm_graph_hasher::engine_name_without_node(None, None);
+        assert!(local_key.starts_with(&format!("{host};format=2;")), "{local_key}");
+        assert!(local_key.ends_with(&format!(";env={env_hash}")), "{local_key}");
     }
 
     /// The candidate an install of the fixture asks the remote cache about.
@@ -642,7 +807,7 @@ mod restore {
         let _handshake = server
             .mock("GET", "/-/pnpr")
             .with_header("content-type", "application/json")
-            .with_body(r#"{"pnpr":{"versions":[0],"artifacts":[0]}}"#)
+            .with_body(r#"{"pnpr":{"protocols":{"resolver":{"versions":[0],"features":["projectTransforms"]},"artifacts":{"versions":[0]}}}}"#)
             .create_async()
             .await;
         let requested = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -925,14 +1090,12 @@ mod restore {
     /// upload. Returns the upload mock.
     async fn accept_blob_uploads(server: &mut mockito::ServerGuard) -> mockito::Mock {
         server
-            .mock("HEAD", "/-/pnpr/v0/artifacts/blob")
-            .match_query(mockito::Matcher::Any)
+            .mock("HEAD", mockito::Matcher::Regex("^/-/pnpr/v0/artifacts/blobs/".into()))
             .with_status(404)
             .create_async()
             .await;
         server
-            .mock("PUT", "/-/pnpr/v0/artifacts/blob")
-            .match_query(mockito::Matcher::Any)
+            .mock("PUT", mockito::Matcher::Regex("^/-/pnpr/v0/artifacts/blobs/".into()))
             .with_status(201)
             .create_async()
             .await

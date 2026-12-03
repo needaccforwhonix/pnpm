@@ -1,28 +1,42 @@
 //! The pre-run dependency-status check behind `verifyDepsBeforeRun`.
 
 use super::{
-    Config, LockfileConflictCheckFailure, NodeLinker, OptimisticRepeatInstallCheck, Path, Scope,
+    Config,
+    LockfileConflictCheckFailure,
+    NodeLinker,
+    OptimisticRepeatInstallCheck,
+    Path,
+    Scope,
     WorkspaceState,
     freshness::{
-        Gate, GatePolicy, MissingWantedLockfile, NewerPatch, RecordedGroups, Stale, check_freshness,
+        Gate,
+        GatePolicy,
+        MissingWantedLockfile,
+        NewerPatch,
+        RecordedGroups,
+        Stale,
+        check_freshness,
     },
     relocation::relocated_state,
     wanted_lockfile_file_has_content,
 };
+use crate::install_state::settings::GLOBAL_VIRTUAL_STORE_LAYOUT_VERSION_KEY;
 
 /// The workspace-state settings the run check does not compare. Scripts always
 /// run with the default dependency groups, and with the runtime the last
 /// install linked or skipped. A script runs the same from
 /// whichever store and virtual store `node_modules` was linked from, and
-/// whatever keys the lockfile records. Only an install has to act on a store
-/// location change or re-key the lockfile.
+/// whatever keys the lockfile records. Only an install acts on store location
+/// changes, re-keys the lockfile, or applies a change to lockfile verification.
 const RUN_IGNORED_SETTINGS: &[&str] = &[
     "dev",
     "optional",
     "production",
     "registryPrefixes",
     "runtime",
+    "runtimeOnFail",
     "storeDir",
+    "trustLockfile",
     "virtualStoreDir",
     "virtualStoreDirMaxLength",
     "globalVirtualStoreDir",
@@ -49,7 +63,7 @@ pub enum RunDepsStatus {
 
 /// The verify-deps-before-run twin of
 /// [`crate::optimistic_repeat_install::check_optimistic_repeat_install`]: the same freshness checks, with
-/// the differences pnpm's run gate carries over its install fast path —
+/// the differences pnpm's run gate carries over its install fast path;
 /// it runs regardless of `optimisticRepeatInstall`, never treats local
 /// file dependencies as outdated, ignores `dev`/`optional`/`production`
 /// drift (scripts always run with the default groups), and reports drift
@@ -91,16 +105,13 @@ pub fn check_deps_status_before_run(
     } else {
         Scope::Selected(selected_project_dirs)
     };
-    let mut ignored_settings = RUN_IGNORED_SETTINGS.to_vec();
-    if install_would_run_frozen(check) {
-        ignored_settings.push("autoDedupe");
-    }
+    let ignored_settings = run_ignored_settings(check, state, scope);
     let policy = GatePolicy {
         gate: Gate::Run,
         ignored_settings: &ignored_settings,
         check_local_file_deps: false,
         check_dangling_direct_links: false,
-        missing_wanted_lockfile: MissingWantedLockfile::RequireStandIn,
+        missing_wanted_lockfile: MissingWantedLockfile::RequireWantedLockfile,
         newer_patch: NewerPatch::CompareHash,
         recorded_groups: RecordedGroups::Kept,
     };
@@ -108,6 +119,23 @@ pub fn check_deps_status_before_run(
         Ok(()) => RunDepsStatus::UpToDate,
         Err(stale) => outdated(stale_issue(check, stale)),
     }
+}
+
+fn run_ignored_settings(
+    check: &OptimisticRepeatInstallCheck<'_>,
+    state: &WorkspaceState,
+    scope: Scope<'_>,
+) -> Vec<&'static str> {
+    let mut ignored_settings = RUN_IGNORED_SETTINGS.to_vec();
+    let frozen = install_would_run_frozen(check);
+    if frozen {
+        ignored_settings.push("autoDedupe");
+    }
+    // Only a full resolution can replace the recorded routes of every plain key.
+    if frozen || super::selected_routes_resolved(check, state, scope) {
+        ignored_settings.push("registryRoutes");
+    }
+    ignored_settings
 }
 
 /// pnpm's issue wording for a [`Stale`] verdict.
@@ -120,6 +148,9 @@ fn stale_issue(check: &OptimisticRepeatInstallCheck<'_>, stale: Stale) -> String
             lockfile_conflict_issue(check.workspace_root, &lockfile_path, failure)
         }
         Stale::LocalFileDep(reason) | Stale::Content(reason) => reason.to_string(),
+        Stale::SettingChanged(GLOBAL_VIRTUAL_STORE_LAYOUT_VERSION_KEY) => {
+            "The global virtual store layout has changed".to_string()
+        }
         Stale::SettingChanged(setting) => {
             format!("The value of the {setting} setting has changed")
         }

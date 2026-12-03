@@ -17,10 +17,12 @@ export function createGuestImports (memory, postMessage, checkCancelled) {
   }
 
   return {
-    operation_start (pointer, length) {
-      if ((length >>> 0) > RESPONSE_CAPACITY) return -2
+    operation_start (pointer, length, binaryPointer, binaryLength) {
+      if ((length >>> 0) > RESPONSE_CAPACITY || (binaryLength >>> 0) > RESPONSE_CAPACITY) return -2
       const bytes = Uint8Array.from(view(pointer, length))
       const request = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
+      const binary = (binaryLength >>> 0) === 0 ? null : Uint8Array.from(view(binaryPointer, binaryLength))
+      if (binary) request.binary = binary
       return call('start', [request])
     },
     response_len (id) {
@@ -29,6 +31,12 @@ export function createGuestImports (memory, postMessage, checkCancelled) {
     response_read (id, pointer, length) {
       const target = view(pointer, length)
       const result = call('read', [id, target.length])
+      if (result >= 0) target.set(new Uint8Array(buffer, 12, Atomics.load(header, 2)))
+      return result
+    },
+    response_binary_read (id, pointer, length) {
+      const target = view(pointer, length)
+      const result = call('read-binary', [id, target.length])
       if (result >= 0) target.set(new Uint8Array(buffer, 12, Atomics.load(header, 2)))
       return result
     },

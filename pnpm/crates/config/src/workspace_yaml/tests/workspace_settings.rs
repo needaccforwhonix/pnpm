@@ -1,6 +1,15 @@
 use super::{
-    CatalogMode, Config, EnvVar, HoistingLimits, LinkWorkspacePackages, Path, RegistryEntry,
-    StoreDir, WORKSPACE_MANIFEST_FILENAME, WorkspaceSettings, assert_eq,
+    CatalogMode,
+    Config,
+    EnvVar,
+    HoistingLimits,
+    LinkWorkspacePackages,
+    Path,
+    RegistryEntry,
+    StoreDir,
+    WORKSPACE_MANIFEST_FILENAME,
+    WorkspaceSettings,
+    assert_eq,
 };
 
 /// `scope` is a valid key in the global `config.yaml` (pnpm's
@@ -47,7 +56,8 @@ ignoredBuiltDependencies: [core-js]
     assert_eq!(
         settings.catalog
             .as_ref()
-            .and_then(|c| c.get("react"))
+            .map(pnpm_workspace::map_settings::DefaultCatalog::entries)
+            .and_then(|entries| entries.get("react"))
             .map(String::as_str),
         Some("^19.0.0"),
     );
@@ -233,7 +243,7 @@ fn drops_a_workspace_user_agent_with_an_env_placeholder() {
     assert_eq!(settings.user_agent, None);
 
     let mut settings: WorkspaceSettings = serde_saphyr::from_str(yaml).unwrap();
-    settings.substitute_env_trusted::<EnvWithToken>();
+    settings.substitute_env_trusted::<EnvWithToken>().unwrap();
     assert_eq!(settings.user_agent.as_deref(), Some("agent/super-secret-token"));
 
     let mut settings: WorkspaceSettings =
@@ -300,8 +310,8 @@ fn parses_fail_if_no_match_from_yaml_and_applies() {
     assert!(config.fail_if_no_match);
 }
 
-/// The two workspace-cycle knobs are independent keys — one silences the
-/// report, the other promotes it to an error — so a file setting both is
+/// The two workspace-cycle knobs are independent keys (one silences the
+/// report, the other promotes it to an error) so a file setting both is
 /// applied to both fields.
 #[test]
 fn parses_the_workspace_cycle_settings_from_yaml_and_applies() {
@@ -350,7 +360,7 @@ fn patches_dir_reads_from_workspace_yaml() {
 }
 
 /// `testPattern` / `changedFilesIgnorePattern` cannot be set from the
-/// global `config.yaml` — pnpm lists both in its excluded keys.
+/// global `config.yaml`, pnpm lists both in its excluded keys.
 #[test]
 fn test_pattern_and_changed_files_ignore_pattern_cleared_as_workspace_only_fields() {
     let yaml = r"
@@ -545,7 +555,7 @@ fn python_settings_parse_apply_and_remain_workspace_only() {
 }
 
 /// The trust boundary follows the fields rather than the spelling, so the
-/// canonical form must refuse everything the older one does — and the message
+/// canonical form must refuse everything the older one does, and the message
 /// has to name the key the file actually wrote.
 #[test]
 fn rejects_workspace_controlled_trust_material_under_the_canonical_spelling() {
@@ -699,7 +709,7 @@ fn inject_workspace_packages_defaults_off_when_absent() {
     assert!(!config.inject_workspace_packages);
 }
 
-/// A positive `workspaceConcurrency` is taken verbatim — same
+/// A positive `workspaceConcurrency` is taken verbatim, same
 /// resolution as `childConcurrency`.
 #[test]
 fn parses_positive_workspace_concurrency_from_yaml_and_applies() {
@@ -746,7 +756,7 @@ fn workspace_and_child_concurrency_are_independent() {
 }
 
 /// `hoistPattern` and `publicHoistPattern` are tri-state via
-/// [`super::super::deserialize_double_option`] — pacquet must distinguish
+/// [`super::super::deserialize_double_option`], pacquet must distinguish
 /// "key missing" (defaults stay) from "explicit null" (hoist
 /// disabled) from "explicit list" (override). This test exercises
 /// all three for both sides plus the `apply_to` plumbing.
@@ -807,7 +817,7 @@ fn hoist_false_disables_private_hoist_pattern() {
     assert_eq!(config.hoist_pattern, None, "hoist:false must override an explicit hoistPattern");
 }
 
-/// `hoistingLimits` deserializes as one of the `none` / `workspaces`
+/// `hoistingLimits` deserializes as one of the `none` / `projects`
 /// / `dependencies` modes. Yaml-empty /
 /// missing keeps the `Config` field at its [`HoistingLimits::None`]
 /// default.
@@ -821,6 +831,15 @@ fn parses_hoisting_limits_from_yaml_and_applies() {
     assert_eq!(config.hoisting_limits, HoistingLimits::None, "default is None");
     settings.apply_to(&mut config, Path::new("/irrelevant"));
     assert_eq!(config.hoisting_limits, HoistingLimits::Dependencies);
+}
+
+/// pnpm 11 configs spell the `projects` limit `workspaces`.
+#[test]
+fn reads_workspaces_hoisting_limit_as_projects() {
+    for yaml in ["hoistingLimits: projects\n", "hoistingLimits: workspaces\n"] {
+        let settings: WorkspaceSettings = serde_saphyr::from_str(yaml).unwrap();
+        assert_eq!(settings.hoisting_limits, Some(HoistingLimits::Projects), "{yaml}");
+    }
 }
 
 /// Both knobs absent → both `Config` fields stay at their empty
@@ -1066,4 +1085,137 @@ fn remote_cache_environment_overrides_the_files() {
     );
     assert_eq!(remote.build_env, None);
     assert_eq!(remote.publish, Some(true));
+}
+
+#[test]
+fn load_global_retains_global_resolution_and_machine_tools_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        r"
+blockExoticSubdeps: true
+excludeLinksFromLockfile: true
+tools:
+  node:
+    mirror: https://mirror.example.com/node/download
+",
+    )
+    .unwrap();
+
+    let loaded = crate::TrustedSettings::load_global(dir.path())
+        .expect("parse global config.yaml")
+        .expect("global config.yaml exists");
+    assert_eq!(loaded.settings.block_exotic_subdeps, Some(true));
+    assert_eq!(loaded.settings.exclude_links_from_lockfile, Some(true));
+    assert_eq!(
+        loaded.machine.tools
+            .as_ref()
+            .and_then(|tools| tools.get(&crate::Tool::Node)),
+        Some(&crate::ToolSettings {
+            mirror: Some("https://mirror.example.com/node/download".to_string()),
+            channels: None,
+        }),
+    );
+
+    let mut config = Config::new();
+    config.record_explicit_settings(&loaded);
+    loaded.apply_to(&mut config, dir.path());
+    assert!(config.block_exotic_subdeps);
+    assert!(config.exclude_links_from_lockfile);
+    assert_eq!(
+        config.explicit_settings.get("blockExoticSubdeps"),
+        Some(&serde_json::Value::Bool(true)),
+    );
+    assert_eq!(
+        config.explicit_settings.get("excludeLinksFromLockfile"),
+        Some(&serde_json::Value::Bool(true)),
+    );
+    assert_eq!(
+        config.explicit_settings.get("tools"),
+        Some(&serde_json::json!({
+            "node": {
+                "mirror": "https://mirror.example.com/node/download",
+                "channels": null
+            }
+        })),
+    );
+}
+
+#[test]
+fn nested_package_maps_override_flat_policy_settings() {
+    let settings: WorkspaceSettings = serde_saphyr::from_str(
+        "permissions: {rules: {example: {skills: false}}, unused: ignore}\nwarnUnusedOverrides: false\noverrides: {rules: {example: '1'}, unused: warn}\ncatalogPrune: true\ncatalog: {entries: {example: '2'}, unused: ignore}\n",
+    ).unwrap();
+    let mut config = Config::default();
+    settings.apply_to(&mut config, Path::new("."));
+    assert!(!config.warn_unused_permissions);
+    assert!(config.warn_unused_overrides);
+    assert!(!config.catalog_prune);
+    assert!(config.allow_skills.contains_key("example"));
+    assert_eq!(config.overrides.unwrap()["example"], "1");
+}
+
+#[test]
+fn reads_numeric_catalog_and_override_specifiers_in_both_forms() {
+    for yaml in [
+        "catalog: {example: 1.0}\noverrides: {example: 2}\n",
+        "catalog: {entries: {example: 1.0}}\noverrides: {rules: {example: 2}}\n",
+    ] {
+        let settings: WorkspaceSettings = serde_saphyr::from_str(yaml).unwrap();
+        assert_eq!(settings.catalog.unwrap().into_entries()["example"], "1.0");
+        assert_eq!(settings.overrides.unwrap().into_rules()["example"], "2");
+    }
+}
+
+#[test]
+fn config_get_reports_the_effective_unused_policy_for_each_spelling() {
+    let nested = "catalogPrune: false\ncatalog: {entries: {}, unused: prune}\npermissions: {rules: {}, unused: ignore}\n";
+    let mut record = serde_json::Map::new();
+    let settings = serde_saphyr::from_str(nested).unwrap();
+    crate::collect_explicit_settings(&mut record, &settings);
+    assert_eq!(record["catalogPrune"], true);
+    assert!(record.get("warnUnusedPermissions").is_none());
+    let higher =
+        serde_saphyr::from_str("catalogPrune: false\npermissions: {rules: {}, unused: warn}")
+            .unwrap();
+    crate::collect_explicit_settings(&mut record, &higher);
+    assert_eq!(record["catalog"]["unused"], "ignore");
+    assert_eq!(record["permissions"]["unused"], "warn");
+}
+
+#[test]
+fn flat_permission_warning_option_is_unknown() {
+    let yaml = "warnUnusedPermissions: false";
+    let settings: WorkspaceSettings = serde_saphyr::from_str(yaml).unwrap();
+    let mut config = Config::default();
+    settings.apply_to(&mut config, Path::new("."));
+    assert!(config.warn_unused_permissions);
+    assert!(!crate::known_settings::is_known_setting_key("warnUnusedPermissions"));
+}
+
+#[test]
+fn catalog_mode_and_save_target_follow_the_nested_spelling() {
+    let yaml = "catalogMode: manual\nsaveCatalogName: legacy\ncatalog: {mode: strict, defaultSaveTarget: tools, entries: {mode: '1', defaultSaveTarget: '2'}}";
+    let settings: WorkspaceSettings = serde_saphyr::from_str(yaml).unwrap();
+    let mut record = serde_json::Map::new();
+    crate::collect_explicit_settings(&mut record, &settings);
+    assert_eq!(record["catalogMode"], "strict");
+    assert_eq!(record["saveCatalogName"], "tools");
+    let mut config = Config::default();
+    settings.apply_to(&mut config, Path::new("."));
+    assert_eq!(config.catalog_mode, CatalogMode::Strict);
+    assert_eq!(config.save_catalog_name.as_deref(), Some("tools"));
+
+    let higher = serde_saphyr::from_str("catalogMode: prefer\nsaveCatalogName: shared").unwrap();
+    crate::collect_explicit_settings(&mut record, &higher);
+    assert_eq!(record["catalog"]["mode"], "prefer");
+    assert_eq!(record["catalog"]["defaultSaveTarget"], "shared");
+
+    let flat: WorkspaceSettings =
+        serde_saphyr::from_str("catalog: {mode: '1', defaultSaveTarget: '2'}").unwrap();
+    assert_eq!(flat.catalog.unwrap().entries()["mode"], "1");
+    assert!(
+        serde_saphyr::from_str::<WorkspaceSettings>("catalog: {entries: {}, mode: unknown}")
+            .is_err(),
+    );
 }

@@ -4,9 +4,7 @@ See also [`CODE_STYLE_GUIDE.md`](./CODE_STYLE_GUIDE.md) for the code style guide
 
 ## Scope and Version Policy
 
-pacquet is pnpm v12 and the target for new feature development. New commands, settings, and other user-visible features are implemented here and are not backported to the TypeScript pnpm v11 CLI under `../pnpm11/`.
-
-For bug fixes, determine which supported versions contain the bug. A bug present in both v11 and v12 must be fixed and tested in both implementations. A bug present in only one version is fixed only in that version. See [`AGENTS.md`](./AGENTS.md) for the full version policy.
+pacquet is the newest pnpm major.
 
 Opening an issue first is optional for a clearly scoped change. Open one when the intended user-visible behavior or design is not obvious, or when coordination is needed for work already in progress.
 
@@ -51,7 +49,7 @@ If perfectionist flags code that is actually correct, or fails to flag code its 
 
 The same procedure applies when a perfectionist rule itself is wrong — for example, a rule that flags an idiom the rule's documentation says it should permit. Silence the site with `#[expect(..., reason = "...")]`, link the upstream issue from the `reason` if one already exists, and file the issue if it does not. Do not edit `dylint.toml` to globally disable a rule, and do not pin perfectionist to an older `tag` to dodge a finding.
 
-You can run the same check locally with `just dylint`. It requires `cargo-dylint` and `dylint-link`, which `just init` does not install; install them from source as described under [Rust toolchain and git hooks](../CONTRIBUTING.md#rust-toolchain-and-git-hooks) in the root guide.
+You can run the same check locally with `just dylint`. It requires `cargo-dylint` and `dylint-link`, which `just init` installs as described under [Rust toolchain and git hooks](../CONTRIBUTING.md#rust-toolchain-and-git-hooks) in the root guide.
 
 ## Setup
 
@@ -66,7 +64,7 @@ Install these first:
 - [`pnpm`](https://pnpm.io)
 - `git`
 
-The repository root [`CONTRIBUTING.md`](../CONTRIBUTING.md#rust-toolchain-and-git-hooks) covers the Rust toolchain and the tools the git hooks need, including a note on why `cargo-dylint` must be installed from source and why `~/.cargo/bin` has to be on your `PATH`. Read it first, then use the pacquet-specific steps below.
+The repository root [`CONTRIBUTING.md`](../CONTRIBUTING.md#rust-toolchain-and-git-hooks) covers the Rust toolchain and the tools the git hooks need, including how `cargo-dylint` is installed and why `~/.cargo/bin` has to be on your `PATH`. Read it first, then use the pacquet-specific steps below.
 
 ### Install
 
@@ -76,9 +74,7 @@ Install the project's task tools and the git pre-push hook:
 just init
 ```
 
-`just init` invokes `cargo-binstall` to install `cargo-nextest`, `cargo-watch`, `cargo-insta`, `typos-cli`, `taplo-cli`, `wasm-pack`, and `cargo-llvm-cov`, then installs `cargo-fixit@0.1.15` from source with `cargo install ... --locked` (it has no prebuilt binaries). `cargo-fixit` backs the `just fix` task. It also installs the [pinned formatter](../CONTRIBUTING.md#rust-formatting). The repo-wide `pnpm install` wires up husky, whose `pre-commit` hook formats the Rust files being committed and whose `pre-push` hook runs `pnpm/scripts/pre-push-rust.sh` (format, doc, dylint, typos) alongside the TypeScript compile and lint checks.
-
-`just init` does not install the dylint tools. To run the `Dylint` job's checks locally, install `cargo-dylint` and `dylint-link` as described under [Rust toolchain and git hooks](../CONTRIBUTING.md#rust-toolchain-and-git-hooks) in the root guide.
+`just init` runs `pnpm install:tools` for the tools in [`.config/tools`](../.config/tools/package.json), invokes `cargo-binstall` to install `cargo-nextest`, `cargo-watch`, `cargo-insta`, `taplo-cli`, `wasm-pack`, and `cargo-llvm-cov`, then installs `cargo-fixit@0.1.15` from source with `cargo install ... --locked` and `cargo-dylint` and `dylint-link` with `pnpm add -g` (with `cargo install` on Windows). `cargo-fixit` backs the `just fix` task. It also installs the [pinned formatter](../CONTRIBUTING.md#rust-formatting). The repo-wide `pnpm install` wires up the git hooks in `.config/githooks/` (via `core.hooksPath`): the `pre-commit` hook formats the Rust files being committed and the `pre-push` hook runs `pnpm/scripts/pre-push-rust.sh` (format, doc, dylint, typos) alongside the TypeScript checks.
 
 Install the test dependencies:
 
@@ -113,13 +109,15 @@ pnpm test:rust-affected
 
 The root `package.json` scripts (`test:rust-affected`, `test:rust`, `test:rust-smoke`, `check:rust`, `lint:rust`, `ready:rust`, `build:pnpm`) wrap the `just` recipes and node scripts this section names, and they are the way to invoke them: a task concurrency group (`concurrencyGroup` on the task and a limit under `concurrencyGroups` in `pnpm-workspace.yaml`) holds the builds and test runs of every worktree on a machine to a limit it can carry, and only a run that starts as `pnpm <script>` is counted. Override a limit for your machine with `PNPM_CONFIG_CONCURRENCY_GROUPS='{"cargo":1}'` in your environment.
 
-This maps the working tree's changes to crates and runs those crates' tests, with the same sanitized environment `just test` uses. It does not include the CLI end-to-end suite unless you changed `pnpm-cli` itself, so for a user-visible change add the suite modules for the area: `pnpm test:rust-affected -- -p pnpm-cli -E 'test(catalog::)'`. The [`testing-changes`](../.agents/skills/testing-changes/SKILL.md) skill covers picking them.
+This maps the working tree's changes to crates and runs those crates' tests, with the same sanitized environment `just test` uses. For core crates it also runs the CLI end-to-end modules that assert their observable effects. The crate-to-module map lives in `E2E_AREAS` in `pnpm/scripts/test-affected.mjs`: a change to `pnpm-lockfile` runs the `add`, `install`, `update` and related modules, not the whole suite. A change to `pnpm-cli` runs its whole suite. The [`testing-changes`](../.agents/skills/testing-changes/SKILL.md) skill covers extending the map and picking extra modules by hand: `pnpm test:rust-affected -- -p pnpm-cli -E 'test(catalog::)'`.
 
-When crates depend on what changed without being selected themselves, it also runs the `smoke` profile in their place: one end-to-end test per area of CLI behavior, rather than the dependents' full test sets or nothing at all. `--no-smoke` skips that, and `just smoke` runs the same set on its own.
+Registry-backed test helpers live in `pnpm-testing-utils-registry` so that `pnpr` is not a dependency of the shared `pnpm-testing-utils` harness. This narrows what `rdeps()` selects for a core crate. Both harness crates affect every crate's tests, so edits to either refuse scoping.
+
+When crates depend on what changed without being selected themselves, it also runs the `smoke` profile in their place: one end-to-end test per area of CLI behavior, rather than the dependents' full test sets or nothing at all. `--no-smoke` skips that, and `just smoke` runs the same set on its own. The smoke run is separate from the crate-to-module mapping above; the mapping is targeted depth, smoke is breadth.
 
 Scope the tests, not the rest. `just check` and `just lint` stay workspace-wide: both cost far less than the test run, and they catch the cross-crate breakage a `-p` selection hides.
 
-CI runs the full suite on Linux, macOS, and Windows for every pull request, so there is no need to reproduce it locally first. Run everything yourself when the change reaches past the crates you can name — a workspace dependency, `Cargo.lock`, `rust-toolchain.toml`, a shared crate such as `pnpm-testing-utils`, or a rename that crosses crate boundaries:
+CI runs the full suite on Linux, macOS, and Windows for every pull request, so there is no need to reproduce it locally first. Run everything yourself when the change reaches past the crates you can name — a workspace dependency, `Cargo.lock`, `rust-toolchain.toml`, a shared harness crate such as `pnpm-testing-utils` or `pnpm-testing-utils-registry`, or a rename that crosses crate boundaries:
 
 ```sh
 just ready
@@ -180,6 +178,24 @@ expected layout for not-yet-implemented behavior (`known_failures` modules
 guarded by `pnpm_testing_utils::allow_known_failure!`), and the
 verification step of temporarily breaking the implementation to confirm a
 ported test actually fails for the right reason before committing.
+
+### Generated peer-resolution oracles
+
+The [Peer Resolution Oracles workflow](../.github/workflows/peer-resolution-oracles.yml)
+runs larger generated-workspace suites daily. Its run ID is the random seed;
+the `peer-resolution-oracles` artifact retains that seed and failure output.
+Reproduce a run with the values from its log:
+
+```sh
+PROPTEST_CASES=1024 PROPTEST_RNG_SEED=143 PROPTEST_MAX_SHRINK_ITERS=256 pnpm test:rust -p pnpm-package-manager -E 'test(peer_proptest::)'
+```
+
+Keep a minimized failure as a fixed regression test when fixing its cause.
+The moving-provider property checks frozen acceptance and stability of the
+installed dependency graph after additions, version changes, and removals.
+It keeps published manifests unchanged and uses the production version picker
+with manifest and lockfile preferences. Valid locked peer choices may differ
+from fresh resolution.
 
 ## Benchmarking
 

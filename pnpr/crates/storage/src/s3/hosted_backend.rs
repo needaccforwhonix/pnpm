@@ -1,7 +1,19 @@
 use super::{
-    Arc, Body, CanonicalPackageName, DocumentWrite, Ecosystem, HostedBackend,
-    HostedDocumentForUpdate, HostedDocumentVersion, ObjectPath, ObjectStoreExt, Path, PathBuf,
-    Result, S3Store, async_trait, fs,
+    Arc,
+    Body,
+    CanonicalPackageName,
+    DocumentWrite,
+    Ecosystem,
+    HostedBackend,
+    HostedDocumentForUpdate,
+    HostedDocumentVersion,
+    ObjectPath,
+    Path,
+    PathBuf,
+    Result,
+    S3Store,
+    async_trait,
+    fs,
 };
 
 /// The S3-compatible object-store backend. Document writes are
@@ -69,7 +81,9 @@ impl HostedBackend for S3Store {
             Some(HostedDocumentVersion::Unversioned) | None => None,
             // The object store never hands one out, so the document it names
             // is not the one stored here.
-            Some(HostedDocumentVersion::Generation(_)) => return Ok(DocumentWrite::Conflict),
+            Some(HostedDocumentVersion::Generation(_) | HostedDocumentVersion::Tombstone(_)) => {
+                return Ok(DocumentWrite::Conflict);
+            }
         };
         if S3Store::write_document_if_current(self, name, bytes, version).await? {
             Ok(DocumentWrite::Written)
@@ -87,31 +101,7 @@ impl HostedBackend for S3Store {
         key: &str,
         requested: &object_store::GetRange,
     ) -> Result<Option<crate::RangedBlob>> {
-        let key = self.archive_key(key);
-        let meta = match self.store.head(&key).await {
-            Ok(meta) => meta,
-            Err(object_store::Error::NotFound { .. }) => return Ok(None),
-            Err(err) => return Err(err.into()),
-        };
-        let size = meta.size;
-        let Ok(range) = requested.as_range(size) else {
-            return Ok(Some(crate::RangedBlob::Unsatisfiable { size }));
-        };
-        if range.is_empty() {
-            return Ok(Some(crate::RangedBlob::Unsatisfiable { size }));
-        }
-        let options = object_store::GetOptions {
-            range: Some(object_store::GetRange::Bounded(range.clone())),
-            if_match: meta.e_tag,
-            ..Default::default()
-        };
-        let result = match self.store.get_opts(&key, options).await {
-            Ok(result) => result,
-            Err(object_store::Error::NotFound { .. }) => return Ok(None),
-            Err(err) => return Err(err.into()),
-        };
-        let body = Body::from_stream(result.into_stream());
-        Ok(Some(crate::RangedBlob::Read { body, range, size }))
+        self.read_archive_range(key, requested).await
     }
 
     async fn reserve_archive_tmp(&self) -> Result<PathBuf> {
@@ -158,6 +148,10 @@ impl HostedBackend for S3Store {
 
     async fn read_record(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>> {
         S3Store::read_record(self, namespace, key).await
+    }
+
+    async fn has_any_record(&self, namespace: &str) -> Result<bool> {
+        S3Store::has_any_record(self, namespace).await
     }
 
     async fn create_record(&self, namespace: &str, key: &str, bytes: &[u8]) -> Result<bool> {

@@ -1,28 +1,49 @@
-//! Lenient parsing of npm registry publish timestamps.
+//! Publication timestamps and release-age policy for dependency resolution.
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+pub use pnpm_time::parse_packument_timestamp;
 
-/// Parse a publish timestamp from registry metadata into a UTC
-/// instant, or `None` when the string is not a recognized form.
-///
-/// npm stamps full RFC 3339, but pnpr coarsens those timestamps to
-/// shrink the abbreviated packument it serves: seconds come off every
-/// entry, and entries older than a week lose the time-of-day entirely.
-/// pnpm's JavaScript consumers accept all three through `new Date(...)`;
-/// this is the matching tolerance for pacquet, whose
-/// [`DateTime::parse_from_rfc3339`] alone rejects the two shorter forms.
+use crate::ResolutionPolicyViolation;
+use jiff::Timestamp;
+use pnpm_lockfile::{
+    LockfileResolution,
+    PkgName,
+};
+use pnpm_version_policy::PackageVersionPolicy;
+
+pub const MINIMUM_RELEASE_AGE_VIOLATION_CODE: &str = "MINIMUM_RELEASE_AGE_VIOLATION";
+
+/// Resolver-time `minimumReleaseAge` check. Returns a violation entry
+/// when the picked version's publish timestamp falls past the policy
+/// cutoff and isn't excluded by name/version.
 #[must_use]
-pub fn parse_packument_timestamp(input: &str) -> Option<DateTime<Utc>> {
-    if let Ok(parsed) = DateTime::parse_from_rfc3339(input) {
-        return Some(parsed.with_timezone(&Utc));
+pub fn detect_min_release_age_violation(
+    name: &PkgName,
+    version: &str,
+    published_at: Option<&str>,
+    resolution: &LockfileResolution,
+    published_by: Option<Timestamp>,
+    published_by_exclude: Option<&PackageVersionPolicy>,
+) -> Option<ResolutionPolicyViolation> {
+    let cutoff = published_by?;
+    let timestamp = published_at?;
+    if published_by_exclude.is_some_and(|policy| policy.matches_version(&name.to_string(), version))
+    {
+        return None;
     }
-    if let Ok(naive) = NaiveDateTime::parse_from_str(input, "%Y-%m-%dT%H:%MZ") {
-        return Some(Utc.from_utc_datetime(&naive));
+    let parsed = parse_packument_timestamp(timestamp)?;
+    if parsed <= cutoff {
+        return None;
     }
-    if let Ok(date) = NaiveDate::parse_from_str(input, "%Y-%m-%d") {
-        return Some(Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0)?));
-    }
-    None
+    Some(ResolutionPolicyViolation {
+        name: name.clone(),
+        version: version.to_string(),
+        resolution: resolution.clone(),
+        code: MINIMUM_RELEASE_AGE_VIOLATION_CODE,
+        reason: format!(
+            "was published at {timestamp}, within the minimumReleaseAge cutoff ({cutoff})",
+            cutoff = pnpm_time::format_millis(cutoff),
+        ),
+    })
 }
 
 #[cfg(test)]

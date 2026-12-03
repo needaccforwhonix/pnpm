@@ -1,12 +1,22 @@
 use super::{
-    LoadWorkspaceYamlError, WorkspaceSettings, parse_settings, read_readable_settings,
+    LoadWorkspaceYamlError,
+    WorkspaceSettings,
+    parse_settings_file,
+    read_readable_settings,
     select_settings,
 };
 use crate::{
-    SettingsRead, api::EnvVar, known_settings::is_known_setting_key, naming_cases::is_camel_case,
+    SettingsRead,
+    api::EnvVar,
+    known_settings::is_known_setting_key,
+    naming_cases::is_camel_case,
 };
 use pnpm_workspace::{
-    Delegation, IncludeError, IncludeSource, SettingSlot, WorkspaceIncludes,
+    Delegation,
+    IncludeError,
+    IncludeSource,
+    SettingSlot,
+    WorkspaceIncludes,
     WorkspaceManifestDocument,
 };
 use std::path::Path;
@@ -52,7 +62,10 @@ fn check_setting_names(spec: &str, slots: &[SettingSlot]) -> Result<(), LoadWork
     let unknown = slots
         .iter()
         .find_map(|slot| match slot {
-            SettingSlot::Setting(name) if !is_camel_case(name) || !is_known_setting_key(name) => {
+            SettingSlot::Setting(name)
+                if !matches!(name.as_str(), "permissions.unused" | "overrides.unused")
+                    && (!is_camel_case(name) || !is_known_setting_key(name)) =>
+            {
                 Some(name)
             }
             _ => None,
@@ -104,11 +117,7 @@ impl WorkspaceSettings {
         text: &str,
         path: &Path,
     ) -> Result<Self, LoadWorkspaceYamlError> {
-        let mut settings = parse_settings::<Sys, Self>(text)
-            .map_err(|source| LoadWorkspaceYamlError::ParseYaml {
-                path: path.to_path_buf(),
-                source,
-            })?;
+        let mut settings = parse_settings_file::<Sys, Self>(text, path)?;
         settings.validate_registries()?;
         settings.reject_repo_controlled_trust_material(path)?;
         settings
@@ -122,6 +131,7 @@ impl WorkspaceSettings {
                 }
                 error => error,
             })?;
+        settings.flatten_package_maps();
         Ok(settings)
     }
 }

@@ -1,15 +1,43 @@
-use super::{DirectByImporter, PeerSuffixes, dedupe_peer_dependents, deduplicate_dep_paths};
+use super::{
+    DirectByImporter,
+    PeerSuffixes,
+    dedupe_peer_dependents,
+    deduplicate_dep_paths,
+};
 use crate::{
     PeerDependentsDedupe,
-    dependencies_graph::{DependenciesGraph, DependenciesGraphNode},
-    peer_dependents_dedupe::{OptionalPeerScope, UnboundOptionalPeers},
+    dependencies_graph::{
+        DependenciesGraph,
+        DependenciesGraphNode,
+    },
+    peer_dependents_dedupe::{
+        OptionalPeerScope,
+        UnboundOptionalPeers,
+    },
     resolve_peers::split_peer_suffix_segments,
 };
-use pnpm_deps_path::{DepPath, PeerId, create_peer_dep_graph_hash, index_of_dep_path_suffix};
-use pnpm_lockfile::{DirectoryResolution, LockfileResolution};
-use pnpm_resolving_resolver_base::{PkgResolutionId, ResolveResult};
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use std::{collections::BTreeMap, sync::Arc};
+use pnpm_deps_path::{
+    DepPath,
+    PeerId,
+    create_peer_dep_graph_hash,
+    index_of_dep_path_suffix,
+};
+use pnpm_lockfile::{
+    DirectoryResolution,
+    LockfileResolution,
+};
+use pnpm_resolving_resolver_base::{
+    PkgResolutionId,
+    ResolveResult,
+};
+use rustc_hash::{
+    FxHashMap as HashMap,
+    FxHashSet as HashSet,
+};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+};
 
 /// The peer ids the peer resolution records for every node that resolved
 /// peers, read back from the depPath's text.
@@ -22,7 +50,8 @@ fn recorded_peer_ids(graph: &DependenciesGraph) -> HashMap<DepPath, Vec<PeerId>>
             let segments = split_peer_suffix_segments(&dep_path.as_str()[peers_index..])?;
             let peer_ids = segments
                 .into_iter()
-                .map(|segment| PeerId::DepPath(DepPath::from(segment)))
+                .map(DepPath::from)
+                .map(PeerId::DepPath)
                 .collect();
             Some((dep_path.clone(), peer_ids))
         })
@@ -44,6 +73,7 @@ fn make_node(
     resolved_peers: &[&str],
 ) -> DependenciesGraphNode {
     DependenciesGraphNode {
+        recorded_peer_bindings: None,
         dep_path: dp(dep_path),
         resolved_package_id: pkg_id.to_string(),
         resolve_result: Arc::new(ResolveResult {
@@ -230,7 +260,7 @@ fn does_not_collapse_across_incompatible_peer_versions() {
 
 /// Every reference to a collapsed variant is rewritten, including a
 /// consumer's child edge whose own peer suffix names the collapsed
-/// variant — pnpm's `deduplicateAll` rewrites `node.children`
+/// variant, pnpm's `deduplicateAll` rewrites `node.children`
 /// unconditionally, and leaving one edge behind keeps the collapsed
 /// variant alive in the lockfile. The consumer is renamed after the
 /// variant its peer now resolves to (pnpm/pnpm#16356).
@@ -561,6 +591,27 @@ fn a_hashed_suffix_is_hashed_again_from_the_renamed_peers() {
         UnboundOptionalPeers::default(),
     );
 
+    let key: pnpm_lockfile::PackageKey = renamed_consumer.parse().unwrap();
+    let snapshots = [(
+        key.clone(),
+        pnpm_lockfile::SnapshotEntry {
+            recorded_peer_bindings: graph[&dp(&renamed_consumer)]
+                .recorded_peer_bindings
+                .clone(),
+            ..Default::default()
+        },
+    )]
+    .into();
+    let providers = pnpm_lockfile::BoundProviders::of_snapshot(
+        pnpm_lockfile::LockfileEntries { snapshots: Some(&snapshots), packages: None },
+        &key,
+    );
+    assert_eq!(
+        providers
+            .provider_keys(&larger.parse().unwrap())
+            .unwrap(),
+        &[larger.parse().unwrap()].into(),
+    );
     assert_ne!(consumer, renamed_consumer);
     assert_eq!(direct["project-consumer"]["consumer"], dp(&renamed_consumer));
     assert_eq!(graph[&dp(&renamed_consumer)].edges.children["foo"], dp(larger));
@@ -1020,7 +1071,7 @@ fn a_variant_absorbing_a_protected_one_keeps_its_protection_in_later_rounds() {
 
     let merged = super::deduplicate_all(
         &mut graph,
-        &[
+        vec![
             vec![dp(protected), dp(unprotected), dp(resolves_peer)],
             vec![dp("x@1.0.0"), dp("x@1.0.0(q@1.0.0)")],
         ],

@@ -1,10 +1,19 @@
 use crate::{
     hash_object,
-    object_hasher::{digest_base64, serialize_str},
+    object_hasher::{
+        digest_base64,
+        serialize_str,
+    },
 };
 use indexmap::IndexMap;
-use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use serde_json::{
+    Value,
+    json,
+};
+use std::collections::{
+    HashMap,
+    HashSet,
+};
 
 pub const DEPENDENCY_SIDE_EFFECTS_INPUT_KEY_PREFIX: &str = "dependency-side-effects:v1:";
 
@@ -12,7 +21,7 @@ pub const DEPENDENCY_SIDE_EFFECTS_INPUT_KEY_PREFIX: &str = "dependency-side-effe
 /// hash a snapshot.
 ///
 /// `full_pkg_id` is the fingerprint used as the `id` field in the
-/// recursive hash — `<pkgIdWithPatchHash>:<integrity>` for packages with
+/// recursive hash, `<pkgIdWithPatchHash>:<integrity>` for packages with
 /// an integrity (`registry` resolution), or
 /// `<pkgIdWithPatchHash>:<hashObject(resolution)>` for resolutions
 /// without one (e.g. git refs). A variations resolution uses the integrity of
@@ -39,7 +48,7 @@ pub type DepsStateCache<Key> = HashMap<Key, String>;
 
 /// Inputs to [`calc_dep_state`].
 pub struct CalcDepStateOptions<'a> {
-    /// Output of [`crate::engine_name()`] — the platform / arch /
+    /// Output of [`crate::engine_name()`], the platform / arch /
     /// node version prefix. Always part of the result.
     pub engine_name: &'a str,
     /// SHA-256 hex of the patch file for this package (when present).
@@ -49,6 +58,9 @@ pub struct CalcDepStateOptions<'a> {
     /// `;deps=<hash>`. Set to `hasSideEffects`
     /// (i.e. `!ignoreScripts && requiresBuild`).
     pub include_dep_graph_hash: bool,
+    /// Output of [`crate::calc_env_hash`] for the variables the project
+    /// lists in `sideEffectsCache.key.env`. Appended as `;env=<hash>`.
+    pub env_hash: Option<&'a str>,
 }
 
 /// The side-effects diff format [`calc_dep_state`] names in the cache key.
@@ -60,7 +72,7 @@ pub const SIDE_EFFECTS_FORMAT_KEY: &str = "format=2";
 /// Compute the side-effects cache key for a snapshot.
 ///
 /// Returns the cache key for the side-effects cache. Format:
-/// `<engine_name>;format=2[;deps=<hash>][;patch=<hash>]`.
+/// `<engine_name>;format=2[;deps=<hash>][;patch=<hash>][;env=<hash>]`.
 pub fn calc_dep_state<Key>(
     graph: &HashMap<Key, DepsGraphNode<Key>>,
     cache: &mut DepsStateCache<Key>,
@@ -80,7 +92,15 @@ where
         result.push_str(";patch=");
         result.push_str(patch);
     }
+    push_env_hash(&mut result, opts.env_hash);
     result
+}
+
+fn push_env_hash(key: &mut String, env_hash: Option<&str>) {
+    if let Some(env_hash) = env_hash {
+        key.push_str(";env=");
+        key.push_str(env_hash);
+    }
 }
 
 /// Compute the machine-independent lookup key for a remotely shareable
@@ -97,12 +117,14 @@ where
 ///
 /// The returned key starts with [`DEPENDENCY_SIDE_EFFECTS_INPUT_KEY_PREFIX`],
 /// followed by the recursive dependency-graph hash and, when supplied, the
-/// patch-file hash. The selected variation's source integrity is included in
-/// the graph hash through [`DepsGraphNode::full_pkg_id`].
+/// patch-file hash, then the `env_hash` of [`CalcDepStateOptions::env_hash`].
+/// The selected variation's source integrity is included in the graph hash
+/// through [`DepsGraphNode::full_pkg_id`].
 pub fn calc_dep_state_input_key<Key>(
     graph: &HashMap<Key, DepsGraphNode<Key>>,
     dep_path: &Key,
     patch_file_hash: Option<&str>,
+    env_hash: Option<&str>,
 ) -> String
 where
     Key: Clone + Eq + std::hash::Hash,
@@ -117,6 +139,7 @@ where
         result.push_str(";patch=");
         result.push_str(patch);
     }
+    push_env_hash(&mut result, env_hash);
     result
 }
 

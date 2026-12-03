@@ -1,10 +1,23 @@
-use super::{PatchApplyError, package_relative_operation, read_patch_text, tolerant};
+use super::{
+    PatchApplyError,
+    package_relative_operation,
+    parse_file_patches,
+    read_patch_text,
+    tolerant,
+};
 
-use diffy::patch_set::{FileOperation, FilePatch, ParseOptions, PatchSet};
+use diffy::patch_set::{
+    FileOperation,
+    FilePatch,
+    PatchKind,
+};
 use indexmap::IndexSet;
 use std::{
     fs,
-    path::{Component, Path},
+    path::{
+        Component,
+        Path,
+    },
 };
 
 /// How a package's manifest is spelled in [`PatchPreview::written_paths`] and
@@ -51,6 +64,7 @@ pub fn preview_patch(
     let mut state = PreviewState {
         patched_dir,
         patch_file_path,
+        patch_text: &text,
         preview: PatchPreview::default(),
         // Written paths are tracked as a set so a delete record costs one
         // lookup rather than a scan of everything written so far, and
@@ -66,12 +80,8 @@ pub fn preview_patch(
         // states.
         manifest_removed: false,
     };
-    for file_patch_result in PatchSet::parse(&text, ParseOptions::gitdiff()) {
-        let file_patch = file_patch_result.map_err(|source| PatchApplyError::InvalidPatch {
-            patch_file_path: patch_file_path.to_path_buf(),
-            message: source.to_string(),
-        })?;
-        state.record(&file_patch)?;
+    for file_patch in parse_file_patches(&text, patch_file_path) {
+        state.record(&file_patch?)?;
     }
     let PreviewState {
         mut preview,
@@ -88,6 +98,8 @@ pub fn preview_patch(
 struct PreviewState<'a> {
     patched_dir: &'a Path,
     patch_file_path: &'a Path,
+    /// The text the records were parsed from.
+    patch_text: &'a str,
     preview: PatchPreview,
     written_paths: IndexSet<String>,
     removed_paths: IndexSet<String>,
@@ -164,17 +176,23 @@ impl PreviewState<'_> {
     ) -> Result<(), PatchApplyError> {
         let target = self.patched_dir.join(MANIFEST_FILE_NAME);
         self.manifest_removed = false;
-        let text_patch = file_patch
-            .patch()
-            .as_text()
-            .ok_or_else(|| self.failed("binary patch is not supported".to_string()))?;
-        self.preview.manifest = Some(match tolerant::apply(&original, text_patch) {
-            Ok(updated) => updated,
-            Err(_) if tolerant::apply(&original, &text_patch.reverse()).is_ok() => original,
-            Err(message) => {
-                return Err(self.failed(format!("apply to {}: {message}", target.display())));
-            }
-        });
+        let updated = match file_patch.patch() {
+            PatchKind::Text(text_patch) => match tolerant::apply(&original, text_patch) {
+                Ok(updated) => updated,
+                Err(_) if tolerant::apply(&original, &text_patch.reverse()).is_ok() => original,
+                Err(message) => {
+                    return Err(self.failed(format!("apply to {}: {message}", target.display())));
+                }
+            },
+            PatchKind::Binary(binary_patch) => super::binary::preview_binary_manifest(
+                self.patch_text,
+                file_patch.operation(),
+                binary_patch,
+                original,
+            )
+            .map_err(|message| self.failed(format!("apply to {}: {message}", target.display())))?,
+        };
+        self.preview.manifest = Some(updated);
         Ok(())
     }
 
@@ -236,8 +254,8 @@ fn names_manifest(patched_dir: &Path, written: &str) -> bool {
 /// The path a patch header names, spelled the way [`apply_patch_to_dir`]
 /// resolves it: `.` segments dropped, separators normalized to `/`.
 ///
-/// `None` for a path that call would refuse — one that is absolute or
-/// climbs out of the package — so the preview never reports as written a
+/// `None` for a path that call would refuse (one that is absolute or
+/// climbs out of the package) so the preview never reports as written a
 /// path the apply will reject.
 ///
 /// [`apply_patch_to_dir`]: super::apply_patch_to_dir

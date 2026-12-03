@@ -1,23 +1,53 @@
-use crate::{RegistryError, redact_url_credentials};
+use crate::{
+    RegistryError,
+    redact_url_credentials,
+};
 use axum::{
     http::StatusCode,
-    response::{IntoResponse, Response},
+    response::{
+        IntoResponse,
+        Response,
+    },
 };
 
 /// The safe client message attached to an error response for protocol renderers.
 #[derive(Clone)]
 pub struct PublicErrorMessage(pub String);
 
+/// Stable code attached to a registry error response.
+#[derive(Clone)]
+pub struct PublicErrorCode(pub String);
+
+/// JSON body shared by registry-owned HTTP endpoints and streaming errors.
+#[must_use]
+pub fn error_body(message: &str, code: &str) -> serde_json::Value {
+    serde_json::json!({ "error": message, "reason": message, "code": code })
+}
+
+/// Render an error that has no registry error variant.
+#[must_use]
+pub fn json_error(status: StatusCode, message: &str, code: Option<&str>) -> Response {
+    let fallback = format!(
+        "ERR_PNPR_{}",
+        status
+            .canonical_reason()
+            .unwrap_or("unknown")
+            .replace(' ', "_")
+            .to_ascii_uppercase(),
+    );
+    (status, axum::Json(error_body(message, code.unwrap_or(&fallback)))).into_response()
+}
+
 impl RegistryError {
-    /// Whether a failed upstream fetch is a transient *availability* failure —
+    /// Whether a failed upstream fetch is a transient *availability* failure,
     /// a transport error, an open circuit breaker, or an upstream `5xx`. A `4xx`
-    /// is an authoritative response about *this* request — `401`/`403` (auth),
-    /// `429` (throttle), `400`/`410`, etc. — and is **not** transient: it must
+    /// is an authoritative response about *this* request (`401`/`403` (auth),
+    /// `429` (throttle), `400`/`410`, etc.) and is **not** transient: it must
     /// surface immediately rather than be masked (e.g. by serving a stale cache
     /// entry), which would let a revoked credential or a `410 Gone` keep being
     /// answered from old bytes.
     ///
-    /// A `404` never reaches here — it is modeled as a distinct not-found
+    /// A `404` never reaches here; it is modeled as a distinct not-found
     /// outcome, not an error.
     #[must_use]
     pub fn is_transient_upstream_error(&self) -> bool {
@@ -28,21 +58,30 @@ impl RegistryError {
             | RegistryError::UpstreamUnavailable { .. } => true,
             RegistryError::UpstreamStatus { status, .. } => *status >= 500,
             RegistryError::Shared(inner) => inner.is_transient_upstream_error(),
+            RegistryError::PasswordChangeCommitted { source, .. } => {
+                source.is_transient_upstream_error()
+            }
             _ => false,
         }
+    }
+
+    #[must_use]
+    pub fn code(&self) -> String {
+        format!("ERR_PNPR_{}", self.log_kind().to_ascii_uppercase())
     }
 
     fn retry_after(&self) -> Option<std::time::Duration> {
         match self {
             RegistryError::UpstreamUnavailable { retry_after, .. } => Some(*retry_after),
             RegistryError::Shared(inner) => inner.retry_after(),
+            RegistryError::PasswordChangeCommitted { source, .. } => source.retry_after(),
             _ => None,
         }
     }
 
     #[must_use]
     pub fn log_kind(&self) -> &'static str {
-        if let Some(kind) = self.package_log_kind() {
+        if let Some(kind) = self.package_log_kind().or_else(|| self.admin_log_kind()) {
             return kind;
         }
         match self {
@@ -60,12 +99,9 @@ impl RegistryError {
             RegistryError::NotFound => "not_found",
             RegistryError::Unauthenticated { .. } => "unauthenticated",
             RegistryError::Forbidden { .. } => "forbidden",
-            RegistryError::TeamsConfigManaged { .. } => "teams_config_managed",
-            RegistryError::RulesConfigManaged => "rules_config_managed",
-            RegistryError::PreconditionFailed { .. } => "precondition_failed",
-            RegistryError::AdminConflict { .. } => "admin_conflict",
             RegistryError::InvalidAttachment { .. } => "invalid_attachment",
             RegistryError::BadRequest { .. } => "bad_request",
+            RegistryError::PublishRejected { .. } => "publish_rejected",
             RegistryError::VersionAlreadyPublished { .. } => "version_already_published",
             RegistryError::ArtifactAlreadyPublished { .. } => "artifact_already_published",
             RegistryError::ArchiveReclaimed { .. } => "archive_reclaimed",
@@ -77,7 +113,17 @@ impl RegistryError {
             RegistryError::TooManyRequests { .. } => "too_many_requests",
             RegistryError::RequestTimeout { .. } => "request_timeout",
             RegistryError::Shared(inner) => inner.log_kind(),
+            RegistryError::PasswordChangeCommitted { source, .. } => source.log_kind(),
             _ => self.storage_log_kind(),
+        }
+    }
+
+    fn admin_log_kind(&self) -> Option<&'static str> {
+        match self {
+            RegistryError::RegistriesUnavailable => Some("registries_unavailable"),
+            RegistryError::PreconditionFailed { .. } => Some("precondition_failed"),
+            RegistryError::AdminConflict { .. } => Some("admin_conflict"),
+            _ => None,
         }
     }
 
@@ -99,8 +145,8 @@ impl RegistryError {
             RegistryError::DocumentWriteConflict { .. } => "document_write_conflict",
             RegistryError::DocumentFormatTooNew { .. } => "document_format_too_new",
             RegistryError::StorageUnavailable { .. } => "storage_unavailable",
+            RegistryError::CorruptArchive { .. } => "corrupt_archive",
             RegistryError::Internal { .. } => "internal",
-            RegistryError::InvalidUsersFile { .. } => "invalid_users_file",
             RegistryError::Bcrypt(_) => "bcrypt",
             RegistryError::Sqlite(_) => "sqlite",
             #[cfg(feature = "backend-libsql")]
@@ -123,9 +169,11 @@ impl RegistryError {
 
     fn storage_status_code(&self) -> StatusCode {
         match self {
-            RegistryError::StorageUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
-            RegistryError::Internal { .. }
-            | RegistryError::InvalidUsersFile { .. }
+            RegistryError::StorageUnavailable { .. } | RegistryError::CorruptArchive { .. } => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            RegistryError::InvalidConfig { .. }
+            | RegistryError::Internal { .. }
             | RegistryError::Bcrypt(_)
             | RegistryError::Sqlite(_)
             | RegistryError::JoinError(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -159,6 +207,9 @@ impl RegistryError {
         if let RegistryError::Shared(inner) = self {
             return inner.public_message();
         }
+        if let RegistryError::PasswordChangeCommitted { source, .. } = self {
+            return source.public_message();
+        }
         if let RegistryError::UpstreamUnavailable { .. } = self {
             return self.to_string();
         }
@@ -175,16 +226,16 @@ impl RegistryError {
     /// Map the error to the HTTP status the proxy should return to the
     /// client. Follows the standard gateway semantics:
     ///
-    /// * `502 Bad Gateway` — upstream returned a response the proxy cannot
+    /// * `502 Bad Gateway`, upstream returned a response the proxy cannot
     ///   use (5xx, malformed JSON, generic transport failure).
-    /// * `503 Service Unavailable` — couldn't reach upstream at all
+    /// * `503 Service Unavailable`, couldn't reach upstream at all
     ///   (DNS, connection refused, network unreachable). Distinct from
     ///   502 so pnpm clients see "service down" rather than "upstream
-    ///   misbehaved" — both trigger the client's retry loop, but the
+    ///   misbehaved"; both trigger the client's retry loop, but the
     ///   distinction matters for monitoring and for any future circuit
     ///   breaker.
-    /// * `504 Gateway Timeout` — upstream took too long to respond.
-    /// * `400 Bad Request` — client-supplied package or tarball name
+    /// * `504 Gateway Timeout`, upstream took too long to respond.
+    /// * `400 Bad Request`, client-supplied package or tarball name
     ///   wasn't usable. Not retryable.
     #[must_use]
     pub fn status_code(&self) -> StatusCode {
@@ -198,7 +249,9 @@ impl RegistryError {
             RegistryError::UpstreamStatus { .. }
             | RegistryError::UpstreamResponse { .. }
             | RegistryError::TarballIntegrity { .. } => StatusCode::BAD_GATEWAY,
-            RegistryError::UpstreamUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            RegistryError::UpstreamUnavailable { .. } | RegistryError::RegistriesUnavailable => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             RegistryError::VersionAlreadyPublished { .. }
             | RegistryError::ArtifactAlreadyPublished { .. }
             | RegistryError::ArchiveReclaimed { .. }
@@ -209,6 +262,7 @@ impl RegistryError {
             RegistryError::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
             RegistryError::RequestTimeout { .. } => StatusCode::GATEWAY_TIMEOUT,
             RegistryError::Shared(inner) => inner.status_code(),
+            RegistryError::PasswordChangeCommitted { source, .. } => source.status_code(),
             _ => self.storage_status_code(),
         }
     }
@@ -218,7 +272,6 @@ impl RegistryError {
             RegistryError::InvalidPackageName { .. }
             | RegistryError::InvalidEcosystemPackageName { .. }
             | RegistryError::InvalidTarballName { .. }
-            | RegistryError::InvalidConfig { .. }
             | RegistryError::InvalidAttachment { .. }
             | RegistryError::EmptyMaintainers { .. }
             | RegistryError::ManifestMismatch { .. }
@@ -227,8 +280,7 @@ impl RegistryError {
             RegistryError::PreconditionFailed { .. } => Some(StatusCode::PRECONDITION_FAILED),
             RegistryError::Unauthenticated { .. } => Some(StatusCode::UNAUTHORIZED),
             RegistryError::Forbidden { .. }
-            | RegistryError::TeamsConfigManaged { .. }
-            | RegistryError::RulesConfigManaged
+            | RegistryError::PublishRejected { .. }
             | RegistryError::OsvVulnerability { .. }
             | RegistryError::RegistrationDisabled
             | RegistryError::TooManyUsers { .. }
@@ -244,7 +296,7 @@ impl RegistryError {
 }
 
 /// Only server faults need [`Self::log_message`]'s redaction: every variant
-/// that can embed a request URL — and so a credential — is one. The 401 / 403 /
+/// that can embed a request URL (and so a credential) is one. The 401 / 403 /
 /// 404 tier drops to `debug` so a probing or unauthorized client cannot flood
 /// the log with warnings.
 impl IntoResponse for RegistryError {
@@ -263,7 +315,11 @@ impl IntoResponse for RegistryError {
             tracing::warn!(err = %self, %error_kind, %status, "request failed");
         }
         let message = self.public_message();
-        let mut response = (status, message.clone()).into_response();
+        let code = self.code();
+        let mut response = json_error(status, &message, Some(&code));
+        response
+            .extensions_mut()
+            .insert(PublicErrorCode(code));
         response
             .extensions_mut()
             .insert(PublicErrorMessage(message));

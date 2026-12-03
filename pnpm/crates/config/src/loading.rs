@@ -1,8 +1,23 @@
 use super::{
-    AuthSources, Config, EnvVar, EnvVarOs, ExplicitPaths, GetCurrentDir, GetHomeDir, LinkProbe,
-    LoadWorkspaceYamlError, NpmrcAuth, Path, TrustedSettings, WorkspaceSettings,
-    build_package_manager_bootstrap, collect_explicit_trusted_settings, default_config_dir,
-    default_state_dir, ensure_windows_dir_envs, resolve_configured_state_dir,
+    AuthSources,
+    Config,
+    EnvVar,
+    EnvVarOs,
+    ExplicitPaths,
+    GetCurrentDir,
+    GetHomeDir,
+    LinkProbe,
+    LoadWorkspaceYamlError,
+    NpmrcAuth,
+    Path,
+    TrustedSettings,
+    WorkspaceSettings,
+    build_package_manager_bootstrap,
+    collect_explicit_trusted_settings,
+    default_config_dir,
+    default_state_dir,
+    ensure_windows_dir_envs,
+    resolve_configured_state_dir,
 };
 
 /// A failed [`Config::current_keeping_warnings`].
@@ -22,8 +37,8 @@ impl Config {
     /// [`CliLayer::setting_values`](crate::CliLayer::setting_values), then
     /// the [`CliLayer`](crate::CliLayer) registry routes.
     ///
-    /// Other `.npmrc` entries — project-structural settings like
-    /// `storeDir`, `lockfile` and `hoist-pattern` — are silently
+    /// Other `.npmrc` entries (project-structural settings like
+    /// `storeDir`, `lockfile` and `hoist-pattern`) are silently
     /// ignored here. Those must come from `pnpm-workspace.yaml` or CLI
     /// flags, matching pnpm 11.
     ///
@@ -50,7 +65,7 @@ impl Config {
     }
 
     /// Like [`Config::current`], but the project `pnpm-workspace.yaml` does
-    /// not contribute the `minimumReleaseAge` / `trustPolicy` policies — see
+    /// not contribute the `minimumReleaseAge` / `trustPolicy` policies; see
     /// [`WorkspaceSettings::clear_self_update_policy`].
     pub fn current_for_self_update<Sys>(
         self,
@@ -118,6 +133,13 @@ impl Config {
         }
     }
 
+    // Global commands must not take settings from a caller project's
+    // workspace, including one named by `PNPM_CONFIG_WORKSPACE_DIR`: a
+    // project could otherwise redirect the user's registry and build policy.
+    pub(super) fn limits_workspace_to_pnpm_home(&self) -> bool {
+        self.cli.command_target == crate::CommandTarget::GlobalPackages
+    }
+
     /// The workspace root the directory tree places, without reading its
     /// `pnpm-workspace.yaml`, for one this pnpm cannot read at all.
     pub(super) fn locate_workspace<Sys: EnvVarOs>(
@@ -127,9 +149,17 @@ impl Config {
         if self.ignore_workspace {
             return None;
         }
+        if self.limits_workspace_to_pnpm_home() {
+            return start_dir
+                .join(crate::workspace_yaml::WORKSPACE_MANIFEST_FILENAME)
+                .is_file()
+                .then(|| (start_dir.to_path_buf(), None));
+        }
         pnpm_workspace::WORKSPACE_DIR_ENV_VARS
             .iter()
-            .find_map(|name| Sys::var_os(name).filter(|value| !value.is_empty()))
+            .copied()
+            .map(Sys::var_os)
+            .find_map(|variable| variable.filter(|value| !value.is_empty()))
             .map(std::path::PathBuf::from)
             .or_else(|| {
                 crate::workspace_yaml::find_workspace_manifest(start_dir)
@@ -214,7 +244,7 @@ impl Config {
 
         // Apply `_auth` routes after workspace yaml (so they win over
         // repo-controlled registries) but before `PNPM_CONFIG_*` (so an
-        // explicit `pnpm_config_registry` / `--registry` still wins) —
+        // explicit `pnpm_config_registry` / `--registry` still wins),
         // pnpm's "CLI > _auth > yaml" precedence.
         npmrc_auth.apply_json_env_registries(self, &declared_registries);
 
@@ -231,6 +261,7 @@ impl Config {
 
     /// Anchor module defaults to the requested directory, which may differ from the process cwd.
     pub(super) fn anchor_default_module_dirs(&mut self, start_dir: &std::path::Path) {
+        self.dir = start_dir.to_path_buf();
         self.modules_dir = start_dir.join("node_modules");
         self.install_state_dir = self.modules_dir.join(".pnpm");
     }
@@ -261,8 +292,8 @@ impl Config {
         declared_registries: &mut crate::npmrc_auth::DeclaredRegistries,
     ) {
         npmrc_auth.apply_registry_and_warn(self, declared_registries);
-        // Proxy cascade fires unconditionally — even when no `.npmrc`
-        // is found — because the env-var fallback is a normalization step
+        // Proxy cascade fires unconditionally (even when no `.npmrc`
+        // is found) because the env-var fallback is a normalization step
         // on the resolved config, not a function of `.npmrc` presence.
         npmrc_auth.proxy.apply_proxy_cascade::<Sys>(self);
         // pnpm does not honor Node's TLS env vars (`NODE_EXTRA_CA_CERTS`,
@@ -288,7 +319,11 @@ impl Config {
             .transpose()?
             .flatten();
         if let Some(global_settings) = global_settings.as_mut() {
-            global_settings.substitute_env_trusted::<Sys>();
+            if self.settings_read.skips_unreadable() {
+                global_settings.substitute_env_trusted_readable::<Sys>();
+            } else {
+                global_settings.substitute_env_trusted::<Sys>()?;
+            }
         }
 
         Ok(global_settings)
@@ -298,7 +333,7 @@ impl Config {
     /// env vars override yaml.
     ///
     /// `workspace_dir` save/restore is the same trick used for the
-    /// global config above — `apply_to` would otherwise clobber
+    /// global config above, `apply_to` would otherwise clobber
     /// `workspace_dir` with `start_dir`, hiding the workspace yaml's
     /// location (or, if there was no yaml, setting it to a value
     /// that doesn't actually correspond to a discovered workspace).
@@ -313,7 +348,7 @@ impl Config {
         let mut env_settings = TrustedSettings::from_pnpm_config_env::<Sys>();
         explicit.note(&env_settings.settings);
         self.boot_overrides.overlay(&env_settings.settings);
-        env_settings.substitute_env_trusted::<Sys>();
+        env_settings.substitute_env_trusted_lossy::<Sys>();
         // `PNPM_CONFIG_REGISTRY` comes from the environment, not the
         // repository, so it overrides the bootstrap default registry too.
         let env_registry_override = env_settings.settings.registry.clone();
@@ -324,6 +359,7 @@ impl Config {
         env_settings.settings.apply_tls_to(&mut bootstrap.tls);
         let saved_workspace_dir = self.workspace_dir.clone();
         env_settings.expand_home_prefixes::<Sys>();
+        env_settings.keep_omitted_side_effects_cache_gates();
         env_settings.apply_to(self, start_dir);
         self.workspace_dir = saved_workspace_dir;
         self.apply_remote_side_effects_cache_env::<Sys>();

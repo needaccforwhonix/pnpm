@@ -1,13 +1,28 @@
 use super::{
-    Config, Context, EnvLockfile, PackageManifest, Path, Value, infer_range_spec_style, version_lt,
+    Config,
+    Context,
+    EnvLockfile,
+    PackageManifest,
+    Path,
+    Value,
+    infer_range_spec_style,
+    version_lt,
 };
 use crate::{
     cli_args::{
         package_manager::{
-            PinRoots, WantedPackageManager, version_satisfies, wanted_package_manager,
+            PinRoots,
+            WantedPackageManager,
+            version_satisfies,
+            wanted_package_manager,
         },
         pre_command::{
-            Invocation, PinDecision, PinInput, SwitchProcessState, decide, read_pin_lockfile,
+            Invocation,
+            PinDecision,
+            PinInput,
+            SwitchProcessState,
+            decide,
+            read_pin_lockfile,
         },
     },
     config_deps,
@@ -255,11 +270,11 @@ fn write_dev_engines_pin(
     Ok(pin_specifier)
 }
 
-/// Rewrite the manifest's `engines.pnpm` range the way
-/// [`update_version_constraint`] rewrites the `devEngines` pin, keeping a
-/// range such as `*` or `12.2` that accepts the target as is, and report
-/// whether that changed the manifest.
-fn write_engines_pnpm(manifest: &mut Value, target_version: &str) -> bool {
+/// Rewrite the manifest's `engines.pnpm` with [`update_version_constraint`] and
+/// report whether that changed the manifest. A range that already accepts
+/// `target_version`, such as `*` or `^12.2`, stays as is unless it names a full
+/// version, bare or after `^`, `~`, or `=`.
+pub(crate) fn write_engines_pnpm(manifest: &mut Value, target_version: &str) -> bool {
     let Some(engines) = manifest.get_mut("engines") else {
         return false;
     };
@@ -304,9 +319,9 @@ fn dev_engines_pnpm_entry_mut(manifest: &mut Value) -> Option<&mut Value> {
 /// The specifier to record in `packageManagerDependencies` after
 /// `self-update` rewrites the `devEngines.packageManager` pin. It must equal
 /// the constraint a later install reads back from the manifest (see
-/// [`super::super::package_manager::package_manager_to_sync_for_version`]) — the updated
+/// [`super::super::package_manager::package_manager_to_sync_for_version`]) (the updated
 /// devEngines constraint, never the CLI dist-tag or range passed to
-/// `self-update` — so a subsequent `--frozen-lockfile` install does not
+/// `self-update`) so a subsequent `--frozen-lockfile` install does not
 /// reject the lockfile as outdated. A legacy `packageManager` pin is always
 /// exact, so it takes the resolved version directly.
 pub(super) fn package_manager_pin_specifier(
@@ -327,7 +342,7 @@ pub(super) fn package_manager_pin_specifier(
 /// Complex ranges that still satisfy the new version are left as-is (the
 /// lockfile pins the exact version); otherwise the new version is written
 /// as a caret range.
-pub(super) fn update_version_constraint(current: Option<&str>, new_version: &str) -> String {
+pub(crate) fn update_version_constraint(current: Option<&str>, new_version: &str) -> String {
     let Some(current) = current else {
         return new_version.to_string();
     };

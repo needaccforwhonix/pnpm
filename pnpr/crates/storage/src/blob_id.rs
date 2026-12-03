@@ -4,13 +4,24 @@
 //! A namespace stores bytes once, by the digest of its ecosystem: npm's
 //! `sha512` integrity, and the `sha256` that images, crates, and Python
 //! distributions are checked by. The bytes of one identity are stored under
-//! `<identity>.<incarnation>`, where the metadata database counts
-//! incarnations up and never reuses one (see [`crate::metadata::BlobRow`]).
+//! `<identity>.<incarnation>`, where the database counts
+//! incarnations up and never reuses one (see [`crate::database::BlobRow`]).
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use base64::{
+    Engine as _,
+    engine::general_purpose::STANDARD as BASE64,
+};
 use pnpr_package_name::Ecosystem;
-use ssri::{Algorithm, Integrity, IntegrityOpts};
-use std::{fmt, io::Read, path::Path};
+use ssri::{
+    Algorithm,
+    Integrity,
+    IntegrityOpts,
+};
+use std::{
+    fmt,
+    io::Read,
+    path::Path,
+};
 
 /// The digest algorithms an identity is spelled with, and their hex length.
 const ALGORITHMS: [(&str, usize); 2] = [("sha256", 64), ("sha512", 128)];
@@ -46,7 +57,11 @@ impl BlobId {
     /// The identity `ecosystem` gives the file at `path`, read in chunks.
     /// Blocking.
     pub fn of_file(ecosystem: Ecosystem, path: &Path) -> std::io::Result<Self> {
-        let mut file = std::fs::File::open(path)?;
+        Self::of_reader(ecosystem, std::fs::File::open(path)?)
+    }
+
+    /// The identity `ecosystem` gives bytes read in bounded chunks. Blocking.
+    pub(crate) fn of_reader(ecosystem: Ecosystem, mut file: impl Read) -> std::io::Result<Self> {
         let mut hasher = IntegrityOpts::new().algorithm(algorithm_of(ecosystem));
         let mut buffer = vec![0; 64 * 1024];
         loop {

@@ -1,15 +1,30 @@
 //! Error types for tarball download, verification, and extraction.
 
-use derive_more::{Display, Error, From};
+use derive_more::{
+    Display,
+    Error,
+    From,
+};
 use miette::Diagnostic;
-use pnpm_network::{redact_url_for_display, walk_reqwest_chain};
-use pnpm_store_dir::{StoreIndexError, WriteCasFileError};
-use std::{error::Error as StdError, io, path::PathBuf, sync::Arc};
+use pnpm_network::{
+    redact_url_for_display,
+    walk_reqwest_chain,
+};
+use pnpm_store_dir::{
+    StoreIndexError,
+    WriteCasFileError,
+};
+use std::{
+    error::Error as StdError,
+    io,
+    path::PathBuf,
+    sync::Arc,
+};
 use zune_inflate::errors::InflateDecodeErrors;
 
 /// Every URL below is rendered through [`redact_url_for_display`]: a
-/// tarball URL can carry inline `user:pass@` credentials — typed on the
-/// command line for `pnpm add <url>`, or declared in a manifest — and an
+/// tarball URL can carry inline `user:pass@` credentials (typed on the
+/// command line for `pnpm add <url>`, or declared in a manifest) and an
 /// error message ends up in terminal scrollback and CI logs. Network
 /// errors also remove the request URL from the reqwest source chain.
 #[derive(Debug, Display, Error, Diagnostic)]
@@ -25,7 +40,8 @@ pub struct NetworkError {
 }
 
 impl NetworkError {
-    pub(crate) fn new(url: &str, error: reqwest::Error) -> Self {
+    #[must_use]
+    pub fn new(url: &str, error: reqwest::Error) -> Self {
         Self { url: redact_url_for_display(url), error: error.without_url() }
     }
 }
@@ -173,7 +189,17 @@ pub enum TarballError {
         source: zip::result::ZipError,
     },
 
-    /// Per-entry I/O failure during zip extraction — `try_reserve`
+    /// A compressed single-program download that does not decode.
+    #[from(ignore)]
+    #[display("Failed to decompress {}: {source}", redact_url_for_display(url))]
+    #[diagnostic(code(ERR_PNPM_TARBALL_DECOMPRESS))]
+    DecompressDownload {
+        url: String,
+        #[error(source)]
+        source: std::io::Error,
+    },
+
+    /// Per-entry I/O failure during zip extraction, `try_reserve`
     /// for the entry's payload, the body read, or any other
     /// [`std::io::Error`] surfaced from the zip iterator.
     /// Kept separate from [`TarballError::ReadTarballEntries`] so

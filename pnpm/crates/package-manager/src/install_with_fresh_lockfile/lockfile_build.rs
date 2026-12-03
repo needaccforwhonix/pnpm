@@ -1,9 +1,16 @@
 use super::{
-    FreshInputs, errors::InstallWithFreshLockfileError, on_disk::await_lockfile_gate,
-    plan::LockfileViews, resolution::Resolved, setup::pnpmfile_checksum, verify_repair_if_filtered,
+    FreshInputs,
+    errors::InstallWithFreshLockfileError,
+    on_disk::await_lockfile_gate,
+    plan::LockfileViews,
+    resolution::Resolved,
+    setup::pnpmfile_checksum,
+    verify_repair_if_filtered,
 };
 use crate::{
-    DependenciesGraphToLockfileError, GraphToLockfileOptions, ImporterLockfileInput,
+    DependenciesGraphToLockfileError,
+    GraphToLockfileOptions,
+    ImporterLockfileInput,
     dependencies_graph_to_lockfile,
 };
 use indexmap::IndexMap;
@@ -14,7 +21,11 @@ use pnpm_package_manifest::PackageManifest;
 use pnpm_reporter::Reporter;
 use pnpm_resolving_deps_resolver::ManifestHook;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{
+        BTreeMap,
+        HashMap,
+        HashSet,
+    },
     path::Path,
     sync::Arc,
 };
@@ -30,7 +41,7 @@ use std::{
 /// alotta-files fixture, and it is what gets saved anyway.
 pub(super) async fn build_lockfile_phase<'a, Reporter: self::Reporter + 'static>(
     install: FreshInputs<'a>,
-    lockfile_verification_gate: &mut Option<crate::LockfileVerificationGate>,
+    lockfile_handles: &mut super::WantedLockfileHandles,
     resolved_time: BTreeMap<String, String>,
     resolved: &Resolved<'a, Reporter>,
     views: LockfileViews<'_, 'a>,
@@ -43,7 +54,7 @@ pub(super) async fn build_lockfile_phase<'a, Reporter: self::Reporter + 'static>
             .await
             .map_err(InstallWithFreshLockfileError::PnpmfileHook)?;
     if install.execution.lockfile_only() {
-        await_lockfile_gate(lockfile_verification_gate).await?;
+        await_lockfile_gate(&mut lockfile_handles.verification_gate).await?;
     }
     let phase_start = std::time::Instant::now();
     let built_lockfile = build_resolved_lockfile(
@@ -55,12 +66,13 @@ pub(super) async fn build_lockfile_phase<'a, Reporter: self::Reporter + 'static>
         untracked_pnpmfile_read_package_hook,
     )?;
     if verify_filtered_repair {
-        await_lockfile_gate(lockfile_verification_gate).await?;
+        await_lockfile_gate(&mut lockfile_handles.verification_gate).await?;
     }
     verify_repair_if_filtered::<Reporter>(
-        verify_filtered_repair,
+        verify_filtered_repair.then_some((&install, views.catalogs)),
         &built_lockfile,
-        install.resolution_verifiers,
+        lockfile_handles.exotic_subdeps.clone(),
+        resolved.hooks.after_all_resolved_hook.as_deref(),
     )
     .await?;
     tracing::info!(
@@ -104,6 +116,7 @@ pub(super) fn build_resolved_lockfile<Reporter>(
             },
         },
         splice: FilteredSplice {
+            overrides: resolved.overrides.versions_overrider.as_deref(),
             merge_wanted_lockfile: install.lockfiles.merge_wanted,
             real_importer_ids: install.projects.real_ids,
             selected_importer_ids: spliced_selection(&install),
@@ -116,13 +129,18 @@ pub(super) fn build_resolved_lockfile<Reporter>(
     })
 }
 /// The importers whose fresh entries replace their previous ones in a
-/// filtered install. With `autoDedupe`, every importer takes its fresh entry:
+/// filtered install. With `autoDedupe`, every on-disk importer takes its fresh entry:
 /// deduplication can move a project the filter left out, and its previous
 /// entry would keep the version the resolution dropped.
 fn spliced_selection<'a>(
     install: &FreshInputs<'a>,
 ) -> Option<&'a std::collections::HashSet<String>> {
-    install.projects.selected_ids.filter(|_| !install.drivers.config.auto_dedupe)
+    if !install.drivers.config.auto_dedupe {
+        return install.projects.selected_ids;
+    }
+    let on_disk = install.projects.real_ids?;
+    let previous = install.lockfiles.merge_wanted?;
+    pnpm_deps_restorer::missing_project_importers(previous, on_disk).next().map(|_| on_disk)
 }
 fn resolves_peer_dependencies(install: &FreshInputs<'_>) -> bool {
     install.resolved_groups().contains(&pnpm_package_manifest::DependencyGroup::Peer)
@@ -242,6 +260,7 @@ impl FreshLockfileManifestSettings<'_> {
 /// The previous run's lockfile, spliced back over the importers a
 /// filtered install did not resolve.
 pub(super) struct FilteredSplice<'a> {
+    overrides: Option<&'a crate::VersionsOverrider>,
     /// Intact prior lockfile used when splicing back unselected importers.
     merge_wanted_lockfile: Option<&'a Lockfile>,
     /// Every importer the workspace declares, and the subset this run
@@ -261,6 +280,7 @@ impl FilteredSplice<'_> {
                     real_importer_ids,
                     selected_importer_ids,
                     self.lockfile_dir,
+                    crate::OverriddenDependencyMatcher::missing_project_deletions(self.overrides),
                 )
                 .map_err(InstallWithFreshLockfileError::MergeFilteredWantedLockfile)
             }
@@ -364,13 +384,14 @@ pub(super) fn build_fresh_lockfile(
         .into_iter()
         .collect();
     let config = inputs.config;
-    dependencies_graph_to_lockfile(GraphToLockfileOptions {
+    let mut lockfile = dependencies_graph_to_lockfile(GraphToLockfileOptions {
         importers,
         graph: inputs.resolution.graph,
         catalogs: inputs.catalogs,
         time: merge_recorded_time(inputs.prior.lockfile, inputs.resolution.time),
         settings: crate::fast_update_settings::lockfile_settings_from_config(config),
         metadata_sources: crate::PackageMetadataSources {
+            lockfile_format: config.lockfile_format,
             registry_options_by_url: &config.registry_options_by_url,
             registries: &registries,
             registries_by_prefix: &registries_by_prefix,
@@ -384,7 +405,9 @@ pub(super) fn build_fresh_lockfile(
             inputs.resolution.overrides,
             inputs.resolution.include_peer_dependencies,
         ),
-    })
+    })?;
+    lockfile.lockfile_version = config.lockfile_format.version();
+    Ok(lockfile)
 }
 /// The `time:` section the rewritten lockfile carries: what the prior
 /// lockfile recorded, with this run's freshly resolved publish dates

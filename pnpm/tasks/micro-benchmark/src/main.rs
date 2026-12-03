@@ -1,25 +1,47 @@
 #![expect(clippy::print_stdout, reason = "developer tool, not part of the pnpm binary")]
 
+mod lockfile_verification;
 mod trust_history;
 mod version_pick;
 mod workspace_resolution;
 mod workspace_sort;
 
-use std::{fs, hint::black_box, path::Path, time::Duration};
+use std::{
+    fs,
+    hint::black_box,
+    path::Path,
+    time::Duration,
+};
 
 use clap::Parser;
-use criterion::{Criterion, Throughput};
-use flate2::{Compression, write::GzEncoder};
+use criterion::{
+    Criterion,
+    Throughput,
+};
+use flate2::{
+    Compression,
+    write::GzEncoder,
+};
 use futures_util::future;
 use mockito::ServerGuard;
 use pipe_trait::Pipe;
-use pnpm_network::{AuthHeaders, ThrottledClient};
+use pnpm_network::{
+    AuthHeaders,
+    ThrottledClient,
+};
 use pnpm_registry::Package;
 use pnpm_store_dir::StoreDir;
-use pnpm_tarball::{ArchiveStoreProjection, IngestTarballToStore, RetryOpts};
+use pnpm_tarball::{
+    ArchiveStoreProjection,
+    IngestTarballToStore,
+    RetryOpts,
+};
 use project_root::get_project_root;
 use ssri::Integrity;
-use tar::{Builder, Header};
+use tar::{
+    Builder,
+    Header,
+};
 use tempfile::tempdir;
 
 const BATCH_TARBALL_COUNT: usize = 256;
@@ -180,7 +202,7 @@ async fn ingest_benchmark_package(
             tar_limits: pnpm_tarball::TarLimits::default(),
         },
         store: pnpm_tarball::ArchiveStoreContext {
-            dir: store_dir,
+            dir: std::borrow::Cow::Borrowed(store_dir),
             index: None,
             index_writer: None,
             verify_integrity: true,
@@ -240,7 +262,7 @@ fn benchmark_file(package_index: usize, file_index: usize) -> Vec<u8> {
 }
 
 /// Isolate pacquet's resolve-time metadata parse: deserialize a registry
-/// packument into [`Package`], then pick and hydrate a version — the CPU
+/// packument into [`Package`], then pick and hydrate a version, the CPU
 /// `Package::fetch_from_registry` pays on the resolve hot path, minus the
 /// network. `PackageVersions` captures each version as a raw fragment and
 /// hydrates lazily, so this also guards that optimization: a regression that
@@ -316,6 +338,7 @@ pub fn main() -> Result<(), String> {
     bench_concurrent_tarballs(&mut criterion, &mut server);
     bench_packument(&mut criterion, &packument);
     bench_lockfile(&mut criterion, &lockfile_dir);
+    lockfile_verification::bench_local_containment(&mut criterion);
     version_pick::bench_version_pick(&mut criterion);
     workspace_resolution::bench_workspace_resolution(&mut criterion);
     workspace_sort::bench_workspace_sort(&mut criterion);

@@ -1,12 +1,26 @@
 use crate::{
-    Error, Result, StatusCode, Url,
+    Error,
+    Result,
+    StatusCode,
+    Url,
     error::Kind,
-    header::{CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue},
+    header::{
+        CONTENT_LENGTH,
+        HeaderMap,
+        HeaderName,
+        HeaderValue,
+    },
 };
 use bytes::Bytes;
-use futures_util::{Stream, stream};
+use futures_util::{
+    Stream,
+    stream,
+};
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::{
+    Value,
+    json,
+};
 use std::pin::Pin;
 
 #[derive(Debug)]
@@ -32,7 +46,7 @@ impl Response {
             headers.append(
                 HeaderName::try_from(name)
                     .map_err(|error| Error::new(Kind::Decode, error.to_string()))?,
-                HeaderValue::try_from(value)
+                HeaderValue::from_bytes(&header_value_bytes(&value)?)
                     .map_err(|error| Error::new(Kind::Decode, error.to_string()))?,
             );
         }
@@ -76,19 +90,24 @@ impl Response {
         Ok(self)
     }
     pub async fn chunk(&mut self) -> Result<Option<Bytes>> {
-        let value =
-            pnpm_wasm_host::request(&json!({"operation":"stream.read", "handle":self.handle}))
-                .map_err(Error::body)?
-                .await
-                .map_err(Error::body)?;
+        let (value, bytes) = pnpm_wasm_host::request_binary(
+            &json!({"operation":"stream.read", "handle":self.handle}),
+        )
+        .map_err(Error::body)?
+        .await
+        .map_err(Error::body)?;
         #[derive(serde::Deserialize)]
         struct Chunk {
             done: bool,
-            bytes: Vec<u8>,
         }
         let chunk: Chunk = serde_json::from_value(value)
             .map_err(|error| Error::new(Kind::Decode, error.to_string()))?;
-        Ok((!chunk.done).then(|| Bytes::from(chunk.bytes)))
+        if chunk.done {
+            return Ok(None);
+        }
+        let bytes =
+            bytes.ok_or_else(|| Error::new(Kind::Decode, "Missing binary HTTP response chunk"))?;
+        Ok(Some(Bytes::from(bytes)))
     }
     pub async fn bytes(mut self) -> Result<Bytes> {
         let mut bytes = Vec::new();
@@ -119,4 +138,14 @@ impl Drop for Response {
             eprintln!("Failed to close HTTP response stream: {error}");
         }
     }
+}
+
+/// Recover the raw bytes of a header value received from `fetch`, which
+/// exposes each byte as one character in U+0000..=U+00FF.
+fn header_value_bytes(value: &str) -> Result<Vec<u8>> {
+    value
+        .chars()
+        .map(u8::try_from)
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|error| Error::new(Kind::Decode, error.to_string()))
 }

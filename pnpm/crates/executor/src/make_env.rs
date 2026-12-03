@@ -1,9 +1,18 @@
-use crate::lifecycle::{DEV_PREINSTALL_ALREADY_RAN_ENV, ROOT_PREINSTALL_ALREADY_RAN_ENV};
+use crate::lifecycle::{
+    DEV_PREINSTALL_ALREADY_RAN_ENV,
+    ROOT_PREINSTALL_ALREADY_RAN_ENV,
+};
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    ffi::{OsStr, OsString},
-    path::{Path, PathBuf},
+    ffi::{
+        OsStr,
+        OsString,
+    },
+    path::{
+        Path,
+        PathBuf,
+    },
 };
 
 /// Env var pnpm stamps as `false` into every spawned script and exec
@@ -18,7 +27,7 @@ pub const VERIFY_DEPS_BEFORE_RUN_ENV: &str = "pnpm_config_verify_deps_before_run
 /// `updateConfig` `extraEnv` plus any pnpm-controlled keys the caller
 /// merges in first (e.g. `NODE_OPTIONS` from `nodeOptions`); the
 /// reserved per-call stamps below override all of it regardless of
-/// origin — see [`build_env`].
+/// origin; see [`build_env`].
 pub struct EnvOptions<'a> {
     pub stage: &'a str,
     pub script: &'a str,
@@ -44,7 +53,7 @@ pub struct EnvBuild {
 /// caller-supplied `extra_env`, then the reserved per-call stamps
 /// (`INIT_CWD`, `PNPM_SCRIPT_SRC_DIR`, `npm_config_user_agent`, the
 /// verify-deps guard, `npm_lifecycle_script`) applied last so they win
-/// over anything `extra_env` set — matching TS `runLifecycleHook`.
+/// over anything `extra_env` set, matching TS `runLifecycleHook`.
 ///
 /// `parent_env` is taken by value so the production caller can pass
 /// `env::vars().collect()` and tests can pass a controlled fixture
@@ -84,14 +93,18 @@ fn build_env_for_platform(
     //    `extra_env` is also the one route by which a delegation marker
     //    ([`DEV_PREINSTALL_ALREADY_RAN_ENV`] or
     //    [`ROOT_PREINSTALL_ALREADY_RAN_ENV`]) could re-enter after
-    //    [`filter_parent_env`] dropped it, so it is refused here — under
+    //    [`filter_parent_env`] dropped it, so it is refused here, under
     //    the same casing rule that filter uses, since on Windows a
     //    differently-cased entry names the same variable.
     //    On Windows an `extra_env` key also replaces every differently
     //    cased spelling already present, such as the stamped
     //    `npm_config_node_gyp` default, which would otherwise race it at
     //    spawn time.
-    for (k, v) in opts.environment.extra_env {
+    // Sorted, so that on Windows the spelling of a name that sorts last
+    // wins, as in [`configured_env_value`].
+    let mut extra_env: Vec<_> = opts.environment.extra_env.iter().collect();
+    extra_env.sort_unstable_by_key(|(name, _)| *name);
+    for (k, v) in extra_env {
         if is_delegation_marker(k, is_windows) {
             continue;
         }
@@ -188,6 +201,68 @@ fn is_stamping_key(key: &str, is_windows: bool) -> bool {
     DROPPED.contains(&key)
 }
 
+/// Whether pnpm sets, replaces, or removes the variable `name` for every
+/// lifecycle script, so the value a script receives is not the one in
+/// pnpm's own environment: every name [`build_env`] drops from the parent
+/// environment or stamps per call, and `TMPDIR`, which pnpm replaces unless
+/// `unsafePerm` is set. `PATH` is not one: pnpm only prepends directories
+/// to it. Neither is `npm_config_node_gyp`, which pnpm fills in only when the
+/// environment leaves it unset.
+///
+/// On Windows a name matches in any case.
+#[must_use]
+pub fn is_script_reserved_env_name(name: &str) -> bool {
+    is_script_reserved_env_name_for_platform(name, cfg!(windows))
+}
+
+fn is_script_reserved_env_name_for_platform(name: &str, is_windows: bool) -> bool {
+    const STAMPED: [&str; 9] = [
+        "npm_lifecycle_event",
+        "npm_lifecycle_script",
+        "npm_node_execpath",
+        "npm_execpath",
+        "npm_config_user_agent",
+        VERIFY_DEPS_BEFORE_RUN_ENV,
+        "TMPDIR",
+        "INIT_CWD",
+        "PNPM_SCRIPT_SRC_DIR",
+    ];
+    let names_stamp = |stamp: &&str| {
+        if is_windows { name.eq_ignore_ascii_case(stamp) } else { name == *stamp }
+    };
+    is_stamping_key(name, is_windows) || STAMPED.iter().any(names_stamp)
+}
+
+/// The value of the variable `name` in pnpm's environment with `extra_env`
+/// applied over it, the value a lifecycle script inherits before pnpm's own
+/// stamps. On Windows a name matches an `extra_env` key in any case, as it
+/// matches the process environment, and of two spellings in `extra_env` the
+/// one that sorts last wins, as in [`build_env`].
+#[must_use]
+pub fn configured_env_value(extra_env: &HashMap<String, String>, name: &str) -> Option<String> {
+    configured_env_value_for_platform(extra_env, name, cfg!(windows), |name| {
+        std::env::var(name).ok()
+    })
+}
+
+fn configured_env_value_for_platform(
+    extra_env: &HashMap<String, String>,
+    name: &str,
+    is_windows: bool,
+    process_env: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    let from_extra_env = if is_windows {
+        extra_env
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .max_by_key(|(key, _)| *key)
+            .map(|(_, value)| value.clone())
+    } else {
+        extra_env.get(name).cloned()
+    };
+    from_extra_env.or_else(|| process_env(name))
+}
+
 /// Whether `key` names [`DEV_PREINSTALL_ALREADY_RAN_ENV`] or
 /// [`ROOT_PREINSTALL_ALREADY_RAN_ENV`], under the same casing rule
 /// [`is_stamping_key`] applies: on Windows every spelling is the same
@@ -202,8 +277,8 @@ fn is_delegation_marker(key: &str, is_windows: bool) -> bool {
     MARKERS.contains(&key)
 }
 
-/// Return the slice of `key` after `prefix` when `key` starts with it
-/// — case-sensitively on POSIX, case-insensitively on Windows (where
+/// Return the slice of `key` after `prefix` when `key` starts with it,
+/// case-sensitively on POSIX, case-insensitively on Windows (where
 /// `Command::env` collapses key case). Returns `None` otherwise.
 ///
 /// The Windows branch compares bytes rather than chars so it never
@@ -241,7 +316,7 @@ pub(crate) fn path_value(env: &HashMap<String, String>) -> Option<String> {
 
 /// Look up `node` along the supplied `PATH`. Driven by the filtered
 /// `parent_env`'s PATH (not the process-global env) so [`build_env`]
-/// stays deterministic given its inputs — matching the docstring
+/// stays deterministic given its inputs, matching the docstring
 /// contract.
 fn find_node_in_path(path: Option<&OsStr>) -> Option<PathBuf> {
     let path = path?;

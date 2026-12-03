@@ -1,13 +1,24 @@
 use super::{
-    GlobalPackageInfo, find_global_package, get_installed_bin_names,
-    get_installed_bin_names_with_fs, read_direct_dependency_aliases, read_installed_packages,
+    GlobalPackageInfo,
+    find_global_package,
+    get_installed_bin_names,
+    get_installed_bin_names_with_fs,
+    read_direct_dependency_aliases,
+    read_installed_packages,
     scan_global_packages,
 };
-use pnpm_cmd_shim::{FsReadDir, FsReadFile, FsWalkFiles};
+use pnpm_cmd_shim::{
+    FsReadDir,
+    FsReadFile,
+    FsWalkFiles,
+};
 use pnpm_fs::symlink_dir;
 use pnpm_package_manifest::PackageManifestError;
 use serde_json::json;
-use std::{io, path::Path};
+use std::{
+    io,
+    path::Path,
+};
 use tempfile::TempDir;
 
 fn write_json(path: &Path, value: &serde_json::Value) {
@@ -129,6 +140,21 @@ fn installed_bin_names_rejects_a_malformed_declared_alias_manifest() {
     let info = package_group(tmp.path(), &["malformed"]);
 
     assert!(get_installed_bin_names(&info).is_err());
+}
+
+#[test]
+fn installed_bin_names_rejects_non_utf8_manifest_bytes() {
+    let tmp = TempDir::new().unwrap();
+    let manifest_path = tmp.path().join("node_modules/malformed/package.json");
+    std::fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
+    std::fs::write(&manifest_path, b"{\"name\":\"bad\",\"bin\":{\"\xff\":\"cli.js\"}}").unwrap();
+    let info = package_group(tmp.path(), &["malformed"]);
+
+    assert!(matches!(
+        get_installed_bin_names(&info),
+        Err(PackageManifestError::Read { path, source })
+            if path == manifest_path && source.kind() == io::ErrorKind::InvalidData
+    ));
 }
 
 #[test]

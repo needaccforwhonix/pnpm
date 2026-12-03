@@ -1,7 +1,16 @@
 //! Unit tests for the [`super`] TLS types.
 
-use super::{PerRegistryTls, RegistryTls, TlsConfig, TlsError, strip_port};
-use std::{collections::HashMap, net::Ipv4Addr};
+use super::{
+    PerRegistryTls,
+    RegistryTls,
+    TlsConfig,
+    TlsError,
+    strip_port,
+};
+use std::{
+    collections::HashMap,
+    net::Ipv4Addr,
+};
 
 fn registry_with(ca: Option<&str>, cert: Option<&str>, key: Option<&str>) -> RegistryTls {
     RegistryTls {
@@ -25,7 +34,7 @@ fn tls_config_default_is_empty() {
     assert!(cfg.ca.is_empty(), "default CA list is empty");
     assert!(cfg.cert.is_none());
     assert!(cfg.key.is_none());
-    assert!(cfg.strict_ssl.is_none(), "default is None — true is applied at build site");
+    assert!(cfg.strict_ssl.is_none(), "default is None, true is applied at build site");
     assert!(cfg.local_address.is_none());
 }
 
@@ -43,9 +52,11 @@ fn tls_config_clone_round_trip() {
 
 #[test]
 fn tls_error_invalid_client_identity_includes_reason_in_display() {
-    let err = TlsError::InvalidClientIdentity { reason: "garbage key".into() };
+    let reason = reqwest::Identity::from_pem(b"invalid").unwrap_err();
+    let message = reason.to_string();
+    let err = TlsError::InvalidClientIdentity { reason };
     let rendered = err.to_string();
-    assert!(rendered.contains("garbage key"), "expected reason in {rendered}");
+    assert!(rendered.contains(&message), "expected reason in {rendered}");
 }
 
 // --- PerRegistryTls / pick_for_url tests ---

@@ -4,28 +4,50 @@
 //! recorded which projects are still proven installed, checks the rest that
 //! the gate covers against the lockfile, and records a passing check.
 
-pub(crate) use drift::{InputDrift, ProjectStatus};
+pub(crate) use drift::{
+    InputDrift,
+    ProjectStatus,
+};
 use missing_lockfile::settle_missing_wanted_lockfile;
 use registry_keys::state_unverified_by_changed_lockfile;
 
 use super::{
-    LockfileConflictCheckFailure, OptimisticRepeatInstallCheck, PathBuf, Scope, WorkspaceState,
+    LockfileConflictCheckFailure,
+    OptimisticRepeatInstallCheck,
+    PathBuf,
+    Scope,
+    WorkspaceState,
     catalogs_cache_matches,
     current_lockfile::CurrentLockfile,
     current_lockfile_file_has_content,
     deps_status::config_dependencies_drifted,
-    direct_dependency_link_dangling, filesystem_now_ms_in_modules,
-    first_held_project_missing_modules_dir, first_lockfile_requiring_conflict_safe_install,
-    first_setting_drift, held_project_dirs, held_projects_match_lockfile,
-    local_file_blocks_fast_path, pnpmfiles_drift, project_structure_matches,
-    relocation::{prove_move, rekeyed_validation_now},
+    direct_dependency_link_dangling,
+    filesystem_now_ms_in_modules,
+    first_held_project_missing_modules_dir,
+    first_lockfile_requiring_conflict_safe_install,
+    first_setting_drift,
+    held_project_dirs,
+    held_projects_match_lockfile,
+    local_file_blocks_fast_path,
+    pnpmfiles_drift,
+    project_structure_matches,
+    relocation::{
+        prove_move,
+        rekeyed_validation_now,
+    },
     settle::current_lockfile_unusable_with_non_empty_wanted,
-    validation::{FileDigest, Vouched, records_need_refresh, trusts_every_file},
+    validation::{
+        FileDigest,
+        Vouched,
+        records_need_refresh,
+        trusts_every_file,
+    },
 };
 use std::collections::HashSet;
 
 mod drift;
 mod missing_lockfile;
+mod pruned_excludes;
 mod registry_keys;
 mod stand_in_writes;
 
@@ -50,14 +72,13 @@ pub(super) enum Gate {
     Run,
 }
 
-/// What a gate does when `pnpm-lock.yaml` is missing and the current lockfile
-/// can stand in for it.
+/// What a gate does when `pnpm-lock.yaml` is missing.
 pub(super) enum MissingWantedLockfile {
     /// Write `pnpm-lock.yaml` from the current lockfile, as a full install
     /// would.
     Restore,
-    /// Leave the project untouched and only require the stand-in to exist.
-    RequireStandIn,
+    /// Refuse the check without writing the lockfile.
+    RequireWantedLockfile,
 }
 
 /// What a gate does with a patch file whose content changed since the last
@@ -200,6 +221,12 @@ fn check_static_freshness(
     policy: &GatePolicy<'_>,
     scope: Scope<'_>,
 ) -> Result<(), Stale> {
+    if check.config.node_linker == pnpm_config::NodeLinker::Pnp
+        && !check.config.virtual_store_only
+        && !check.workspace_root.join(pnpm_deps_restorer::PNP_FILENAME).is_file()
+    {
+        return Err(Stale::Content("the PnP loader is missing"));
+    }
     // A filtered state without validation records names no installed
     // project, and the current lockfile lists the projects that install did
     // not select as if it had installed them.
@@ -227,30 +254,16 @@ fn check_settings_and_workspace_freshness(
     scope: Scope<'_>,
 ) -> Result<(), Stale> {
     let &OptimisticRepeatInstallCheck {
-        config,
-        project_manifests,
-        catalogs,
-        layout:
-            crate::RepeatInstallLayout {
-                node_linker,
-                included,
-                supported_architectures,
-                ..
-            },
-        ..
+        config, project_manifests, catalogs, ..
     } = check;
     if let Some(setting) = first_setting_drift(
         state,
         config,
-        node_linker,
-        included,
-        supported_architectures,
+        &|| pruned_excludes::installed_versions(check, state, scope),
+        check.layout,
         policy.ignored_settings,
     ) {
         return Err(Stale::SettingChanged(setting));
-    }
-    if crate::install_state::linked_platform_missing(state, check.lockfile.loaded()) {
-        return Err(Stale::SettingChanged("linkedPlatform"));
     }
     if config_dependencies_drifted(config, state) {
         return Err(Stale::ConfigDependencies);
@@ -331,10 +344,14 @@ fn settle_proven_tree(
             .get()
             .map_err(|_| Stale::Content("the wanted lockfile cannot be read or parsed"))?;
     }
-    stand_in_writes::refuse(check, drift.lockfile_changed || drift.rehashed)?;
+    let excludes_pruned = pruned_excludes::changed(check, state)
+        && state.validation
+            .as_ref()
+            .is_some_and(|validation| validation.lockfiles.is_empty());
+    stand_in_writes::refuse(check, drift.lockfile_changed || drift.rehashed || excludes_pruned)?;
     let restored = settle_missing_wanted_lockfile(check, policy, &drift.current)?;
     let vouched = drift.proven_dirs(&[]);
-    if drift.lockfile_changed || restored {
+    if drift.lockfile_changed || restored || excludes_pruned {
         record_state(check, state, &vouched, policy);
     } else {
         refresh_state(check, state, drift, policy, &vouched);
@@ -369,7 +386,10 @@ fn refresh_state(
     if !drift.rehashed && !refresh_records {
         return;
     }
-    let new_state = refreshed_state(check, state, vouched, validation_now(check), policy);
+    let Some(new_state) = refreshed_state(check, state, vouched, validation_now(check), policy)
+    else {
+        return;
+    };
     let trusted = new_state.validation.as_ref().is_some_and(trusts_every_file);
     if trusted && (drift.rehashed || !records_stale(&new_state)) {
         write_state(check, &new_state, policy);
@@ -458,7 +478,9 @@ fn record_state_at(
     policy: &GatePolicy<'_>,
     filesystem_now: Option<i64>,
 ) {
-    let new_state = refreshed_state(check, state, vouched, filesystem_now, policy);
+    let Some(new_state) = refreshed_state(check, state, vouched, filesystem_now, policy) else {
+        return;
+    };
     write_state(check, &new_state, policy);
 }
 
@@ -498,8 +520,16 @@ fn refreshed_state(
     vouched: &HashSet<PathBuf>,
     filesystem_now: Option<i64>,
     policy: &GatePolicy<'_>,
-) -> WorkspaceState {
-    let mut refreshed = crate::install::recorded_workspace_state(&crate::install::StateWrite {
+) -> Option<WorkspaceState> {
+    // A selected check cannot update the policy for a sibling installed against another lockfile.
+    if pruned_excludes::changed(check, state)
+        && state.validation
+            .as_ref()
+            .is_some_and(|validation| !validation.lockfiles.is_empty())
+    {
+        return None;
+    }
+    Some(crate::install::recorded_workspace_state(&crate::install::StateWrite {
         workspace_root: check.workspace_root,
         config: check.config,
         layout: check.layout,
@@ -511,6 +541,7 @@ fn refreshed_state(
         },
         filesystem_now_ms: filesystem_now,
         carried: crate::install::CarriedSettings {
+            trust_lockfile: check.config.trust_lockfile,
             established_auto_dedupe: state.settings.auto_dedupe,
             // A gate that ignores `registryPrefixes` passes on a recorded
             // verification of other prefixes, which proves nothing about these.
@@ -518,13 +549,12 @@ fn refreshed_state(
             // Nothing resolved, so the lockfile's plain keys still come from
             // where the state says.
             registry_routes: state.settings.registry_routes.clone(),
+            selected_registry_routes_resolved: state.settings.selected_registry_routes_resolved,
             kept_settings: matches!(policy.recorded_groups, RecordedGroups::Kept).then_some(
                 &state.settings,
             ),
+            side_effects_cache_key: None,
         },
         vouched: &Vouched::Projects { dirs: vouched, previous: Some(state) },
-    });
-    // The check passed, so the recorded platform is the one this run links.
-    refreshed.settings.linked_platform.clone_from(&state.settings.linked_platform);
-    refreshed
+    }))
 }

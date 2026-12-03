@@ -1,13 +1,39 @@
-use super::{build_zip, fast_retry_opts, gzipped_tar, store_paths, tempdir_with_leaked_path};
-use crate::{ArchiveStoreProjection, IngestTarballToStore, IngestZipArchiveToStore, TarballError};
+use super::{
+    build_zip,
+    fast_retry_opts,
+    gzipped_tar,
+    store_paths,
+    tempdir_with_leaked_path,
+};
+use crate::{
+    ArchiveStoreProjection,
+    IngestTarballToStore,
+    IngestZipArchiveToStore,
+    TarballError,
+};
 use pnpm_fs::EnsureFileError;
-use pnpm_network::{AuthHeaders, RetryOpts, ThrottledClient};
-use pnpm_reporter::{LogEvent, Reporter, SilentReporter};
-use pnpm_store_dir::{StoreIndex, StoreIndexWriter, WriteCasFileError};
+use pnpm_network::{
+    AuthHeaders,
+    RetryOpts,
+    ThrottledClient,
+};
+use pnpm_reporter::{
+    LogEvent,
+    Reporter,
+    SilentReporter,
+};
+use pnpm_store_dir::{
+    StoreIndex,
+    StoreIndexWriter,
+    WriteCasFileError,
+};
 use ssri::Integrity;
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc,
+        Mutex,
+    },
 };
 
 #[tokio::test]
@@ -216,12 +242,21 @@ enum Container {
 
 #[tokio::test]
 async fn archive_requests_do_not_downgrade_secure_credentials_to_plain_http() {
+    assert_http_archive_auth(&[], mockito::Matcher::Missing).await;
+}
+
+#[tokio::test]
+async fn archive_requests_authenticate_a_user_declared_http_registry() {
+    assert_http_archive_auth(&["/simple/"], mockito::Matcher::Exact("Basic secret".into())).await;
+}
+
+async fn assert_http_archive_auth(registry_paths: &[&str], expected: mockito::Matcher) {
     let mut server = mockito::Server::new_async().await;
     let address: std::net::SocketAddr = server.host_with_port().parse().unwrap();
     let request = server
-        .mock("GET", "/simple/pkg.whl")
-        .match_header("authorization", mockito::Matcher::Missing)
-        .with_body("wheel")
+        .mock("GET", "/simple/pkg.tgz")
+        .match_header("authorization", expected)
+        .with_body("archive")
         .expect(1)
         .create_async()
         .await;
@@ -237,16 +272,21 @@ async fn archive_requests_do_not_downgrade_secure_credentials_to_plain_http() {
         .build()
         .unwrap();
     let client = ThrottledClient::from_clients(client, no_redirects);
-    let mut auth = AuthHeaders::default().with_secure_transport();
+    let mut auth = AuthHeaders::default();
     auth.insert_url_header(
         &format!("https://registry.example:{}/simple/", address.port()),
         "Basic secret".to_string(),
     );
-    let url = format!("http://registry.example:{}/simple/pkg.whl", address.port());
+    let registry_urls = registry_paths
+        .iter()
+        .map(|path| format!("http://registry.example:{}{path}", address.port()))
+        .collect::<Vec<_>>();
+    let auth = auth.with_http_tarball_registries(&registry_urls);
+    let url = format!("http://registry.example:{}/simple/pkg.tgz", address.port());
     let (_guard, response, _) = crate::archive_request::request_archive::<SilentReporter>(
         &client,
         &url,
-        "python:alpha",
+        "alpha",
         &auth,
         0,
         0,
@@ -257,7 +297,7 @@ async fn archive_requests_do_not_downgrade_secure_credentials_to_plain_http() {
     .await
     .unwrap();
     eprintln!("response={response:?}");
-    assert_eq!(response.bytes().await.unwrap(), "wheel");
+    assert_eq!(response.bytes().await.unwrap(), "archive");
     request.assert_async().await;
 }
 
@@ -350,7 +390,7 @@ fn zip_ingestion<'a>(input: &'a IngestTarballToStore<'a>) -> IngestZipArchiveToS
             id: input.package.id,
         },
         store: crate::ArchiveStoreContext {
-            dir: input.store.dir,
+            dir: input.store.dir.clone(),
             index: input.store.index.clone(),
             index_writer: input.store.index_writer.clone(),
             verify_integrity: input.store.verify_integrity,
@@ -389,7 +429,9 @@ async fn formats_share_projection_offline_replay_and_missing_blob_validation() {
         for projection in [
             ArchiveStoreProjection::RawArchive,
             ArchiveStoreProjection::Package {
-                append_manifest: Some(br#"{"name":"fixture","version":"1.0.0"}"#),
+                append_manifest: Some(super::tarball_manifest(
+                    br#"{"name":"fixture","version":"1.0.0"}"#,
+                )),
             },
         ] {
             eprintln!("container={container:?}, projection={projection:?}");
@@ -425,7 +467,7 @@ async fn formats_share_projection_offline_replay_and_missing_blob_validation() {
                     id: "fixture@1.0.0",
                 },
                 store: crate::ArchiveStoreContext {
-                    dir: store,
+                    dir: std::borrow::Cow::Borrowed(store),
                     index: None,
                     index_writer: Some(Arc::clone(&writer)),
                     verify_integrity: true,
@@ -505,7 +547,7 @@ async fn formats_share_retry_classification_and_never_publish_failed_integrity()
                     id: "fixture@1.0.0",
                 },
                 store: crate::ArchiveStoreContext {
-                    dir: store,
+                    dir: std::borrow::Cow::Borrowed(store),
                     index: None,
                     index_writer: Some(Arc::clone(&writer)),
                     verify_integrity: true,
@@ -567,7 +609,7 @@ async fn zip_download_limits_cover_content_lengths_and_chunked_bodies() {
             0,
             store,
             &AuthHeaders::default(),
-            None,
+            crate::zip_archive::BufferedLayout::Zip { prefix: None },
             None,
             Some(16),
             crate::TarLimits::default(),
@@ -581,7 +623,10 @@ async fn zip_download_limits_cover_content_lengths_and_chunked_bodies() {
 
 #[tokio::test]
 async fn request_archive_quick_retries_transient_connection_reset() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{
+        AsyncReadExt,
+        AsyncWriteExt,
+    };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

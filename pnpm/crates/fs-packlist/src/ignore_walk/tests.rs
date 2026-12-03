@@ -1,5 +1,8 @@
 use super::{
-    default_rules::{DEFAULT_PATTERNS, may_match_default_rules},
+    default_rules::{
+        DEFAULT_PATTERNS,
+        may_match_default_rules,
+    },
     rule::IgnoreRule,
 };
 
@@ -163,16 +166,16 @@ fn a_zero_range_step_uses_the_default_increment() {
 }
 
 #[test]
-fn padded_range_steps_use_the_endpoint_width() {
-    for (pattern, matching, unpadded) in [
-        ("part{1..10..02}.js", "part03.js", "part3.js"),
-        ("part{10..1..-02}.js", "part08.js", "part8.js"),
-        ("part{1..10..00}.js", "part02.js", "part2.js"),
+fn padded_range_steps_do_not_pad_the_values() {
+    for (pattern, matching, padded) in [
+        ("part{1..10..02}.js", "part3.js", "part03.js"),
+        ("part{10..1..-02}.js", "part8.js", "part08.js"),
+        ("part{1..10..00}.js", "part2.js", "part02.js"),
     ] {
         let rule = IgnoreRule::parse(pattern);
         eprintln!("pattern: {pattern}");
         assert!(rule.matches(matching, false));
-        assert!(!rule.matches(unpadded, false));
+        assert!(!rule.matches(padded, false));
     }
 }
 
@@ -283,6 +286,13 @@ fn default_rule_gate_is_a_superset_of_the_default_rules() {
     }
 }
 
+#[cfg_attr(
+    dylint_lib = "perfectionist",
+    expect(
+        perfectionist::numeric_escape_for_visible_character,
+        reason = "the Kelvin sign reads as `K`, and clippy rejects it written out"
+    )
+)]
 #[test]
 fn default_rule_gate_rejects_ordinary_paths() {
     for path in [
@@ -339,7 +349,12 @@ fn unc_roots_follow_minimatch_platform_semantics() {
 #[test]
 fn lockfile_staging_entries_are_pruned_before_visiting_even_with_a_files_allowlist() {
     let root = tempfile::tempdir().unwrap();
-    for name in ["index.js", ".pnpm-lock.yaml.123.0.tmp", ".pnpm-lock.yaml.backup"] {
+    for name in [
+        "index.js",
+        ".pnpm-lock.yaml.123.0.tmp",
+        ".pnpm-lock.yaml.123.5f0e2c1a-7a3b-4c8d-9e0f-1a2b3c4d5e6f.tmp",
+        ".pnpm-lock.yaml.backup",
+    ] {
         std::fs::write(root.path().join(name), "contents").unwrap();
     }
     let temporary = root.path().join(".pnpm-lock.yaml.123.1.tmp");
@@ -355,3 +370,5 @@ fn lockfile_staging_entries_are_pruned_before_visiting_even_with_a_files_allowli
         );
     }
 }
+
+mod vanished_entries;

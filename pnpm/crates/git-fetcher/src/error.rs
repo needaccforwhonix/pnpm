@@ -1,8 +1,16 @@
 #[cfg(test)]
 mod tests;
 
-use derive_more::{Display, Error};
-use pnpm_diagnostics::miette::{self, Diagnostic};
+use derive_more::{
+    Display,
+    Error,
+};
+use pnpm_diagnostics::miette::{
+    self,
+    Diagnostic,
+};
+
+use pnpm_network::redact_and_sanitize;
 
 /// Error type of [`crate::prepare_package()`].
 ///
@@ -16,25 +24,12 @@ pub enum PreparePackageError {
     #[display(
         "The git-hosted package \"{name}@{version}\" needs to execute build scripts but is not in the \"allowBuilds\" allowlist."
     )]
-    #[diagnostic(
-        code(ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED),
-        help(
-            "Add the package to \"allowBuilds\" in your project's pnpm-workspace.yaml to allow it to run scripts. For example:\nallowBuilds:\n  {dep_path}: true",
-        )
-    )]
+    #[diagnostic(code(ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED))]
     NotAllowed {
         name: String,
         version: String,
-        /// The identity `allowBuilds` is checked against — the name
-        /// plus the resolution id, not the manifest version. A
-        /// name-only key cannot approve a git artifact, so quoting
-        /// anything else here suggests an entry that never matches.
-        ///
-        /// Redacted: a resolution id can embed `user:pass@`
-        /// credentials, which must not reach a terminal or a CI log.
-        /// A specifier that carries them therefore needs its own copy
-        /// of the key rather than this example verbatim.
-        dep_path: String,
+        #[help]
+        help: String,
     },
 
     /// A lifecycle script invoked by `preparePackage` failed, stamped
@@ -70,6 +65,27 @@ pub enum PreparePackageError {
     Io(#[error(source)] std::io::Error),
 }
 
+pub(super) fn build_approval_help(name: &str, resolution_id: &str) -> String {
+    // A resolution ID encodes an scp-style remote with an HTTPS prefix.
+    // The literal SSH account is part of the approval key.
+    let check_id = resolution_id
+        .strip_prefix("git+https://git@")
+        .or_else(|| resolution_id.strip_prefix("git+ssh://git@"))
+        .map(|remote| format!("ssh://{remote}"))
+        .unwrap_or_else(|| resolution_id.to_owned());
+    let instruction = r#"Add the exact resolved package key to "allowBuilds" in your project's pnpm-workspace.yaml to allow it to run scripts."#;
+    if resolution_id.contains('?')
+        || redact_and_sanitize(&check_id) != check_id
+        || redact_and_sanitize(name) != name
+    {
+        return format!(
+            "{instruction} pnpm cannot safely display this key. Its format is <package-name>@<resolved-source>, including the commit and any subdirectory for a Git checkout.",
+        );
+    }
+    let key = serde_json::Value::String(format!("{name}@{resolution_id}"));
+    format!("{instruction} For example:\nallowBuilds:\n  {key}: true")
+}
+
 /// Error type of the git fetcher itself.
 #[derive(Debug, Display, Error, Diagnostic)]
 #[non_exhaustive]
@@ -78,7 +94,7 @@ pub enum GitFetcherError {
     SharedSource(#[error(source)] std::sync::Arc<GitFetcherError>),
 
     /// `git` executable not found on `PATH`. Pacquet, like pnpm, does
-    /// not bundle git — the user must install it themselves.
+    /// not bundle git, the user must install it themselves.
     #[display("`git` executable not found on PATH. Install git to fetch git-hosted packages.")]
     #[diagnostic(code(ERR_PNPM_GIT_FETCHER_GIT_NOT_FOUND))]
     GitNotFound,
@@ -95,7 +111,7 @@ pub enum GitFetcherError {
 
     /// The clone (or shallow fetch) of a git dependency failed. Carries
     /// the package the resolution belongs to, which [`Self::GitExec`]
-    /// alone cannot name — a bare `git clone` failure leaves the user to
+    /// alone cannot name, a bare `git clone` failure leaves the user to
     /// work out which of their dependencies it came from.
     #[display(
         "Failed to fetch {package:?} from the git repository {:?}: {}",
@@ -112,7 +128,7 @@ pub enum GitFetcherError {
     ///
     /// A lockfile written before pnpm v11.21 could record an SSH URL for
     /// a dependency whose specifier never asked for SSH, and resolution
-    /// is skipped while that lockfile stays up to date — so the entry
+    /// is skipped while that lockfile stays up to date, so the entry
     /// survives the upgrade that fixed it and the install keeps failing
     /// wherever no SSH key is configured.
     #[display(

@@ -1,9 +1,24 @@
 use super::{
-    BASE64_URL_SAFE_NO_PAD, ClientId, CoreIdToken, CoreIdTokenVerifier, CoreJsonWebKeySet,
-    CoreJwsSigningAlgorithm, IssuerUrl, Nonce, OidcBinding, OidcProvider, OidcWorkload, Provider,
-    Result, SessionUser, Utc, Value, rejected,
+    BASE64_URL_SAFE_NO_PAD,
+    ClientId,
+    CoreIdToken,
+    CoreIdTokenVerifier,
+    CoreJsonWebKeySet,
+    CoreJwsSigningAlgorithm,
+    IssuerUrl,
+    Nonce,
+    OidcBinding,
+    OidcProvider,
+    OidcWorkload,
+    Provider,
+    Result,
+    SessionBinding,
+    SessionUser,
+    Value,
+    rejected,
 };
 use base64::Engine as _;
+use jiff::Timestamp;
 
 pub(super) fn verify_workload(
     config: &OidcProvider,
@@ -18,16 +33,53 @@ pub(super) fn verify_workload(
     validate_claims(config, &token_payload(raw)?)
 }
 
-/// The one configured user the token's claims bind to.
-/// The user of the one login binding the ID token satisfies, with the team
-/// grants its groups claim earns.
-pub(super) fn bound_user(config: &OidcProvider, token: &CoreIdToken) -> Result<SessionUser> {
+/// Bind verified login claims to an account and its session team grants.
+///
+/// A SCIM binding is resolved here against this replica's copy of the
+/// directory. The session store checks it again when it stores the session,
+/// so a deprovision that commits meanwhile is not missed.
+pub(super) fn bound_user<SubjectBinding: AsRef<str>>(
+    config: &OidcProvider,
+    token: &CoreIdToken,
+    resolve_subject: impl FnOnce(&str) -> Result<SubjectBinding>,
+) -> Result<SessionUser> {
     let payload = token_payload(&token.to_string())?;
     validate_claims(config, &payload)?;
     let login = config.login.as_ref().ok_or_else(rejected)?;
-    let binding = unique_binding(login.users.iter(), &payload)?;
+    let (user_id, subject) = if login.scim {
+        let subject = scim_subject(config, &payload)?;
+        (resolve_subject(subject)?.as_ref().to_string(), subject.to_string())
+    } else {
+        let binding = unique_binding(login.users.iter(), &payload)?;
+        (binding.user_id.clone(), binding.subject.clone())
+    };
     let teams = super::groups::granted_teams(login, &payload);
-    Ok(SessionUser { user_id: binding.user_id.clone(), teams })
+    let binding = Some(SessionBinding {
+        provider: config.name.clone(),
+        issuer: config.issuer.clone(),
+        subject,
+        through_scim: login.scim,
+    });
+    Ok(SessionUser { user_id, teams, binding })
+}
+
+/// The subject a SCIM-bound login verified, which no workload may share.
+fn scim_subject<'payload>(
+    config: &OidcProvider,
+    payload: &'payload Value,
+) -> Result<&'payload str> {
+    let subject = payload
+        .get("sub")
+        .and_then(Value::as_str)
+        .filter(|subject| !subject.is_empty())
+        .ok_or_else(rejected)?;
+    if config.workloads
+        .iter()
+        .any(|workload| workload.identity.subject == subject)
+    {
+        return Err(rejected());
+    }
+    Ok(subject)
 }
 
 pub(super) fn token_verifier(
@@ -74,7 +126,7 @@ pub(super) fn token_payload(raw: &str) -> Result<Value> {
 }
 
 pub(super) fn validate_times(payload: &Value) -> Result<()> {
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     let issued = payload
         .get("iat")
         .and_then(Value::as_i64)

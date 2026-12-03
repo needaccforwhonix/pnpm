@@ -1,21 +1,29 @@
 use super::{
-    Inline, Manifest, insert_top_level_block, locate, locate_mapping, mapping_keys,
-    remove_mapping_entries, remove_top_level_block, render, upsert_sequence_entry,
+    Inline,
+    Manifest,
+    insert_top_level_block,
+    locate,
+    locate_mapping,
+    mapping_keys,
+    remove_mapping_entries,
+    remove_top_level_block,
+    render,
+    upsert_sequence_entry,
 };
 
 const BLOCK: &str = "skills";
 const DIRS: &str = "dirs";
 
 /// Upsert `skills.dirs` toward `dirs`, creating the `skills` block if
-/// absent. An empty `dirs` removes the `dirs` entry — and the `skills`
-/// block when it held nothing else — because recording nothing means the
+/// absent. An empty `dirs` removes the `dirs` entry (and the `skills`
+/// block when it held nothing else) because recording nothing means the
 /// detected directories decide again. Returns whether anything changed.
 pub(crate) fn set_skills_dirs(manifest: &mut Manifest, dirs: &[String]) -> bool {
     if dirs.is_empty() { remove_skills_dirs(manifest) } else { upsert_skills_dirs(manifest, dirs) }
 }
 
 /// The `dirs` entry removed, keeping any other entry the `skills` block
-/// holds. Removing it when it is already absent — or when the block is —
+/// holds. Removing it when it is already absent (or when the block is)
 /// changes nothing, so a write that learned nothing records nothing.
 fn remove_skills_dirs(manifest: &mut Manifest) -> bool {
     let text = manifest.document.text();
@@ -40,7 +48,7 @@ fn remove_skills_dirs(manifest: &mut Manifest) -> bool {
     true
 }
 
-/// The `dirs` entry upserted to `dirs`, into the `skills` block — created
+/// The `dirs` entry upserted to `dirs`, into the `skills` block, created
 /// when absent.
 fn upsert_skills_dirs(manifest: &mut Manifest, dirs: &[String]) -> bool {
     let text = manifest.document.text();
@@ -82,4 +90,47 @@ fn recorded_skills_dirs(text: &str) -> Option<Vec<String>> {
     }
 
     serde_saphyr::from_str::<SkillsDirsProbe>(text).ok()?.skills?.dirs
+}
+
+/// Upsert `globalPackagesConfig.skills.dirs` in the global `config.yaml`.
+pub(crate) fn set_global_packages_skills_dirs(manifest: &mut Manifest, dirs: &[String]) -> bool {
+    if dirs.is_empty() {
+        return remove_global_packages_skills_dirs(manifest);
+    }
+    let value = serde_json::json!(dirs);
+    super::nested::set_nested_entry(
+        manifest,
+        &["globalPackagesConfig", BLOCK],
+        DIRS,
+        (&value.to_string(), &value),
+    )
+}
+
+fn remove_global_packages_skills_dirs(manifest: &mut Manifest) -> bool {
+    let source = manifest.document.text();
+    let path = ["globalPackagesConfig", "skills"];
+    if !mapping_keys(source, &path)
+        .iter()
+        .any(|key| key == DIRS)
+    {
+        return false;
+    }
+    let new_text = remove_mapping_entries(source, &path, &[DIRS.to_string()]);
+    if mapping_keys(&new_text, &path).is_empty() {
+        let new_text =
+            remove_mapping_entries(&new_text, &["globalPackagesConfig"], &["skills".to_string()]);
+        if mapping_keys(&new_text, &["globalPackagesConfig"]).is_empty() {
+            let new_text = remove_top_level_block(&new_text, "globalPackagesConfig");
+            manifest.document.keys.retain(|key| key != "globalPackagesConfig");
+            manifest.document.set_text(new_text);
+            return true;
+        }
+        manifest.document.set_text(new_text);
+        return true;
+    }
+    if new_text == source {
+        return false;
+    }
+    manifest.document.set_text(new_text);
+    true
 }

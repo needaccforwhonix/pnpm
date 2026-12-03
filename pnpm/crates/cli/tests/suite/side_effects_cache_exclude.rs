@@ -5,11 +5,19 @@
 
 use assert_cmd::prelude::*;
 use command_extra::CommandExtra;
-use pnpm_testing_utils::{
-    bin::{AddMockedRegistry, CommandTempCwd},
+use pnpm_testing_utils_registry::{
+    bin::{
+        AddMockedRegistry,
+        CommandTempCwd,
+    },
     command_env::CommandTestExt,
 };
-use std::{fmt::Write, fs, path::Path, process::Command};
+use std::{
+    fmt::Write,
+    fs,
+    path::Path,
+    process::Command,
+};
 
 /// Writes the environment of its `install` script to `env.json`.
 const ENV_WRITER: &str = "@pnpm.e2e/write-lifecycle-env";
@@ -17,6 +25,12 @@ const ENV_WRITER: &str = "@pnpm.e2e/write-lifecycle-env";
 #[test]
 fn a_cached_build_reaches_a_project_that_builds_in_another_environment() {
     assert_eq!(build_flavors(&Layout::default()), ["first", "first"]);
+}
+
+#[test]
+fn a_cached_build_reaches_another_project_under_the_global_virtual_store() {
+    let layout = Layout { global_virtual_store: true, ..Layout::default() };
+    assert_eq!(build_flavors(&layout), ["first", "first"]);
 }
 
 #[test]

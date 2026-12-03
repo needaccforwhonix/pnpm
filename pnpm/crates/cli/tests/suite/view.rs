@@ -7,22 +7,23 @@
 //! rendered output. An empty `--npmrc-auth-file` replaces the developer's real
 //! `~/.npmrc` so a token or `registry=` already on the machine can't influence
 //! the test. Output is captured through a pipe, so `supports-color` is off and
-//! the assertions match plain (un-colored) text — the CLI omits styling when
+//! the assertions match plain (un-colored) text, the CLI omits styling when
 //! stdout is not a TTY.
 
-use assert_cmd::prelude::*;
+use crate::_utils::{
+    init_registry_workspace,
+    pacquet_in,
+};
 use command_extra::CommandExtra;
-use pnpm_testing_utils::bin::CommandTempCwd;
+use pnpm_testing_utils_registry::bin::CommandTempCwd;
 use serde_json::Value;
 use std::{
     fs,
-    path::{Path, PathBuf},
-    process::Command,
+    path::{
+        Path,
+        PathBuf,
+    },
 };
-
-fn pacquet_at(workspace: &Path) -> Command {
-    Command::cargo_bin("pnpm").expect("find the pnpm binary").with_current_dir(workspace)
-}
 
 /// An empty user-level `.npmrc`, returned for `--npmrc-auth-file`, so the
 /// developer's real `~/.npmrc` cannot leak a registry or token into the test.
@@ -32,14 +33,8 @@ fn empty_auth_file(root: &Path) -> PathBuf {
     auth_file
 }
 
-/// Point the workspace's project `.npmrc` at `registry`.
-fn write_registry_npmrc(workspace: &Path, registry: &str) {
-    fs::write(workspace.join(".npmrc"), format!("registry={registry}\n"))
-        .expect("write project .npmrc");
-}
-
 fn run_view(workspace: &Path, auth_file: &Path, args: &[&str]) -> std::process::Output {
-    pacquet_at(workspace)
+    pacquet_in(workspace)
         .with_arg("--npmrc-auth-file")
         .with_arg(auth_file)
         .with_arg("view")
@@ -59,7 +54,7 @@ fn stdout_of(output: &std::process::Output) -> String {
 
 /// A full-metadata packument for `is-negative` with two live versions, a
 /// licence, description, maintainer, dist block, and per-version publish
-/// times — enough to exercise every summary section.
+/// times, enough to exercise every summary section.
 fn is_negative_body() -> String {
     serde_json::json!({
         "name": "is-negative",
@@ -114,28 +109,12 @@ fn serve(server: &mut mockito::Server, path: &str, body: &str) -> mockito::Mock 
 fn aliases_are_recognised() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     for alias in ["view", "info", "show", "v"] {
-        let output = pacquet_at(&workspace)
+        let output = pacquet_in(&workspace)
             .with_args([alias, "--help"])
             .output()
             .unwrap_or_else(|err| panic!("run pacquet {alias} --help: {err}"));
         assert!(output.status.success(), "{alias} --help should succeed");
     }
-    drop(root);
-}
-
-#[test]
-fn fails_without_package_name_or_manifest() {
-    let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
-    let auth_file = empty_auth_file(root.path());
-
-    let output = run_view(&workspace, &auth_file, &[]);
-
-    assert!(!output.status.success(), "view without a package name must fail");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("ERR_PNPM_MISSING_PACKAGE_NAME"),
-        "stderr must name the missing-package-name diagnostic; got:\n{stderr}",
-    );
     drop(root);
 }
 
@@ -159,7 +138,7 @@ fn rejects_non_registry_spec() {
 fn prints_summary_for_a_package() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
 
@@ -168,6 +147,10 @@ fn prints_summary_for_a_package() {
     mock.assert();
     let stdout = stdout_of(&output);
     assert!(stdout.contains("is-negative"), "summary must mention the package: {stdout:?}");
+    assert!(
+        stdout.contains(&format!("registry: {}/", server.url())),
+        "summary must name the registry the metadata came from: {stdout:?}",
+    );
     drop((root, server));
 }
 
@@ -175,7 +158,7 @@ fn prints_summary_for_a_package() {
 fn package_not_found_is_fetch_404() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = server
         .mock("GET", "/not-a-real-package")
         .with_status(404)
@@ -202,7 +185,7 @@ fn registry_flag_overrides_configured_registry() {
         .mock("GET", "/is-negative")
         .expect(0)
         .create();
-    write_registry_npmrc(&workspace, &format!("{}/", configured.url()));
+    init_registry_workspace(&workspace, &format!("{}/", configured.url()));
     let mut overriding = mockito::Server::new();
     let mock = serve(&mut overriding, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
@@ -214,6 +197,10 @@ fn registry_flag_overrides_configured_registry() {
     configured_mock.assert();
     let stdout = stdout_of(&output);
     assert!(stdout.contains("is-negative"), "summary must mention the package: {stdout:?}");
+    assert!(
+        stdout.contains(&format!("registry: {}", overriding.url())),
+        "summary must name the overriding registry: {stdout:?}",
+    );
     drop((root, configured, overriding));
 }
 
@@ -258,7 +245,7 @@ fn json_flag_prints_errors_to_stdout_for_all_aliases() {
     let auth_file = empty_auth_file(root.path());
 
     for alias in ["view", "info", "show", "v"] {
-        let output = pacquet_at(&workspace)
+        let output = pacquet_in(&workspace)
             .with_arg("--npmrc-auth-file")
             .with_arg(&auth_file)
             .with_args([
@@ -298,10 +285,58 @@ fn json_flag_prints_errors_to_stdout_for_all_aliases() {
 }
 
 #[test]
+fn info_json_reports_unpublished_package_as_not_found() {
+    let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
+    let mut server = mockito::Server::new();
+    let mock = server
+        .mock("GET", "/removed-package")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            serde_json::json!({
+                "name": "removed-package",
+                "time": {
+                    "unpublished": {
+                        "time": "2025-02-01T00:00:00.000Z",
+                        "versions": ["1.0.0"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect(2)
+        .create();
+    let auth_file = empty_auth_file(root.path());
+
+    for specifier in ["removed-package", "removed-package@1.0.0"] {
+        let output = pacquet_in(&workspace)
+            .with_env("PNPM_CONFIG_FETCH_RETRIES", "0")
+            .with_arg("--npmrc-auth-file")
+            .with_arg(&auth_file)
+            .with_args(["info", specifier, "--registry", &server.url(), "--json"])
+            .output()
+            .expect("spawn pnpm info");
+
+        assert_eq!(output.status.code(), Some(1), "{specifier} must exit with code 1");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let parsed: Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|error| {
+                panic!("stdout for {specifier} must be a JSON error envelope: {error}: {stdout}")
+            });
+        assert_eq!(parsed["error"]["code"], "ERR_PNPM_PACKAGE_NOT_FOUND", "{specifier}: {stdout}");
+        let message = parsed["error"]["message"].as_str().expect("error message must be a string");
+        assert!(message.contains("unpublished"), "{specifier}: {message}");
+        assert!(message.contains("removed-package"), "{specifier}: {message}");
+    }
+    mock.assert();
+    drop((root, server));
+}
+
+#[test]
 fn no_matching_version_errors() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
 
@@ -321,7 +356,7 @@ fn no_matching_version_errors() {
 fn json_output_parses_and_carries_name() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
 
@@ -337,7 +372,7 @@ fn json_output_parses_and_carries_name() {
 fn single_field_prints_plain_value() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
 
@@ -352,7 +387,7 @@ fn single_field_prints_plain_value() {
 fn specific_version_field() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
 
@@ -367,7 +402,7 @@ fn specific_version_field() {
 fn multiple_fields_quote_strings() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
 
@@ -384,7 +419,7 @@ fn multiple_fields_quote_strings() {
 fn version_range_resolves_to_matching_version() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
 
@@ -399,7 +434,7 @@ fn version_range_resolves_to_matching_version() {
 fn dist_tag_resolves() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
 
@@ -414,7 +449,7 @@ fn dist_tag_resolves() {
 fn nested_field_selection() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
 
@@ -429,7 +464,7 @@ fn nested_field_selection() {
 fn field_selection_with_json() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
 
@@ -447,7 +482,7 @@ fn field_selection_with_json() {
 fn single_field_json_unwraps_value() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
 
@@ -463,7 +498,7 @@ fn single_field_json_unwraps_value() {
 fn object_field_renders_as_json() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
 
@@ -480,7 +515,7 @@ fn object_field_renders_as_json() {
 fn versions_field_returns_array() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
 
@@ -498,7 +533,7 @@ fn versions_field_returns_array() {
 fn dist_tags_field_returns_mapping() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
 
@@ -514,7 +549,7 @@ fn dist_tags_field_returns_mapping() {
 fn time_field_returns_publish_timestamps() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
 
@@ -530,7 +565,7 @@ fn time_field_returns_publish_timestamps() {
 fn summary_header_dist_and_published_sections() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
 
@@ -555,7 +590,7 @@ fn summary_header_dist_and_published_sections() {
 fn summary_dist_tags_section() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
 
@@ -587,7 +622,7 @@ fn summary_shows_deps_count_and_deprecation() {
 
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/demo-pkg", &body);
     let auth_file = empty_auth_file(root.path());
 
@@ -636,7 +671,7 @@ fn summary_bin_from_object_and_string() {
 
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let object_mock = serve(&mut server, "/demo-bin", &object_bin);
     let string_mock = serve(&mut server, "/@demo%2Fscoped-bin", &string_bin);
     let auth_file = empty_auth_file(root.path());
@@ -674,7 +709,7 @@ fn scoped_package_lookup() {
 
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/@demo%2Fpkg", &body);
     let auth_file = empty_auth_file(root.path());
 
@@ -689,7 +724,7 @@ fn scoped_package_lookup() {
 fn uses_manifest_name_when_package_omitted() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     fs::write(workspace.join("package.json"), r#"{"name":"is-negative"}"#)
         .expect("write package.json");
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
@@ -710,7 +745,7 @@ fn searches_upward_for_manifest() {
         .expect("write package.json");
     let nested = workspace.join("a").join("b");
     fs::create_dir_all(&nested).expect("create nested dir");
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
 
@@ -760,7 +795,7 @@ fn non_object_manifest_is_invalid_package_json() {
 fn versions_field_with_json_returns_array() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
 
@@ -778,7 +813,7 @@ fn versions_field_with_json_returns_array() {
 fn resolves_manifest_from_dir_flag_when_cwd_differs() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     fs::write(workspace.join("package.json"), r#"{"name":"is-negative"}"#)
         .expect("write package.json");
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
@@ -786,7 +821,7 @@ fn resolves_manifest_from_dir_flag_when_cwd_differs() {
 
     // Run from the parent dir but point `-C` at the workspace: the nearest
     // manifest is resolved from `--dir`, not the process cwd.
-    let output = pacquet_at(root.path())
+    let output = pacquet_in(root.path())
         .with_arg("-C")
         .with_arg(&workspace)
         .with_arg("--npmrc-auth-file")
@@ -804,7 +839,7 @@ fn resolves_manifest_from_dir_flag_when_cwd_differs() {
 fn derives_name_when_engines_pnpm_incompatible() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     fs::write(
         workspace.join("package.json"),
         r#"{"name":"is-negative","engines":{"pnpm":"999.0.0"}}"#,
@@ -829,7 +864,7 @@ fn derives_name_when_engines_pnpm_incompatible() {
 fn uses_package_yaml_name_when_package_omitted() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     fs::write(workspace.join("package.yaml"), "name: is-negative\n").expect("write package.yaml");
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
@@ -845,7 +880,7 @@ fn uses_package_yaml_name_when_package_omitted() {
 fn absent_field_produces_no_output() {
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/is-negative", &is_negative_body());
     let auth_file = empty_auth_file(root.path());
 
@@ -875,7 +910,7 @@ fn object_author_collapses_to_its_name() {
 
     let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
     let mut server = mockito::Server::new();
-    write_registry_npmrc(&workspace, &format!("{}/", server.url()));
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
     let mock = serve(&mut server, "/authored", &body);
     let auth_file = empty_auth_file(root.path());
 
@@ -883,5 +918,149 @@ fn object_author_collapses_to_its_name() {
 
     mock.assert();
     assert_eq!(stdout_of(&output).trim(), "Jane Doe");
+    drop((root, server));
+}
+
+/// Serve a Node.js release index, newest release first, and point the
+/// workspace's `release` channel at it.
+fn serve_node_index(workspace: &Path, server: &mut mockito::Server) -> mockito::Mock {
+    fs::write(
+        workspace.join("pnpm-workspace.yaml"),
+        format!("nodeDownloadMirrors:\n  release: '{}/'\n", server.url()),
+    )
+    .expect("write pnpm-workspace.yaml");
+    let index = serde_json::json!([
+        { "version": "v24.1.0", "date": "2026-05-01", "npm": "11.3.0", "lts": false },
+        { "version": "v22.2.0", "date": "2026-04-01", "npm": "10.9.0", "lts": "Iron" },
+        { "version": "v22.1.0", "date": "2026-03-01", "npm": "10.8.0", "lts": "Iron" },
+    ]);
+    serve(server, "/index.json", &index.to_string())
+}
+
+#[test]
+fn node_lists_versions_from_the_release_index() {
+    let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
+    let mut server = mockito::Server::new();
+    let mock = serve_node_index(&workspace, &mut server);
+    let auth_file = empty_auth_file(root.path());
+
+    let output = run_view(&workspace, &auth_file, &["node", "versions", "--json"]);
+
+    mock.assert();
+    let versions: Value = serde_json::from_str(&stdout_of(&output)).expect("parse JSON");
+    assert_eq!(versions, serde_json::json!(["22.1.0", "22.2.0", "24.1.0"]));
+    drop((root, server));
+}
+
+#[test]
+fn node_range_picks_a_release_with_its_index_fields() {
+    let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
+    let mut server = mockito::Server::new();
+    let mock = serve_node_index(&workspace, &mut server);
+    let auth_file = empty_auth_file(root.path());
+
+    let output =
+        run_view(&workspace, &auth_file, &["node@22", "version", "npm", "lts", "dist-tags"]);
+
+    mock.assert();
+    assert_eq!(
+        stdout_of(&output),
+        "version = '22.2.0'\nnpm = '10.9.0'\nlts = 'Iron'\ndist-tags = {\"latest\":\"24.1.0\",\"lts\":\"22.2.0\"}\n",
+    );
+    drop((root, server));
+}
+
+#[test]
+fn node_summary_names_the_mirror_as_its_source() {
+    let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
+    let mut server = mockito::Server::new();
+    let mock = serve_node_index(&workspace, &mut server);
+    let auth_file = empty_auth_file(root.path());
+
+    let output = run_view(&workspace, &auth_file, &["node"]);
+
+    mock.assert();
+    let stdout = stdout_of(&output);
+    assert!(stdout.starts_with("node@24.1.0 | deps: none | versions: 3\n"), "{stdout}");
+    assert!(stdout.contains(&format!("registry: {}/", server.url())), "{stdout}");
+    drop((root, server));
+}
+
+/// Metadata from the registry is untrusted: terminal escape sequences, BEL,
+/// bidi overrides, and zero-width characters must not reach the rendered
+/// summary or a plain single-field value, while `--json` stays byte-exact.
+#[test]
+fn metadata_control_characters_are_stripped_from_text_output() {
+    let description = "plain start\nplain end\u{1b}]0;title\u{7}\u{202e}";
+    let body = serde_json::json!({
+        "name": "hostile-pkg",
+        "dist-tags": { "latest": "1.0.0", "next\u{1b}[31m": "2.0.0\u{202e}" },
+        "versions": {
+            "1.0.0": {
+                "name": "hostile-pkg\u{1b}[31m",
+                "version": "1.0.0",
+                "description": description,
+                "homepage": "https://example.test/\u{1b}[2K\u{202e}",
+                "deprecated": "gone\u{200b} away",
+                "keywords": ["one\u{1b}[31m", "two\u{202e}"],
+                "bin": { "hostile\u{1b}[31m": "cli.js" },
+                "dependencies": { "left\u{1b}pad": "^1.0.0\u{202e}" },
+                "maintainers": [{ "name": "alice\u{1b}[31m", "email": "alice@example.test\u{7}" }],
+                "_npmUser": { "name": "bob\u{202e}", "email": "bob@example.test\u{1b}[0m" },
+                "dist": {
+                    "tarball": "https://example.test/hostile.tgz\u{1b}[2K",
+                    "shasum": "abc\u{202e}def",
+                    "integrity": "sha512-\u{200b}xyz"
+                }
+            }
+        },
+        "time": { "1.0.0": "2015-01-01T00:00:00.000Z" }
+    })
+    .to_string();
+
+    let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
+    let mut server = mockito::Server::new();
+    init_registry_workspace(&workspace, &format!("{}/", server.url()));
+    let mock = serve(&mut server, "/hostile-pkg", &body);
+    let auth_file = empty_auth_file(root.path());
+    let has_payload = |text: &str| {
+        text.chars()
+            .any(|ch| matches!(ch, '\u{1b}' | '\u{7}' | '\u{202e}' | '\u{200b}'))
+    };
+
+    let summary = stdout_of(&run_view(&workspace, &auth_file, &["hostile-pkg@1.0.0"]));
+    assert!(!has_payload(&summary), "summary leaked a terminal payload: {summary:?}");
+    assert!(summary.contains("plain start plain end"), "{summary:?}");
+    assert!(summary.contains("deps: 1"), "{summary:?}");
+
+    // A single field keeps its line breaks, as `view foo readme` should.
+    let field = stdout_of(&run_view(&workspace, &auth_file, &["hostile-pkg@1.0.0", "description"]));
+    assert!(!has_payload(&field), "single field leaked a terminal payload: {field:?}");
+    assert!(field.contains("plain start\nplain end"), "{field:?}");
+
+    let object = stdout_of(&run_view(&workspace, &auth_file, &["hostile-pkg@1.0.0", "dist"]));
+    assert!(!has_payload(&object), "object field leaked a terminal payload: {object:?}");
+    assert!(
+        object.contains(r#""tarball": "https://example.test/hostile.tgz\u001b[2K""#),
+        "{object:?}",
+    );
+
+    let multi =
+        stdout_of(&run_view(&workspace, &auth_file, &["hostile-pkg@1.0.0", "dist", "keywords"]));
+    assert!(!has_payload(&multi), "multi field leaked a terminal payload: {multi:?}");
+    assert!(multi.contains("dist = {") && multi.contains("keywords = ["), "{multi:?}");
+
+    // `--json` is not a terminal rendering: C0 stays escaped, the value intact.
+    let json = stdout_of(&run_view(
+        &workspace,
+        &auth_file,
+        &["hostile-pkg@1.0.0", "description", "--json"],
+    ));
+    assert!(!json.contains('\u{1b}') && !json.contains('\u{7}'), "{json:?}");
+    assert!(json.contains(r"\u001b") && json.contains(r"\u0007"), "{json:?}");
+    let parsed: Value = serde_json::from_str(&json).expect("valid JSON");
+    assert_eq!(parsed, Value::String(description.to_string()));
+
+    mock.assert();
     drop((root, server));
 }

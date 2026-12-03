@@ -1,19 +1,36 @@
-use super::{gvs_layout_cache, gvs_version_segment, local_directory_scope};
+use super::{
+    GLOBAL_VIRTUAL_STORE_LAYOUT_VERSION,
+    gvs_version_segment,
+    is_local_directory,
+};
 use crate::{
-    AllowBuildPolicy, install_frozen_lockfile::find_own_runtime_node_major,
-    platform_selection::VariantPlatforms,
+    AllowBuildPolicy,
+    SideEffectsCacheKey,
+    install_frozen_lockfile::find_own_runtime_node_major,
 };
 use indexmap::IndexMap;
 use pnpm_deps_path::get_pkg_id_with_patch_hash;
 use pnpm_graph_hasher::{
-    DepsGraphNode, DepsStateCache, calc_graph_node_hash, engine_name,
+    DepsGraphNode,
+    DepsStateCache,
+    calc_graph_node_hash,
+    engine_name,
     format_global_virtual_store_path,
 };
 use pnpm_lockfile::{
-    LockfileResolution, PackageKey, PackageMetadata, PkgIdWithPatchHash, SnapshotEntry,
+    LockfileResolution,
+    PackageKey,
+    PackageMetadata,
+    PkgIdWithPatchHash,
+    PlatformSelector,
+    SnapshotEntry,
+    select_platform_variant,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{
+        HashMap,
+        HashSet,
+    },
     path::Path,
 };
 
@@ -29,18 +46,13 @@ use std::{
 /// participate in every ancestor's recursive hash while keeping slots
 /// shared between projects that resolve the link to the same directory.
 ///
-/// Packages whose metadata is missing or whose resolution has no
-/// `integrity` (directory / git) are emitted with the bare
-/// `pkg_id_with_patch_hash` as their `full_pkg_id`. The frozen-
-/// lockfile install path rejects those resolutions before reaching the
-/// linker, so a stub `full_pkg_id` here is safe — the GVS hash for an
-/// install that contains one of those snapshots is irrelevant because
-/// the install will error out before consulting it.
+/// A local directory node's identity includes the lockfile directory;
+/// see [`local_directory_id`].
 pub(super) fn lockfile_to_dep_graph(
     snapshots: &HashMap<PackageKey, SnapshotEntry>,
     packages: Option<&HashMap<PackageKey, PackageMetadata>>,
     lockfile_dir: Option<&Path>,
-    platform: &VariantPlatforms,
+    platform: &PlatformSelector,
 ) -> HashMap<String, DepsGraphNode<String>> {
     let mut graph = HashMap::with_capacity(snapshots.len());
     let mut link_target_nodes = HashSet::new();
@@ -57,7 +69,7 @@ pub(super) fn lockfile_to_dep_graph(
         graph.insert(
             snapshot_key.to_string(),
             DepsGraphNode {
-                full_pkg_id: full_pkg_id_of(snapshot_key, packages, platform),
+                full_pkg_id: node_id(snapshot_key, packages, lockfile_dir, platform),
                 children,
             },
         );
@@ -69,6 +81,46 @@ pub(super) fn lockfile_to_dep_graph(
         );
     }
     graph
+}
+fn node_id(
+    snapshot_key: &PackageKey,
+    packages: Option<&HashMap<PackageKey, PackageMetadata>>,
+    lockfile_dir: Option<&Path>,
+    platform: &PlatformSelector,
+) -> String {
+    let mut full_pkg_id = full_pkg_id_of(snapshot_key, packages, platform);
+    let metadata_key = snapshot_key.without_peer();
+    let metadata = packages.and_then(|packages| packages.get(&metadata_key));
+    // Slot shims embed paths. Give their physical-root format its own identity
+    // so a warm install cannot reuse a shim that still names an old checkout.
+    if packages.is_none()
+        || metadata.is_some_and(|meta| {
+            crate::link_bins::may_have_bin(meta) || meta.bundled_dependencies.is_some()
+        })
+    {
+        full_pkg_id = format!("physical-bin-shim:{full_pkg_id}");
+    }
+    match lockfile_dir {
+        Some(lockfile_dir) if is_local_directory(metadata, &metadata_key.suffix) => {
+            local_directory_id(&full_pkg_id, lockfile_dir)
+        }
+        _ => full_pkg_id,
+    }
+}
+/// The identity of a snapshot taken from a local directory.
+///
+/// A directory resolution has no integrity. It is a path relative to
+/// the lockfile, so `file:dep` names a different directory in every
+/// project that depends on a directory of that name. The lockfile
+/// directory tells them apart, and every dependent hashes it through
+/// its children, so neither the snapshot nor a package linking to it
+/// shares a slot with another project.
+///
+/// The path is converted the way [`GvsHasher`]'s `project_scope` is. It
+/// is length-prefixed because both it and the package ID may hold a `:`.
+fn local_directory_id(full_pkg_id: &str, lockfile_dir: &Path) -> String {
+    let lockfile_dir = lockfile_dir.to_string_lossy();
+    format!("{}:{lockfile_dir}:{full_pkg_id}", lockfile_dir.len())
 }
 pub(super) fn child_graph_key(
     alias: &pnpm_lockfile::PkgName,
@@ -90,7 +142,7 @@ pub(super) fn child_graph_key(
 pub(super) fn full_pkg_id_of(
     snapshot_key: &PackageKey,
     packages: Option<&HashMap<PackageKey, PackageMetadata>>,
-    platform: &VariantPlatforms,
+    platform: &PlatformSelector,
 ) -> String {
     let pkg_id_with_patch_hash =
         PkgIdWithPatchHash::from(get_pkg_id_with_patch_hash(&snapshot_key.to_string()).to_string());
@@ -115,7 +167,7 @@ pub(super) struct GvsHasher<'h> {
     build_required_dep_paths: Option<HashSet<String>>,
     cache: DepsStateCache<String>,
     /// One conversion for the whole lockfile: the same string scopes
-    /// every local directory snapshot in it.
+    /// every snapshot in `uncached_builds`.
     ///
     /// Lossy on purpose: the TypeScript CLI hashes the same slot from a
     /// JS string, and Node decodes a path as UTF-8 with replacement, so
@@ -124,23 +176,59 @@ pub(super) struct GvsHasher<'h> {
     project_scope: Option<std::borrow::Cow<'h, str>>,
     /// The snapshots `sideEffectsCache.exclude` names, and every snapshot
     /// that depends on one. An excluded build must not reach another
-    /// project, so each takes the project's own slot just as a local
-    /// directory snapshot does, and so does a dependent, whose slot links
-    /// to it.
+    /// project, so each takes the project's own slot, and so does a
+    /// dependent, whose slot links to it.
     uncached_builds: HashSet<String>,
-    engine: Option<&'h str>,
+    /// See [`BuildGating::runs_builds`].
+    runs_builds: bool,
+    target: BuildTarget<'h>,
     packages: Option<&'h HashMap<PackageKey, PackageMetadata>>,
 }
+/// What a built snapshot's slot is built for.
+#[derive(Clone, Copy)]
+struct BuildTarget<'h> {
+    /// The install-wide engine, which a snapshot's own `node@runtime:` pin
+    /// replaces.
+    engine: Option<&'h str>,
+    cache_key: &'h SideEffectsCacheKey,
+}
+/// Which snapshots an install builds, for the slot hash.
+#[derive(Clone, Copy)]
+pub struct BuildGating<'p> {
+    /// `None` gates nothing: every snapshot hashes with the engine.
+    pub policy: Option<&'p AllowBuildPolicy>,
+    /// `false` under `ignoreScripts`, whose install builds nothing, so
+    /// every snapshot takes the slot of its unbuilt package.
+    pub runs_builds: bool,
+    /// What the project's `sideEffectsCache.key` adds to the slot of a
+    /// snapshot that hashes its engine. Under
+    /// [`SideEffectsCacheKey::exclude_node_version`] a snapshot's own
+    /// `node@runtime:` pin does not replace the engine either.
+    pub cache_key: &'p SideEffectsCacheKey,
+}
+
+impl<'p> BuildGating<'p> {
+    /// The gating of an install under `config`.
+    pub(super) fn of(
+        config: &pnpm_config::Config,
+        policy: Option<&'p AllowBuildPolicy>,
+        cache_key: &'p SideEffectsCacheKey,
+    ) -> Self {
+        BuildGating { policy, runs_builds: !config.ignore_scripts, cache_key }
+    }
+}
+
 impl<'h> GvsHasher<'h> {
     pub(super) fn new(
         snapshots: &HashMap<PackageKey, SnapshotEntry>,
         packages: Option<&'h HashMap<PackageKey, PackageMetadata>>,
         engine: Option<&'h str>,
-        allow_build_policy: Option<&AllowBuildPolicy>,
+        gating: BuildGating<'h>,
         lockfile_dir: Option<&'h Path>,
-        platform: &VariantPlatforms,
+        platform: &PlatformSelector,
     ) -> Self {
         let graph = lockfile_to_dep_graph(snapshots, packages, lockfile_dir, platform);
+        let allow_build_policy = gating.policy;
         let build_required_dep_paths =
             allow_build_policy.map(|policy| engine_gating_dep_paths(policy, snapshots, &graph));
         let uncached_builds = allow_build_policy
@@ -152,7 +240,8 @@ impl<'h> GvsHasher<'h> {
             cache: HashMap::new(),
             project_scope: lockfile_dir.map(|dir| dir.to_string_lossy()),
             uncached_builds,
-            engine,
+            runs_builds: gating.runs_builds,
+            target: BuildTarget { engine, cache_key: gating.cache_key },
             packages,
         }
     }
@@ -191,18 +280,24 @@ impl<'h> GvsHasher<'h> {
     pub(super) fn fingerprint(&self, snapshots: &HashMap<PackageKey, SnapshotEntry>) -> String {
         use sha2::Digest as _;
         let mut hasher = sha2::Sha256::new();
-        write_field(&mut hasher, gvs_layout_cache::CACHE_FORMAT_VERSION);
+        hasher.update([GLOBAL_VIRTUAL_STORE_LAYOUT_VERSION]);
         // `None` and `Some("")` are different payloads downstream, so
         // they must not collapse here.
-        match self.engine {
+        match self.target.engine {
             Some(engine) => {
                 hasher.update([1_u8]);
                 write_field(&mut hasher, engine);
             }
             None => hasher.update([0_u8]),
         }
+        // Written only when set, so a project without one keeps the
+        // fingerprints of its cached layouts.
+        if let Some(env_hash) = self.target.cache_key.env_hash() {
+            write_field(&mut hasher, &format!("env={env_hash}"));
+        }
         write_field(&mut hasher, self.project_scope.as_deref().unwrap_or(""));
         self.write_gating_set(&mut hasher);
+        hasher.update([u8::from(self.runs_builds)]);
         write_sorted(&mut hasher, &self.uncached_builds);
         self.write_graph(&mut hasher);
         self.write_snapshot_extras(&mut hasher, snapshots);
@@ -253,35 +348,37 @@ impl<'h> GvsHasher<'h> {
             let metadata_key = snapshot_key.without_peer();
             let metadata = self.packages.and_then(|packages| packages.get(&metadata_key));
             write_field(hasher, &snapshot_key.to_string());
-            write_field(
-                hasher,
-                &find_own_runtime_node_major(snapshot)
-                    .map(|major| engine_name(major, None, None))
-                    .unwrap_or_default(),
-            );
+            write_field(hasher, &self.own_engine(snapshot).unwrap_or_default());
             write_field(hasher, &gvs_version_segment(metadata, &metadata_key.suffix));
         }
     }
 
+    /// The engine a snapshot's own `node@runtime:` pin implies.
+    fn own_engine(&self, snapshot: &SnapshotEntry) -> Option<String> {
+        if self.target.cache_key.exclude_node_version {
+            return None;
+        }
+        find_own_runtime_node_major(snapshot).map(|major| engine_name(major, None, None))
+    }
+
     fn suffix(&mut self, snapshot_key: &PackageKey, snapshot: &SnapshotEntry) -> String {
-        let own_engine =
-            find_own_runtime_node_major(snapshot).map(|major| engine_name(major, None, None));
+        let own_engine = self.own_engine(snapshot);
         let metadata_key = snapshot_key.without_peer();
         let metadata = self.packages.and_then(|packages| packages.get(&metadata_key));
         let dep_path = snapshot_key.to_string();
-        let project_scope =
-            local_directory_scope(metadata, &metadata_key.suffix, self.project_scope.as_deref())
-                .or_else(|| {
-                    self.project_scope
-                        .as_deref()
-                        .filter(|_| self.uncached_builds.contains(&dep_path))
-                });
+        let project_scope = self.project_scope
+            .as_deref()
+            .filter(|_| self.uncached_builds.contains(&dep_path));
         let hex_digest = calc_graph_node_hash(
             &self.graph,
             &mut self.cache,
             &dep_path,
-            own_engine.as_deref().or(self.engine),
-            self.build_required_dep_paths.as_ref(),
+            own_engine.as_deref().or(self.target.engine),
+            pnpm_graph_hasher::BuildRequired {
+                dep_paths: self.build_required_dep_paths.as_ref(),
+                builds_run: self.runs_builds,
+                env_hash: self.target.cache_key.env_hash(),
+            },
             project_scope,
         );
         format_global_virtual_store_path(
@@ -323,7 +420,11 @@ pub(super) fn engine_gating_dep_paths(
 ) -> HashSet<String> {
     let built_dep_paths = snapshots
         .keys()
-        .filter(|key| policy.check(&key.without_peer().to_string()) == Some(true))
+        .filter(|key| {
+            policy
+                .check(&key.without_peer().to_string())
+                .unwrap_or(false)
+        })
         .map(ToString::to_string)
         .collect();
     pnpm_graph_hasher::build_required_dep_paths(graph, &built_dep_paths)
@@ -334,17 +435,22 @@ pub(super) fn engine_gating_dep_paths(
 pub(super) fn create_full_pkg_id(
     pkg_id_with_patch_hash: &PkgIdWithPatchHash,
     resolution: Option<&LockfileResolution>,
-    platform: &VariantPlatforms,
+    platform: &PlatformSelector,
 ) -> String {
     let resolution = match resolution {
-        Some(LockfileResolution::Variations(variations)) => variations
-            .select(platform.for_variations(variations))
-            .ok()
-            .flatten()
-            .map(|variant| &variant.resolution)
-            .or(resolution),
+        Some(LockfileResolution::Variations(variations)) => {
+            select_platform_variant(&variations.variants, platform)
+                .map(|variant| &variant.resolution)
+                .or(resolution)
+        }
         resolution => resolution,
     };
+    // A binary's download does not say how it is unpacked or which of its
+    // files are the commands, and both decide what the slot holds.
+    if let Some(LockfileResolution::Binary(binary)) = resolution {
+        let layout = serde_json::json!([binary.archive, binary.prefix, binary.bin]);
+        return format!("{pkg_id_with_patch_hash}:{}:{layout}", binary.integrity);
+    }
     if let Some(integrity) = resolution.and_then(LockfileResolution::integrity) {
         return format!("{pkg_id_with_patch_hash}:{integrity}");
     }
@@ -357,11 +463,6 @@ pub(super) fn create_full_pkg_id(
                 resolution,
             )
         }
-        // Directory / git / missing-metadata fall through to the bare
-        // id. The install path rejects these resolutions before the
-        // hash is consulted (see
-        // [`crate::InstallPackageBySnapshotError::UnsupportedResolution`]),
-        // so the value never actually drives a slot path on disk.
         _ => pkg_id_with_patch_hash.to_string(),
     }
 }

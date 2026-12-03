@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::path::{
+    Path,
+    PathBuf,
+};
 
 #[cfg(all(windows, test))]
 #[path = "mapped_drive_path/tests.rs"]
@@ -17,12 +20,96 @@ pub fn canonicalize_preserving_mapped_drive(path: &Path) -> std::io::Result<Path
     #[cfg(windows)]
     if is_unc_path(&canonical)
         && let Some(drive) = drive_letter(&absolute)
-        && let Some(remote) = mapped_drive(drive)
+        && let Some(remote) = pnpm_ffi_fs::mapped_drive_target(drive)
         && let Some(mapped) = mapped_drive_path(&canonical, drive, &remote)
     {
         return Ok(mapped);
     }
     Ok(canonical)
+}
+
+/// Whether `path` is on a network share: a UNC path, or a path on a drive
+/// letter mapped to a share. A relative path is resolved against the
+/// working directory first.
+#[cfg(windows)]
+pub(crate) fn is_on_network_drive(path: &Path) -> bool {
+    let absolute = std::path::absolute(path);
+    let path = absolute.as_deref().unwrap_or(path);
+    is_unc_path(path) || drive_letter(path).and_then(pnpm_ffi_fs::drive_is_mapped).unwrap_or(false)
+}
+
+/// The network share a path is on.
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NetworkShare {
+    /// A drive letter mapped to a share, in upper case.
+    Drive(char),
+    /// The `server\share` of a UNC path, in ASCII lower case.
+    Unc(std::ffi::OsString),
+}
+
+/// The share [`is_on_network_drive`] finds `path` on, with whether each
+/// drive letter is mapped looked up once per process by
+/// [`is_mapped_drive_cached`].
+#[cfg(windows)]
+pub(crate) fn network_share_cached(path: &Path) -> Option<NetworkShare> {
+    use std::path::{
+        Component,
+        Prefix,
+    };
+
+    let absolute = std::path::absolute(path);
+    let path = absolute.as_deref().unwrap_or(path);
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return None;
+    };
+    let drive = match prefix.kind() {
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+            let mut name = server.to_ascii_lowercase();
+            name.push(r"\");
+            name.push(share.to_ascii_lowercase());
+            return Some(NetworkShare::Unc(name));
+        }
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+            (letter as char).to_ascii_uppercase()
+        }
+        _ => return None,
+    };
+    is_mapped_drive_cached(drive).then_some(NetworkShare::Drive(drive))
+}
+
+/// [`pnpm_ffi_fs::drive_is_mapped`], looked up once per process for each
+/// drive letter.
+/// An install asks this for every link it writes, and the drive mappings
+/// don't change during one. A lookup that fails says nothing about the
+/// drive, so it isn't cached.
+#[cfg(windows)]
+fn is_mapped_drive_cached(drive: char) -> bool {
+    use std::sync::atomic::{
+        AtomicU8,
+        Ordering,
+    };
+
+    const UNKNOWN: u8 = 0;
+    const LOCAL: u8 = 1;
+    const NETWORK: u8 = 2;
+    static DRIVES: [AtomicU8; 26] = [const { AtomicU8::new(UNKNOWN) }; 26];
+
+    if !drive.is_ascii_uppercase() {
+        return false;
+    }
+    let slot = &DRIVES[usize::from(drive as u8 - b'A')];
+    match slot.load(Ordering::Relaxed) {
+        LOCAL => false,
+        NETWORK => true,
+        _ => match pnpm_ffi_fs::drive_is_mapped(drive) {
+            Some(network) => {
+                slot.store(if network { NETWORK } else { LOCAL }, Ordering::Relaxed);
+                network
+            }
+            None => false,
+        },
+    }
 }
 
 #[cfg(windows)]
@@ -50,36 +137,6 @@ fn drive_letter(path: &Path) -> Option<char> {
 }
 
 #[cfg(windows)]
-fn mapped_drive(letter: char) -> Option<PathBuf> {
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
-    use windows_sys::Win32::{
-        Foundation::ERROR_MORE_DATA, NetworkManagement::WNet::WNetGetConnectionW,
-    };
-
-    let drive_name = [letter as u16, u16::from(b':'), 0];
-    let mut remote_name = vec![0u16; 512];
-    let mut length = remote_name.len() as u32;
-    // SAFETY: The buffers are writable for the lengths passed to WNetGetConnectionW.
-    let mut result = unsafe {
-        WNetGetConnectionW(drive_name.as_ptr(), remote_name.as_mut_ptr(), &raw mut length)
-    };
-    if result == ERROR_MORE_DATA {
-        remote_name.resize(length as usize, 0);
-        // SAFETY: The resized buffer and length pointer are writable for this call.
-        result = unsafe {
-            WNetGetConnectionW(drive_name.as_ptr(), remote_name.as_mut_ptr(), &raw mut length)
-        };
-    }
-    if result != 0 {
-        return None;
-    }
-    let remote_length = remote_name
-        .iter()
-        .position(|unit| *unit == 0)?;
-    Some(PathBuf::from(OsString::from_wide(&remote_name[..remote_length])))
-}
-
-#[cfg(windows)]
 fn mapped_drive_path(path: &Path, drive: char, remote: &Path) -> Option<PathBuf> {
     let suffix = mapped_path_suffix(&remove_verbatim_unc_prefix(path), remote)?;
     Some(PathBuf::from(format!(r"{drive}:\")).join(suffix))
@@ -87,8 +144,10 @@ fn mapped_drive_path(path: &Path, drive: char, remote: &Path) -> Option<PathBuf>
 
 #[cfg(windows)]
 fn mapped_path_suffix(path: &Path, remote: &Path) -> Option<PathBuf> {
-    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
-    use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+    use std::os::windows::ffi::{
+        OsStrExt as _,
+        OsStringExt as _,
+    };
 
     let path: Vec<u16> = path.as_os_str().encode_wide().collect();
     let mut remote: Vec<u16> = remote
@@ -106,17 +165,7 @@ fn mapped_path_suffix(path: &Path, remote: &Path) -> Option<PathBuf> {
     {
         return None;
     }
-    // SAFETY: Both pointers address initialized UTF-16 slices for the lengths passed.
-    let equal = unsafe {
-        CompareStringOrdinal(
-            path.as_ptr(),
-            remote.len() as i32,
-            remote.as_ptr(),
-            remote.len() as i32,
-            1,
-        )
-    };
-    if equal != CSTR_EQUAL {
+    if !pnpm_ffi_fs::wide_names_equal_ignoring_case(&path[..remote.len()], &remote) {
         return None;
     }
     let mut suffix = remote.len();
@@ -131,7 +180,10 @@ fn mapped_path_suffix(path: &Path, remote: &Path) -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn remove_verbatim_unc_prefix(path: &Path) -> PathBuf {
-    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::os::windows::ffi::{
+        OsStrExt as _,
+        OsStringExt as _,
+    };
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     let prefix = [

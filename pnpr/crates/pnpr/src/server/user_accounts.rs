@@ -1,7 +1,27 @@
+pub(crate) use profile::post_profile;
+
+mod profile;
+
 use super::{
-    AppState, AuthedCaller, Body, Deserialize, Identity, Path, RegistryError, Response, State,
-    StatusCode, TargetRegistry, UpsertOutcome, Value, header, json, json_response,
-    private_no_cache, require_caller,
+    AppState,
+    AuthedCaller,
+    Body,
+    Deserialize,
+    Identity,
+    Path,
+    RegistryError,
+    Response,
+    State,
+    StatusCode,
+    TargetRegistry,
+    UpsertOutcome,
+    Value,
+    header,
+    json,
+    json_response,
+    parse_json_body,
+    private_no_cache,
+    require_caller,
 };
 use axum::response::IntoResponse;
 
@@ -16,7 +36,7 @@ fn strip_couchdb_user_prefix(user: &str) -> &str {
     user.strip_prefix("org.couchdb.user:").unwrap_or(user)
 }
 
-/// `PUT /-/user/{user}` — adduser / login. Accepts bare `/-/user/{name}` and
+/// `PUT /-/user/{user}`: adduser / login. Accepts bare `/-/user/{name}` and
 /// legacy `/-/user/org.couchdb.user:{name}`. Authenticates from the request
 /// body, not the caller's existing identity.
 pub(crate) async fn put_login(
@@ -61,15 +81,19 @@ pub(crate) async fn get_profile(
     private_no_cache(serve_profile(&identity))
 }
 
-/// `GET /-/user/{user}` — fetch a user document. Accepts bare `/-/user/{name}`
+/// `GET /-/user/{user}`: fetch a user document. Accepts bare `/-/user/{name}`
 /// and legacy `/-/user/org.couchdb.user:{name}`. Used by `npm owner add` to
 /// verify that the prospective maintainer exists before mutating the package
 /// document.
 pub(crate) async fn get_user(
+    AuthedCaller(identity): AuthedCaller,
     State(state): State<AppState>,
     TargetRegistry(_): TargetRegistry,
     Path(path): Path<UserPath>,
 ) -> Response {
+    if let Err(err) = require_caller(&identity, "user lookup") {
+        return private_no_cache(err.into_response());
+    }
     let name = strip_couchdb_user_prefix(&path.user);
     private_no_cache(match active_account_id(&state, name).await {
         Ok(Some(id)) => json_response(
@@ -88,7 +112,7 @@ pub(crate) async fn get_user(
 }
 
 async fn active_account_id(state: &AppState, name: &str) -> Result<Option<String>, RegistryError> {
-    let Some(id) = state.inner.identity.auth.users.account_id(name).await? else {
+    let Some(id) = state.inner.identity.auth.users.active_account_id(name).await? else {
         return Ok(None);
     };
     Ok((!super::scim::is_deprovisioned(state, &id)?).then_some(id))
@@ -110,7 +134,7 @@ pub(super) struct UserPath {
 /// * existing user, password matches → return 201 with `{ ok, token }`.
 /// * existing user, password wrong → 401.
 fn parse_registration_password(name: &str, body: &[u8]) -> Result<String, RegistryError> {
-    let body: Value = serde_json::from_slice(body).map_err(RegistryError::Json)?;
+    let body: Value = parse_json_body(body)?;
     let body_name = body
         .get("name")
         .and_then(Value::as_str)
@@ -159,21 +183,41 @@ pub(super) async fn add_user(
                 err,
                 RegistryError::Unauthenticated { .. } | RegistryError::Forbidden { .. },
             ) {
-                state.inner.identity.login_rate_limiter.record_failure(client_ip, name);
+                record_login_failure(state, client_ip, crate::audit::Actor::NONE, name);
             }
             return err.into_response();
         }
     };
+    let actor = crate::audit::Actor { id: &id, name: &username };
     if matches!(outcome, UpsertOutcome::Created) {
-        tracing::info!(
-            target: "pnpr::audit",
-            action = "user.register",
-            actor = %username,
+        crate::audit!(
+            actor,
+            "user.register",
             user = %username,
+            user_id = %id,
             "user account registered",
         );
     }
+    crate::audit!(actor, "auth.sign_in", method = "password", "signed in");
     user_upsert_response(outcome, &username, &id, &token)
+}
+
+/// Count a refused password login of `user` against the login rate limit, and
+/// audit it.
+pub(super) fn record_login_failure(
+    state: &AppState,
+    client_ip: Option<std::net::IpAddr>,
+    actor: crate::audit::Actor<'_>,
+    user: &str,
+) {
+    state.inner.identity.login_rate_limiter.record_failure(client_ip, user);
+    crate::audit!(
+        actor,
+        "auth.login_failed",
+        user = %user,
+        method = "password",
+        "login failed",
+    );
 }
 
 fn user_upsert_response(outcome: UpsertOutcome, username: &str, id: &str, token: &str) -> Response {
@@ -202,30 +246,38 @@ async fn log_in(
     if let Some(id) = users.account_id(name).await?
         && super::scim::is_deprovisioned(state, &id)?
     {
-        return Err(deprovisioned(name));
+        return Err(deprovisioned(name.to_owned()));
     }
-    let (outcome, id) = users.add_or_login(name, password).await?;
-    let token = state.inner.identity.auth.tokens.issue(&id).await?;
+    let expires_at = super::tokens::unrequested_token_expiry(state, pnpr_auth::unix_millis());
+    let new_token = pnpr_auth::NewToken::new().with_expires_at(Some(expires_at));
+    let (outcome, id, token) =
+        match state.inner.identity.auth.password_login(name, password, new_token).await {
+            Err(RegistryError::TooManyUsers { .. }) => {
+                pnpr_auth::dummy_verify(password, pnpr_auth::DEFAULT_BCRYPT_COST).await;
+                return Err(RegistryError::Unauthenticated { resource: format!("user {name:?}") });
+            }
+            result => result?,
+        };
     if super::scim::is_deprovisioned(state, &id)? {
         state.inner.identity.auth.tokens.revoke_by_raw(&token).await?;
-        return Err(deprovisioned(name));
+        return Err(deprovisioned(name.to_owned()));
     }
-    let Some(current_name) = users.account_name(&id).await? else {
+    let Some(current_name) = users.active_account_name(&id).await? else {
         state.inner.identity.auth.tokens.revoke_by_raw(&token).await?;
         return Err(RegistryError::Unauthenticated { resource: format!("account {id:?}") });
     };
     Ok((outcome, current_name, id, token))
 }
 
-fn deprovisioned(name: &str) -> RegistryError {
+fn deprovisioned(name: String) -> RegistryError {
     RegistryError::Forbidden {
-        user: name.to_string(),
+        user: name,
         action: "sign in to",
         resource: "this account, which an identity provider deprovisioned".to_string(),
     }
 }
 
-/// `GET /-/whoami` — return the username of the caller, or 401 if
+/// `GET /-/whoami`: return the username of the caller, or 401 if
 /// the request is anonymous. `npm whoami` reads this. The check is
 /// pure auth: no per-package policy applies, so anonymous always
 /// gets 401 even when `$all` would let it through for packument
@@ -238,7 +290,7 @@ pub(super) fn serve_whoami(identity: &Identity) -> Response {
     json_response(StatusCode::OK, &json!({ "username": username }))
 }
 
-/// `GET /-/npm/v1/user` — return the profile of the authenticated
+/// `GET /-/npm/v1/user`: return the profile of the authenticated
 /// caller. `npm profile get` reads this. pnpr doesn't track email,
 /// 2FA, or anything beyond the username; the absent fields surface
 /// as their zero-value defaults so the npm CLI's table renderer

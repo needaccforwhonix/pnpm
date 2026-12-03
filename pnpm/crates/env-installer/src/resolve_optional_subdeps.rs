@@ -9,10 +9,25 @@ use crate::{
     ConfigDepError,
     manifest_lockfile::package_metadata,
     options::ConfigDepsInstallOptions,
-    resolve_and_install_config_deps::{assert_no_policy_violation, resolve_options},
+    resolve_and_install_config_deps::{
+        assert_no_policy_violation,
+        resolve_options,
+    },
+    resolve_platforms::OptionalPackageFilter,
 };
-use pnpm_lockfile::{EnvLockfile, PackageKey, PkgName, PkgVerPeer, SnapshotDepRef, SnapshotEntry};
-use pnpm_resolving_resolver_base::{ResolveResult, Resolver, WantedDependency};
+use pnpm_lockfile::{
+    EnvLockfile,
+    PackageKey,
+    PkgName,
+    PkgVerPeer,
+    SnapshotDepRef,
+    SnapshotEntry,
+};
+use pnpm_resolving_resolver_base::{
+    ResolveResult,
+    Resolver,
+    WantedDependency,
+};
 use std::collections::HashMap;
 
 /// Resolve `parent_manifest.optionalDependencies` and record each into
@@ -35,6 +50,7 @@ pub async fn resolve_optional_subdeps(
         return Ok(None);
     }
 
+    let filter = OptionalPackageFilter::new(env_lockfile, parent_name, parent_manifest, opts);
     let mut resolved: HashMap<PkgName, SnapshotDepRef> = HashMap::new();
     for (subdep_name, subdep_spec) in optional_deps {
         let subdep_spec = subdep_spec.as_str().unwrap_or_default();
@@ -48,6 +64,9 @@ pub async fn resolve_optional_subdeps(
 
         let (subdep_version, result) =
             resolve_subdep(resolver, opts, parent_name, subdep_name, subdep_spec).await?;
+        if !filter.admits(subdep_name, result.package.manifest.as_deref(), opts) {
+            continue;
+        }
         record_optional_subdep(env_lockfile, opts, subdep_name, &subdep_version, &result)?;
 
         let ver_peer = subdep_version
@@ -75,7 +94,6 @@ fn record_optional_subdep(
     subdep_version: &str,
     result: &ResolveResult,
 ) -> Result<(), ConfigDepError> {
-    let registry = opts.verification.pick_registry(subdep_name);
     let pkg_key: PackageKey = format!("{subdep_name}@{subdep_version}")
         .parse()
         .map_err(|_| ConfigDepError::BadConfigDep {
@@ -86,8 +104,14 @@ fn record_optional_subdep(
 
     env_lockfile.packages.insert(
         pkg_key.clone(),
-        package_metadata(subdep_name, subdep_version, result, registry, false)
-            .map_err(ConfigDepError::LockfileForm)?,
+        package_metadata(
+            subdep_name,
+            subdep_version,
+            result,
+            opts.verification.tarball_url_options(subdep_name),
+            false,
+        )
+        .map_err(ConfigDepError::LockfileForm)?,
     );
     env_lockfile.snapshots
         .entry(pkg_key)

@@ -1,15 +1,30 @@
 //! Production [`GitProbe`] and [`GitCommandRunner`] implementations.
 
 use crate::{
-    git_resolver::{GitProbe, ProbeFuture},
+    git_resolver::{
+        GitProbe,
+        ProbeFuture,
+    },
     pinned_remote::pinned_git_config,
     process::Command,
-    resolve_ref::{GitCommandRunner, GitRunError},
+    resolve_ref::{
+        GitCommandRunner,
+        GitRunError,
+    },
 };
 
-use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    path::PathBuf,
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
 
-use pnpm_network::{AddressGuard, ThrottledClient};
+use pnpm_network::{
+    AddressGuard,
+    ThrottledClient,
+};
 use reqwest::StatusCode;
 
 /// Production [`GitProbe`]: issues the HEAD via the install-wide
@@ -18,8 +33,8 @@ use reqwest::StatusCode;
 pub struct RealGitProbe {
     pub http_client: Arc<ThrottledClient>,
     /// Per-attempt deadline, overriding the client's much larger
-    /// `fetchTimeout`. The probe only gates an optimization — failure
-    /// falls back to a `type: git` resolution that always works — so
+    /// `fetchTimeout`. The probe only gates an optimization, failure
+    /// falls back to a `type: git` resolution that always works, so
     /// an archive endpoint a firewall blackholes (reachable
     /// `github.com`, blocked `codeload.github.com`) must cost seconds,
     /// not attempts × `fetchTimeout`.
@@ -38,7 +53,8 @@ impl GitProbe for RealGitProbe {
         Box::pin(async move {
             let mut delay = Duration::from_millis(500);
             for attempt in 0..3 {
-                if let Some(verdict) = probe_verdict(self.head_status(url).await) {
+                let Ok(status) = self.head_status(url).await else { return false };
+                if let Some(verdict) = probe_verdict(status) {
                     return verdict;
                 }
                 if attempt < 2 {
@@ -52,17 +68,22 @@ impl GitProbe for RealGitProbe {
 }
 
 impl RealGitProbe {
-    async fn head_status(&self, url: &str) -> Option<StatusCode> {
+    async fn head_status(&self, url: &str) -> reqwest::Result<Option<StatusCode>> {
         // Scoped so the throttle permit is released before any backoff sleep
         // the caller does.
-        let guard = self.http_client.acquire_for_url(url).await;
-        guard
+        let guard = self.http_client
+            .acquire_for_url(url)
+            .await
+            .inspect_err(
+                |error| tracing::warn!(%error, "Cannot configure the git archive probe"),
+            )?;
+        Ok(guard
             .head(url)
             .timeout(self.head_timeout)
             .send()
             .await
             .map(|response| response.status())
-            .ok()
+            .ok())
     }
 }
 

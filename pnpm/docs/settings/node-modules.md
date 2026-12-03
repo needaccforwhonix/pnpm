@@ -14,14 +14,41 @@ sidebar_label: "node_modules & hoisting"
 The directory in which dependencies will be installed (instead of
 `node_modules`).
 
+In a workspace, a relative path is used inside every project. An absolute path,
+or one that starts with `..`, is the root project's directory only. Every other
+project uses a directory named after its last part, such as `vendor` for
+`../vendor`.
+
 ### nodeLinker
 
 * Default: **isolated**
-* Type: **isolated**, **hoisted**, **pnp**, **loaded**, or a loaded-linker object
+* Type: **isolated**, **hoisted**, **pnp**, **loaded**, or a linker object
 
-Defines what linker should be used for installing Node packages. The existing scalar values remain supported. The experimental loaded linker also accepts an object with `type: loaded` and an optional `excluded` list. Other linker object forms are not supported yet.
+Defines what linker should be used for installing Node packages. Scalar values remain supported. Object values select a linker with `type` and group linker-specific options with it.
 
-Configuration sources replace the whole `nodeLinker` value. A higher-priority scalar or an object without `excluded` clears exclusions from lower-priority sources. The environment variable `PNPM_CONFIG_NODE_LINKER` and `--config.node-linker` accept the object as JSON.
+Configuration sources replace the selected linker. Options provided by a higher-priority object override the same options from lower-priority sources. Flat settings such as `hoistPattern`, `publicHoistPattern`, and `hoistingLimits` remain supported as aliases. When a source sets both a flat setting and its object form, the object form wins. The environment variable `PNPM_CONFIG_NODE_LINKER` and `--config.node-linker` accept the object as JSON.
+
+An omitted or `null` `hoist`, `public`, `private`, or `hoistingLimits` keeps the value from lower-priority sources. An explicit `shamefullyHoist` replaces the public patterns, whichever source sets it. An empty pattern list disables hoisting to that destination. If both `public` and `private` patterns match a package, the public pattern takes precedence.
+
+The isolated linker accepts `hoist` as a boolean or as an object with `public` and `private` pattern lists. `true` selects the defaults, `public: []` and `private: ['*']`. `false` disables both. Public patterns take precedence when both lists match. Negations apply within each list, and packages matching neither list are not hoisted.
+
+```yaml title="pnpm-workspace.yaml"
+nodeLinker:
+  type: isolated
+  hoist:
+    public: []
+    private: ['*']
+```
+
+The hoisted linker accepts `hoistingLimits`:
+
+```yaml title="pnpm-workspace.yaml"
+nodeLinker:
+  type: hoisted
+  hoistingLimits: projects
+```
+
+The loaded linker accepts an `excluded` list. The list replaces lower-priority exclusions, and an omitted list clears them. Other linker types reject options they do not support.
 
 * **isolated** - dependencies are symlinked from a virtual store at `node_modules/.pnpm`.
 * **hoisted** - a flat `node_modules` without symlinks is created. Same as the `node_modules` created by npm or Yarn Classic. pnpm hoists with Yarn's hoisting algorithm. Legitimate reasons to use this setting:
@@ -33,6 +60,8 @@ Configuration sources replace the whole `nodeLinker` value. A higher-priority sc
 your linker.
 
 * **loaded** - experimental loading directly from the content-addressable store. pnpm preloads its Node.js loader for scripts and commands. Selected compatibility packages and their dependency trees use the global virtual store. See [Experimental store loader](../store-loader.md).
+
+With `nodeLinker: pnp`, pnpm writes `.pnp.cjs` beside the lockfile, including when [`lockfileDir`](./store.md#lockfiledir) is configured. `pnpm run` and `pnpm exec` load it automatically. `pnpm install` recreates a missing loader. CommonJS resolution respects package `exports` and `require.resolve()` lookup paths.
 
 [pnp]: https://yarnpkg.com/features/pnp
 [--preserve-symlinks]: https://nodejs.org/api/cli.html#cli_preserve_symlinks
@@ -348,13 +377,15 @@ In the central virtual store, each package is hard linked into a directory whose
 
 > This should not be confused with the global content-addressable store. The actual package files are still hard linked from the content-addressable store, but instead of being linked directly into `node_modules/.pnpm`, they are linked into the global virtual store.
 
+pnpm shares dependency build output across checkouts by default. A build can read workspace files, tools, or environment variables that are not part of its cache key, so a later checkout can reuse output produced by the first. Add a package to [`sideEffectsCache.exclude`](./build.md#sideeffectscacheexclude) when each checkout must build it separately. Its dependents also get checkout-specific directories.
+
 Using a global virtual store can speed up installations when a warm cache is available. However, in CI environments (where caches are typically absent), it may slow down installation.
 
 :::important
 
 To support hoisted dependencies when using a global virtual store, pnpm relies on the `NODE_PATH` environment variable. This allows Node.js to resolve packages from the hoisted `node_modules` directory. Node.js does not respect `NODE_PATH` for ESM imports, so every process pnpm spawns for the project (`pnpm run`, `pnpm exec`, lifecycle scripts, and the tools `pnpm dlx` runs) receives both `NODE_PATH` and a `NODE_OPTIONS` `--import` flag that registers a resolve hook restoring `NODE_PATH` lookups for ESM. A dependency that imports a package **not declared in its own `package.json`** (which is considered bad practice) resolves for CommonJS and ESM alike.
 
-Two things fall outside that: a `node` process you start yourself rather than through pnpm, and a project that sets [`extendNodePath`](./other.md#extendnodepath) to `false`, which turns the whole `NODE_PATH` mechanism off and takes the resolve hook with it. Use [packageExtensions] to declare the missing dependencies if you need them to resolve in either case.
+When you start `node` outside pnpm, or set [`extendNodePath`](./other.md#extendnodepath) to `false`, pnpm does not add the global virtual store's `NODE_PATH` entries or ESM resolve hook to the process environment. Use [packageExtensions] to declare missing dependencies in either case. This also helps [TypeScript resolve undeclared imports](../global-virtual-store.md#limitations).
 
 :::
 
@@ -387,6 +418,8 @@ Tells pnpm which packages should be hoisted to `node_modules/.pnpm/node_modules`
 default, all packages are hoisted - however, if you know that only some flawed
 packages have phantom dependencies, you can use this option to exclusively hoist
 the phantom dependencies (recommended).
+
+With the default virtual store, adding a direct dependency to the workspace root removes its hidden hoist link on the next full install. An external virtual store can keep the link to resolve that dependency.
 
 For instance:
 
@@ -490,13 +523,13 @@ root of `node_modules`, you can set this to `true` to hoist them for you.
 ### hoistingLimits
 
 * Default: **none**
-* Type: **none**, **workspaces**, **dependencies**
+* Type: **none**, **projects**, **dependencies**
 
 Controls how far dependencies are hoisted when using `nodeLinker: hoisted`. This setting mirrors Yarn's `nmHoistingLimits`.
 
 * **none** - hoist as far as possible (the default).
-* **workspaces** - hoist only as far as each workspace package, preventing dependencies from being hoisted above the workspace package that depends on them.
-* **dependencies** - hoist only up to each workspace package's direct dependencies, preventing transitive dependencies from being hoisted into the workspace package's `node_modules`.
+* **projects** - hoist only as far as each workspace project, preventing dependencies from being hoisted above the project that depends on them. pnpm also accepts its earlier name, `workspaces`.
+* **dependencies** - hoist only up to each workspace project's direct dependencies, preventing transitive dependencies from being hoisted into the project's `node_modules`.
 
 ### externalDependencies
 

@@ -1,10 +1,22 @@
-use super::{get_bins_from_package_manifest, pkg_owns_bin};
-use crate::{capabilities::Host, path_util::lexical_normalize};
+use super::{
+    get_bins_from_package_manifest,
+    pkg_owns_bin,
+};
+use crate::{
+    capabilities::Host,
+    path_util::lexical_normalize,
+};
 use pipe_trait::Pipe;
 use serde_json::json;
 use std::{
-    fs::{create_dir_all, write as write_file},
-    path::{Path, PathBuf},
+    fs::{
+        create_dir_all,
+        write as write_file,
+    },
+    path::{
+        Path,
+        PathBuf,
+    },
 };
 use tempfile::tempdir;
 
@@ -208,6 +220,9 @@ fn directories_bin_walks_files_recursively() {
     let bin_dir = pkg.join("bin-dir");
     create_dir_all(bin_dir.join("subdir")).unwrap();
     write_file(bin_dir.join("rootBin.js"), "").unwrap();
+    create_dir_all(bin_dir.join(".hidden")).unwrap();
+    write_file(bin_dir.join(".hidden/nested"), "").unwrap();
+    write_file(bin_dir.join(".gitkeep"), "").unwrap();
     write_file(bin_dir.join("subdir/subBin.js"), "").unwrap();
 
     let manifest = json!({
@@ -368,6 +383,23 @@ fn reserved_relative_bin_names_are_rejected() {
     let commands = get_bins_from_package_manifest::<Host>(&manifest, Path::new("/p"));
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0].name, "good");
+}
+
+#[test]
+fn bin_names_reserved_for_the_files_of_pnpm_are_rejected() {
+    let manifest = json!({
+        "name": "malicious",
+        "version": "1.0.0",
+        "bin": {
+            ".pnpm-shim-v1-tool-target": "target.js",
+            ".pnpm-exe-link-v1-tool": "link.js",
+            ".PNPM-exe-link-v1-tool": "uppercase.js",
+            ".pnpmfile": "good.js",
+        },
+    });
+    let commands = get_bins_from_package_manifest::<Host>(&manifest, Path::new("/p"));
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].name, ".pnpmfile");
 }
 
 /// [`lexical_normalize`] drops `.` (`CurDir`) segments. This is a direct

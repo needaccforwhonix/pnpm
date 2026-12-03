@@ -1,6 +1,13 @@
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::HashSet,
+    path::Path,
+};
 
-use super::{super::map_frozen_lockfile_error, InstallError, settled::Settled};
+use super::{
+    super::map_frozen_lockfile_error,
+    InstallError,
+    settled::Settled,
+};
 
 async fn detect_host(
     settled: &Settled<'_, '_>,
@@ -44,8 +51,7 @@ async fn compute_frozen_skip_set(
         lockfile,
         settled.mode.included,
         settled.install.context.config.peer_edge_options(),
-    )
-    .linking_for(settled.owned.projects.supported_architectures.as_ref());
+    );
     let seed = if settled.install.context.config.force {
         pnpm_deps_restorer::SkippedSnapshots::default()
     } else {
@@ -126,20 +132,19 @@ async fn local_tarballs_changed(settled: Settled<'_, '_>) -> bool {
     if !has_local_tarball(lockfile) {
         return false;
     }
+    match settled.owned.resolution.local_filesystem_policy {
+        pnpm_resolving_local_resolver::LocalFilesystemPolicy::HostFilesystem(_) => {}
+        pnpm_resolving_local_resolver::LocalFilesystemPolicy::WorkspaceOnly => return true,
+    }
     let workspace_root = settled.projects.workspace.dirs.workspace_root.clone();
     let kind = lockfile.integrity_target().into();
     let groups = crate::GroupSelection::classify(
         lockfile,
         settled.mode.included,
         settled.install.context.config.peer_edge_options(),
-    )
-    .linking_for(settled.owned.projects.supported_architectures.as_ref());
-    // A variant with dependencies of its own is wired as its own snapshot,
-    // so the walk follows the variant the install links.
-    let selected =
-        pnpm_deps_restorer::with_selected_variant_snapshots(lockfile, &groups.walked_platform());
+    );
     let resolutions: Vec<_> = crate::collect_reachable(
-        selected.as_ref().unwrap_or(lockfile),
+        lockfile,
         &workspace_root,
         &installed_importer_ids(settled, lockfile),
         &groups,
@@ -201,7 +206,12 @@ fn installed_importer_ids(
     let hoisted_prior = settled.loaded.current
         .as_ref()
         .filter(|_| settled.install.execution.node_linker == pnpm_config::NodeLinker::Hoisted);
-    crate::install::materialize::initial_materialization_ids(lockfile, requested, hoisted_prior)
+    crate::install::materialize::initial_materialization_ids(
+        lockfile,
+        requested,
+        Some(&settled.projects.scope.importers.real_importer_ids),
+        hoisted_prior,
+    )
 }
 
 /// Whether any package resolves to a tarball on the local filesystem, the

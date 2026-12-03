@@ -2,19 +2,39 @@
 //! root manifest's include index declares.
 
 use super::{
-    Manifest, UpdateWorkspaceManifestError, UpdateWorkspaceManifestOptions,
-    WORKSPACE_MANIFEST_FILENAME, edit_manifest_file, read_if_present, read_manifest_at,
-    write_atomic, write_or_remove_manifest,
+    Manifest,
+    UpdateWorkspaceManifestError,
+    UpdateWorkspaceManifestOptions,
+    WORKSPACE_MANIFEST_FILENAME,
+    edit_manifest_file,
+    read_if_present,
+    read_manifest_at,
+    write_atomic,
+    write_or_remove_manifest,
 };
-use pnpm_catalogs_types::{Catalogs, DEFAULT_CATALOG_NAME};
+use pnpm_catalogs_types::{
+    Catalogs,
+    DEFAULT_CATALOG_NAME,
+};
 use pnpm_workspace::{
-    INCLUDE_KEY, IncludeError, IncludeSource, SettingOwner, SettingSlot, WorkspaceIncludes,
-    canonical_setting_name, rebase_path, rebase_setting, rebase_specifier,
+    INCLUDE_KEY,
+    IncludeError,
+    IncludeSource,
+    SettingOwner,
+    SettingSlot,
+    WorkspaceIncludes,
+    canonical_setting_name,
+    rebase_path,
+    rebase_setting,
+    rebase_specifier,
 };
 use std::{
     collections::HashMap,
     fs,
-    path::{Path, PathBuf},
+    path::{
+        Path,
+        PathBuf,
+    },
 };
 
 /// A file a workspace setting can be written to.
@@ -72,7 +92,7 @@ impl ManifestTarget {
 /// The workspace manifest of a directory and the files it includes.
 pub(crate) struct WorkspaceManifests {
     root: PathBuf,
-    includes: Option<WorkspaceIncludes>,
+    pub(crate) includes: Option<WorkspaceIncludes>,
     /// The merged settings, when the root manifest has an include index.
     pub(crate) merged_text: Option<String>,
 }
@@ -208,10 +228,12 @@ pub(crate) fn read_owning_manifest(
 pub(crate) fn update_included_manifests(
     manifests: &WorkspaceManifests,
     opts: &UpdateWorkspaceManifestOptions<'_>,
+    pruned: &mut crate::PrunedExclusions,
 ) -> Result<(), UpdateWorkspaceManifestError> {
     let merged = manifests.merged_text
         .as_deref()
-        .map(|text| Manifest::parse(Some(text)))
+        .map(Some)
+        .map(Manifest::parse)
         .transpose()
         .map_err(|source| UpdateWorkspaceManifestError::Parse {
             path: manifests.root.clone(),
@@ -233,7 +255,7 @@ pub(crate) fn update_included_manifests(
             },
             ..*opts
         };
-        if let Some(manifest) = edit_manifest_file(&target, &file_opts, merged.as_ref())? {
+        if let Some(manifest) = edit_manifest_file(&target, &file_opts, merged.as_ref(), pruned)? {
             edited.push((target, manifest));
         }
     }

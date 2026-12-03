@@ -1,10 +1,17 @@
 use super::{
     super::{
         Decision,
-        manifest_agreement::{LinkedPackagesContext, linked_packages_are_up_to_date},
+        manifest_agreement::{
+            LinkedPackagesContext,
+            linked_packages_are_up_to_date,
+        },
     },
-    backdate_validated_files, check, isolated_included, linked_sibling_decision,
-    setup_fresh_install_with_config, write_state,
+    backdate_validated_files,
+    check,
+    isolated_included,
+    linked_sibling_decision,
+    setup_fresh_install_with_config,
+    write_state,
 };
 use crate::install_state::settings::current_settings;
 use indexmap::IndexMap;
@@ -12,7 +19,10 @@ use pnpm_config::Config;
 use pnpm_lockfile::Lockfile;
 use pnpm_package_manifest::PackageManifest;
 use pnpm_workspace_state::ProjectEntry;
-use std::{collections::BTreeMap, fs};
+use std::{
+    collections::BTreeMap,
+    fs,
+};
 use tempfile::tempdir;
 
 /// A `pnpm.overrides` entry mapping to a local file spec must bail the
@@ -144,7 +154,7 @@ fn returns_skipped_when_overrides_drift() {
     );
     assert!(matches!(decision, Decision::Skipped { reason } if reason.contains("settings")));
 }
-/// Drift in `dedupePeers` invalidates the cached state — the condition
+/// Drift in `dedupePeers` invalidates the cached state, the condition
 /// the optimistic-repeat-install gate checks here.
 #[test]
 fn returns_skipped_when_dedupe_peers_drift() {
@@ -401,4 +411,21 @@ fn a_publish_directory_at_another_project_root_keeps_that_project_manifest() {
     let context = LinkedPackagesContext::new(&config, &project_manifests);
 
     assert_eq!(context.linked_version(&b_dir).as_deref(), Some("2.0.0"));
+}
+
+#[test]
+fn linked_version_reads_a_yaml_or_json5_manifest_from_disk() {
+    let dir = tempdir().unwrap();
+    let config = Config::new();
+    let context = LinkedPackagesContext::new(&config, &[]);
+    for (basename, text) in [
+        ("package.yaml", "name: linked\nversion: 2.0.0\n"),
+        ("package.json5", "{name: 'linked', version: '2.0.0'}"),
+    ] {
+        let linked_dir = dir.path().join(basename);
+        fs::create_dir_all(&linked_dir).unwrap();
+        fs::write(linked_dir.join(basename), text).unwrap();
+
+        assert_eq!(context.linked_version(&linked_dir).as_deref(), Some("2.0.0"), "{basename}");
+    }
 }

@@ -1,16 +1,34 @@
-//! `pacquet env` — the deprecated Node.js-only front end to
+//! `pacquet env`: the deprecated Node.js-only front end to
 //! [`super::runtime`], kept because pnpm still ships it.
 
-use super::{add::AddRequest, global::handle_global_add, registry_client::build_registry_client};
+pub(crate) use remove::{
+    cleanup_bin_links_for_removed_targets,
+    cleanup_pnpm_home_without_stale_current,
+    remove_global_node_install,
+};
+
+use super::{
+    add::AddRequest,
+    global::handle_global_add,
+    registry_client::build_registry_client,
+    view::node_mirror,
+};
 use clap::Args;
-use derive_more::{Display, Error};
+use derive_more::{
+    Display,
+    Error,
+};
 use miette::Diagnostic;
-use pnpm_config::{Config, Tool};
+use pnpm_config::Config;
 use pnpm_engine_runtime_node_resolver::{
-    get_node_mirror, parse_node_specifier, resolve_node_versions_with_auth,
+    parse_node_specifier,
+    resolve_node_versions_with_auth,
 };
 use pnpm_registry::RangeSpecStyle;
-use pnpm_reporter::{Reporter, emit_global_warning};
+use pnpm_reporter::{
+    Reporter,
+    emit_global_warning,
+};
 use std::path::Path;
 
 /// Manage Node.js versions.
@@ -84,8 +102,8 @@ pub enum EnvError {
 
 /// What [`EnvArgs`] resolved its parameters to.
 ///
-/// The subcommands need different resources — the global config and
-/// the install pipeline versus a registry client — so parsing is split
+/// The subcommands need different resources (the global config and
+/// the install pipeline versus a registry client) so parsing is split
 /// from running and the dispatcher picks the path.
 #[derive(Debug)]
 pub enum EnvSubcommand {
@@ -116,7 +134,8 @@ impl EnvArgs {
         let versions: Vec<String> = self.params
             .iter()
             .skip(1)
-            .map(|version| version.trim().to_string())
+            .map(|version| version.trim())
+            .map(std::string::ToString::to_string)
             .filter(|version| !version.is_empty())
             .collect();
         if versions.is_empty() {
@@ -161,6 +180,7 @@ impl EnvArgs {
         Box::pin(handle_global_add::<Reporter>(
             config,
             std::slice::from_ref(&request),
+            &[],
             RangeSpecStyle::Major,
             config.supported_architectures.clone(),
             // A runtime install has no user packages, so no `--allow-build`.
@@ -173,19 +193,13 @@ impl EnvArgs {
     /// Oldest first, so the newest version ends up next to the prompt.
     ///
     /// An absent selector reads as the empty one, which the mirror
-    /// resolver treats as `latest` — a bare `pnpm env list` prints the
+    /// resolver treats as `latest`, a bare `pnpm env list` prints the
     /// newest version alone, not the whole index. Verified against the
     /// TypeScript CLI, which passes `''` rather than `undefined`.
     pub async fn run_list(version_spec: Option<String>, config: &Config) -> miette::Result<String> {
         let specifier = parse_node_specifier(version_spec.as_deref().unwrap_or_default())
             .map_err(miette::Report::new)?;
-        let channels = config.tool_channel_mirrors(Tool::Node);
-        let mirror = get_node_mirror(
-            config.tool_mirror(Tool::Node),
-            channels.get(&specifier.release_channel).map(String::as_str),
-            Some(&config.node_download_mirrors),
-            &specifier.release_channel,
-        );
+        let mirror = node_mirror(config, &specifier.release_channel);
         let http_client = build_registry_client(config)?;
         let mut versions = resolve_node_versions_with_auth(
             &http_client,

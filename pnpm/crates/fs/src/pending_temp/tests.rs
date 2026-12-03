@@ -1,7 +1,33 @@
-use super::{ACTIVE_WALKS, remove_pending_temp_files, track_temp_file};
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test setup starts processes the executor does not run"
+)]
+use super::{
+    PendingTempFile,
+    PendingTempFiles,
+    remove_pending_temp_files,
+    track_temp_file,
+};
+#[cfg(unix)]
+use command_extra::CommandExtra;
 use std::{
     fs,
-    sync::{Mutex, atomic::Ordering},
+    io,
+    path::Path,
+    sync::{
+        Arc,
+        Mutex,
+        atomic::{
+            AtomicBool,
+            Ordering,
+        },
+        mpsc,
+    },
+    thread,
+    time::{
+        Duration,
+        Instant,
+    },
 };
 
 /// The registry is process-global and `cargo test` runs these tests on
@@ -11,6 +37,12 @@ use std::{
 /// this is test-only serialization.)
 static LOCK: Mutex<()> = Mutex::new(());
 
+/// Register a temp file the test has already staged.
+fn track_staged(path: &Path) -> PendingTempFile {
+    let (guard, ()) = track_temp_file(path, || Ok(())).expect("track the staged temp file");
+    guard
+}
+
 #[test]
 fn pending_temp_file_is_unlinked_by_cleanup() {
     let _lock = LOCK.lock().expect("registry test lock");
@@ -18,7 +50,7 @@ fn pending_temp_file_is_unlinked_by_cleanup() {
     let temp = dir.path().join(".pnpm-lock.yaml.123.0.tmp");
     fs::write(&temp, "partial lockfile").expect("stage temp file");
 
-    let _guard = track_temp_file(&temp);
+    let _guard = track_staged(&temp);
     remove_pending_temp_files();
 
     assert!(!temp.exists(), "registered temp file should be unlinked: {temp:?}");
@@ -31,7 +63,7 @@ fn released_temp_file_survives_cleanup() {
     let temp = dir.path().join(".pnpm-lock.yaml.123.1.tmp");
     fs::write(&temp, "published").expect("stage temp file");
 
-    drop(track_temp_file(&temp));
+    drop(track_staged(&temp));
     remove_pending_temp_files();
 
     assert!(temp.exists(), "a released temp file belongs to the writer again: {temp:?}");
@@ -46,16 +78,19 @@ fn released_slot_is_reused() {
     fs::write(&first, "1").expect("stage first temp file");
     fs::write(&second, "2").expect("stage second temp file");
 
-    drop(track_temp_file(&first));
-    let _guard = track_temp_file(&second);
+    drop(track_staged(&first));
+    let _guard = track_staged(&second);
     remove_pending_temp_files();
 
     assert!(first.exists(), "released slot must not be unlinked: {first:?}");
     assert!(!second.exists(), "reused slot must be unlinked: {second:?}");
 }
 
+/// A write that publishes its temp file while a cleanup walk is running
+/// releases its slot from inside that walk, which is the shape the signal
+/// handler creates. The slot has to come back usable afterwards.
 #[test]
-fn slot_released_during_a_walk_stays_usable() {
+fn a_slot_released_during_a_cleanup_stays_usable() {
     let _lock = LOCK.lock().expect("registry test lock");
     let dir = tempfile::tempdir().expect("tempdir");
     let first = dir.path().join("first.tmp");
@@ -63,31 +98,29 @@ fn slot_released_during_a_walk_stays_usable() {
     fs::write(&first, "1").expect("stage first temp file");
     fs::write(&second, "2").expect("stage second temp file");
 
-    // A walk in progress keeps the released path alive rather than freeing
-    // it under the walker; the slot itself is free for the next write.
-    ACTIVE_WALKS.fetch_add(1, Ordering::SeqCst);
-    drop(track_temp_file(&first));
-    ACTIVE_WALKS.fetch_sub(1, Ordering::SeqCst);
-    let _guard = track_temp_file(&second);
+    let mut guard = Some(track_staged(&first));
+    remove_pending_temp_files();
+    guard.take();
+
+    let _guard = track_staged(&second);
     remove_pending_temp_files();
 
-    assert!(first.exists(), "released slot must not be unlinked: {first:?}");
-    assert!(!second.exists(), "reused slot must be unlinked: {second:?}");
+    assert!(!first.exists(), "a registered temp file is unlinked: {first:?}");
+    assert!(!second.exists(), "the reused slot is unlinked: {second:?}");
 }
 
 #[cfg(unix)]
 #[test]
 fn die_from_signal_does_not_dump_core() {
     use std::{
-        env, io,
-        os::unix::process::{CommandExt, ExitStatusExt},
-        path::Path,
+        env,
+        os::unix::process::ExitStatusExt,
         process::Command,
     };
 
     const CHILD_TEMP_ENV: &str = "PNPM_FS_DIE_FROM_SIGNAL_TEMP";
     if let Some(temp) = env::var_os(CHILD_TEMP_ENV) {
-        let _guard = track_temp_file(Path::new(&temp));
+        let _guard = track_staged(Path::new(&temp));
         super::die_from_signal(libc::SIGABRT);
     }
 
@@ -95,44 +128,164 @@ fn die_from_signal_does_not_dump_core() {
     let temp = dir.path().join(".pnpm-lock.yaml.123.2.tmp");
     fs::write(&temp, "partial lockfile").expect("stage temp file");
 
-    let mut command = Command::new(env::current_exe().expect("test binary path"));
-    command
-        .args(["--exact", "pending_temp::tests::die_from_signal_does_not_dump_core", "--nocapture"])
-        .env(CHILD_TEMP_ENV, &temp);
-    // SAFETY: `getrlimit`, `setrlimit`, and `prctl` are async-signal-safe and
-    // use a stack local that outlives the call. Both attributes survive `exec`.
-    unsafe {
-        let mut inherited_limit: libc::rlimit = std::mem::zeroed();
-        assert_eq!(
-            libc::getrlimit(libc::RLIMIT_CORE, &raw mut inherited_limit),
-            0,
-            "getrlimit(RLIMIT_CORE) failed: {}",
-            io::Error::last_os_error(),
-        );
-        assert_ne!(
-            inherited_limit.rlim_max, 0,
-            "core-dump regression test requires a non-zero RLIMIT_CORE hard limit",
-        );
-        command.pre_exec(|| {
-            let mut limit: libc::rlimit = std::mem::zeroed();
-            if libc::getrlimit(libc::RLIMIT_CORE, &raw mut limit) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            limit.rlim_cur = limit.rlim_max;
-            if libc::setrlimit(libc::RLIMIT_CORE, &raw const limit) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            if libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    let mut command = Command::new(env::current_exe().expect("test binary path"))
+        .with_args([
+            "--exact",
+            "pending_temp::tests::die_from_signal_does_not_dump_core",
+            "--nocapture",
+        ])
+        .with_env(CHILD_TEMP_ENV, &temp);
+    pnpm_testing_utils::spawn::enable_core_dumps(&mut command);
 
     let status = command.status().expect("spawn child test process");
 
     assert!(!temp.exists(), "die_from_signal must unlink pending temp files: {temp:?}");
     assert_eq!(status.signal(), Some(libc::SIGABRT), "process should die by SIGABRT: {status:?}");
     assert!(!status.core_dumped(), "die_from_signal must not dump core: {status:?}");
+}
+
+/// Wait until `done` holds, failing the test after 30 seconds.
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what} did not happen in 30s");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A write that passed the gate before the cleanup closed it creates its
+/// temp file after the cleanup has started. The cleanup waits for that
+/// creation and only then walks, so the temp file is unlinked.
+#[test]
+fn the_exit_cleanup_waits_for_a_temp_file_being_created() {
+    static FILES: PendingTempFiles = PendingTempFiles::new(Duration::from_secs(60));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let temp = dir.path().join("staged.tmp");
+    let (entered, entered_receiver) = mpsc::channel();
+    let (staged, staged_receiver) = mpsc::channel();
+    let (release, release_receiver) = mpsc::channel::<()>();
+    let writer = thread::spawn({
+        let temp = temp.clone();
+        move || {
+            FILES.track(&temp, || {
+                entered
+                    .send(())
+                    .expect("report the create");
+                release_receiver.recv().expect("wait for the release");
+                let staging = fs::write(&temp, "partial");
+                staged.send(staging.is_ok()).expect("report the staged temp file");
+                staging
+            })
+        }
+    });
+    entered_receiver.recv().expect("the writer enters its create");
+
+    let cleanup = thread::spawn(|| FILES.remove_before_exit());
+    wait_for("closing the gate", || FILES.exiting.load(Ordering::SeqCst));
+    thread::sleep(Duration::from_millis(50));
+    assert!(!cleanup.is_finished(), "the cleanup must wait for the create in flight");
+
+    release
+        .send(())
+        .expect("release the writer");
+    assert!(staged_receiver.recv().expect("the writer stages its temp file"));
+    cleanup.join().expect("join the cleanup");
+    assert!(!temp.exists(), "the temp file created during the cleanup is unlinked: {temp:?}");
+    // The writer blocks for good once it finds the gate closed, as it would
+    // until the process ended, so its thread is left behind rather than
+    // joined.
+    drop(writer);
+}
+
+#[test]
+fn a_write_after_the_exit_cleanup_never_creates_its_temp_file() {
+    static FILES: PendingTempFiles = PendingTempFiles::new(Duration::from_secs(60));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let temp = dir.path().join("late.tmp");
+    FILES.remove_before_exit();
+
+    let created = Arc::new(AtomicBool::new(false));
+    let (started, started_receiver) = mpsc::channel();
+    // The writer blocks for good, as it would until the process ended, so
+    // its thread is left behind rather than joined.
+    drop(thread::spawn({
+        let temp = temp.clone();
+        let created = Arc::clone(&created);
+        move || {
+            started
+                .send(())
+                .expect("report reaching the gate");
+            FILES.track(&temp, || {
+                created.store(true, Ordering::SeqCst);
+                fs::write(&temp, "late")
+            })
+        }
+    }));
+
+    started_receiver.recv().expect("the writer reaches the gate");
+    thread::sleep(Duration::from_millis(100));
+    assert!(!created.load(Ordering::SeqCst), "a write after the cleanup must not create");
+    assert!(!temp.exists(), "no temp file appears after the cleanup: {temp:?}");
+}
+
+#[test]
+fn a_create_that_outlasts_the_exit_wait_removes_its_own_temp_file() {
+    static FILES: PendingTempFiles = PendingTempFiles::new(Duration::from_millis(20));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let temp = dir.path().join("stuck.tmp");
+    let (entered, entered_receiver) = mpsc::channel();
+    let (staged, staged_receiver) = mpsc::channel();
+    let (release, release_receiver) = mpsc::channel::<()>();
+    // The writer blocks for good after removing its temp file, as it would
+    // until the process ended, so its thread is left behind rather than
+    // joined.
+    drop(thread::spawn({
+        let temp = temp.clone();
+        move || {
+            FILES.track(&temp, || {
+                entered
+                    .send(())
+                    .expect("report the create");
+                release_receiver.recv().expect("wait for the release");
+                let staging = fs::write(&temp, "late");
+                staged.send(staging.is_ok()).expect("report the staged temp file");
+                staging
+            })
+        }
+    }));
+    entered_receiver.recv().expect("the writer enters its create");
+
+    let cleanup = thread::spawn(|| FILES.remove_before_exit());
+    wait_for("the cleanup ending", || cleanup.is_finished());
+    cleanup.join().expect("join the cleanup");
+
+    release
+        .send(())
+        .expect("release the writer");
+    assert!(staged_receiver.recv().expect("the writer stages its temp file"));
+    wait_for("the removal of the late temp file", || !temp.exists());
+}
+
+#[test]
+fn a_failed_create_leaves_the_file_at_its_path_alone() {
+    static FILES: PendingTempFiles = PendingTempFiles::new(Duration::from_secs(60));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let taken = dir.path().join("taken.tmp");
+    fs::write(&taken, "another writer's").expect("stage the other writer's file");
+
+    let Err(error) = FILES.track(&taken, || {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&taken)
+    }) else {
+        panic!("creating a file that exists must fail");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+
+    FILES.remove_before_exit();
+    assert!(
+        taken.exists(),
+        "the cleanup must not unlink a file the write never created: {taken:?}",
+    );
 }

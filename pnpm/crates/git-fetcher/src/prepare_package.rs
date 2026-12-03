@@ -8,29 +8,55 @@
 
 use crate::{
     error::PreparePackageError,
-    pm_shims::{provide_running_pnpm, shim_names, write_pm_shims},
-    preferred_pm::{PreferredPm, WantedPm, detect_wanted_pm},
+    pm_shims::{
+        provide_running_pnpm,
+        shim_names,
+        write_pm_shims,
+    },
+    preferred_pm::{
+        PreferredPm,
+        WantedPm,
+        detect_wanted_pm,
+    },
     process::Command,
 };
 
-use pnpm_executor::{LifecycleScriptError, RunPostinstallHooks, run_lifecycle_hook};
-use pnpm_network::redact_and_sanitize;
-use pnpm_package_manifest::safe_read_package_json_from_dir;
-use pnpm_reporter::{LogEvent, LogLevel, PnpmLog, Reporter};
+use pnpm_executor::{
+    LifecycleScriptError,
+    RunPostinstallHooks,
+    run_lifecycle_hook,
+};
+use pnpm_package_manifest::safe_read_project_manifest_from_dir;
+use pnpm_reporter::{
+    LogEvent,
+    LogLevel,
+    PnpmLog,
+    Reporter,
+};
+
 use serde_json::Value;
 use std::{
     collections::HashMap,
     fs,
-    path::{Path, PathBuf},
-    sync::{LazyLock, Mutex, PoisonError},
+    path::{
+        Path,
+        PathBuf,
+    },
+    sync::{
+        LazyLock,
+        Mutex,
+        PoisonError,
+    },
 };
+mod temporary_package_json;
+use temporary_package_json::TemporaryPackageJson;
 
 /// Scripts to re-run after `<pm>-install` finishes. `prepare` itself
 /// runs automatically as part of `<pm>-install` (npm/yarn/pnpm fold it
 /// into the install lifecycle), so we don't need to invoke it
 /// separately.
 ///
-/// Note: `prepublishOnly` is intentionally omitted here — neither npm
+/// Note: `prepublishOnly` is intentionally omitted here; neither npm
 /// nor Yarn run it for git-hosted deps.
 const PREPUBLISH_SCRIPTS: &[&str] = &["prepublish", "prepack", "publish"];
 
@@ -49,7 +75,7 @@ pub type AllowBuildRef<'a> = &'a (dyn Fn(&str) -> Option<bool> + Send + Sync);
 pub struct PreparePackageOptions<'a> {
     pub scripts: crate::PrepareScriptOptions<'a>,
     pub allow_build: AllowBuildFn<'a>,
-    /// The package's resolution id — the bare `git+…#<commit>` or
+    /// The package's resolution id, the bare `git+…#<commit>` or
     /// archive URL. The gated dep path is synthesized from it and the
     /// fetched manifest's name, so the policy sees the same
     /// `<name>@<id>` key a lockfile would record.
@@ -92,14 +118,14 @@ pub fn prepare_package<Reporter: self::Reporter>(
 ) -> Result<PreparedPackage, PreparePackageError> {
     let pkg_dir = safe_join_path(git_root_dir, sub_dir)?;
     let manifest =
-        safe_read_package_json_from_dir(&pkg_dir).map_err(PreparePackageError::ReadManifest)?;
+        safe_read_project_manifest_from_dir(&pkg_dir).map_err(PreparePackageError::ReadManifest)?;
 
     let Some(manifest) = manifest else {
         return Ok(PreparedPackage { pkg_dir, should_be_built: false, ignored_build: false });
     };
     let scripts = manifest.get("scripts").and_then(Value::as_object);
     if scripts.is_none_or(serde_json::Map::is_empty)
-        || !package_should_be_built(&manifest, &pkg_dir)
+        || !package_requires_prepare(&manifest, &pkg_dir)
     {
         return Ok(PreparedPackage { pkg_dir, should_be_built: false, ignored_build: false });
     }
@@ -129,7 +155,7 @@ pub fn prepare_package<Reporter: self::Reporter>(
     let extra_env = prepare_env(opts.extra_env, opts.scripts.running_pnpm.pm_on_fail);
     let run_opts = opts.lifecycle_options(&dep_path, &pkg_dir, &extra_bin_paths, &extra_env);
 
-    run_install_and_prepublish::<Reporter>(pm, &run_opts, &manifest)?;
+    run_package_prepare::<Reporter>(pm, &run_opts, &pkg_dir, &manifest)?;
     remove_install_node_modules(&pkg_dir)?;
 
     Ok(PreparedPackage { pkg_dir, should_be_built: true, ignored_build: false })
@@ -243,6 +269,27 @@ fn run_install_and_prepublish<Reporter: self::Reporter>(
     Ok(())
 }
 
+fn run_package_prepare<Reporter: self::Reporter>(
+    pm: PreferredPm,
+    run_opts: &RunPostinstallHooks<'_>,
+    pkg_dir: &Path,
+    manifest: &Value,
+) -> Result<(), PreparePackageError> {
+    let package_json = TemporaryPackageJson::create_if_missing(pkg_dir, manifest)?;
+    let preparation = run_install_and_prepublish::<Reporter>(pm, run_opts, manifest);
+    finish_package_prepare(preparation, package_json.cleanup())
+}
+
+fn finish_package_prepare(
+    preparation: Result<(), PreparePackageError>,
+    cleanup: Result<(), PreparePackageError>,
+) -> Result<(), PreparePackageError> {
+    match preparation {
+        Err(error) => Err(error),
+        Ok(()) => cleanup,
+    }
+}
+
 /// Remove the install-time `node_modules` so the deps don't leak
 /// into the CAS. Ignore `NotFound` (the script may not have
 /// populated `node_modules` at all).
@@ -290,12 +337,12 @@ fn prepublish_invocation(
 /// that cannot be read counts as unusable, so the dependency gets the one
 /// it asked for rather than a coin flip.
 /// Put the package manager the dependency asks for on the build's `PATH`,
-/// returning the scratch directory its shims live in — the caller keeps
+/// returning the scratch directory its shims live in, the caller keeps
 /// that alive for the prepare, because dropping it takes the shims with
 /// it.
 ///
 /// pnpm provides the package manager when the dependency pinned a version
-/// — that pin is what its authors test against — or when the host cannot
+/// (that pin is what its authors test against) or when the host cannot
 /// satisfy what the dependency ships. Otherwise the host's own install is
 /// left to do the job it has always done, which is also what happens when
 /// the shims cannot be written for an unpinned one.
@@ -398,9 +445,10 @@ fn host_can_prepare(wanted: &WantedPm) -> bool {
 fn probe_host(wanted: &WantedPm) -> bool {
     let wanted_range = wanted.version_spec
         .as_deref()
-        .and_then(|range| node_semver::Range::parse(range).ok());
+        .map(node_semver::Range::parse)
+        .and_then(Result::ok);
     // A dependency's scripts reach for any of the package manager's names
-    // — `yarnpkg` as readily as `yarn` — and nothing says two of them on
+    // (`yarnpkg` as readily as `yarn`) and nothing says two of them on
     // one host are the same install, so each has to answer for itself.
     shim_names(wanted.pm)
         .all(|name| {
@@ -420,7 +468,8 @@ fn probe_host(wanted: &WantedPm) -> bool {
                     .lines()
                     .next()
                     .map(str::trim)
-                    .and_then(|version| node_semver::Version::parse(version).ok())
+                    .map(node_semver::Version::parse)
+                    .and_then(Result::ok)
                     .is_some_and(|version| version.satisfies(wanted_range))
         })
 }
@@ -445,12 +494,12 @@ pub fn resolve_package_build_permission(
     Err(PreparePackageError::NotAllowed {
         name: name.to_string(),
         version: version.to_string(),
-        dep_path: redact_and_sanitize(&allow_build_dep_path),
+        help: crate::error::build_approval_help(name, pkg_resolution_id),
     })
 }
 
 /// Decide whether the package needs building.
-fn package_should_be_built(manifest: &Value, pkg_dir: &Path) -> bool {
+pub fn package_requires_prepare(manifest: &Value, pkg_dir: &Path) -> bool {
     let Some(scripts) = manifest.get("scripts").and_then(Value::as_object) else {
         return false;
     };
@@ -484,7 +533,7 @@ fn package_should_be_built(manifest: &Value, pkg_dir: &Path) -> bool {
 /// `sub` is a resolution's `path` field, which keeps the leading slash
 /// of the `#path:/packages/foo` specifier it came from. That slash is
 /// rooted at the repo, not the filesystem, so it is stripped before
-/// joining — [`Path::join`] would otherwise discard `root` and treat
+/// joining. [`Path::join`] would otherwise discard `root` and treat
 /// the whole thing as absolute, unlike the `path.join` upstream uses.
 pub(crate) fn safe_join_path(
     root: &Path,

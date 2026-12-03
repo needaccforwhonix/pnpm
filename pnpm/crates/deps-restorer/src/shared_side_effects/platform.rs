@@ -1,10 +1,27 @@
-use crate::{install_frozen_lockfile::find_runtime_node_major, process::Command};
+use crate::{
+    SideEffectsCacheKey,
+    install_frozen_lockfile::find_runtime_node_major,
+    process::Command,
+};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use pnpm_lockfile::{PackageKey, ProjectSnapshot};
+use base64::{
+    Engine as _,
+    engine::general_purpose::STANDARD as BASE64,
+};
+use pnpm_lockfile::{
+    PackageKey,
+    ProjectSnapshot,
+};
 use pnpm_pnpr_client::{
-    LinuxGlibcPlatform, MacOsPlatform, WindowsPlatform, linux_glibc_supported_tags,
-    linux_glibc_tag, macos_supported_tags, macos_tag, windows_supported_tags, windows_tag,
+    LinuxGlibcPlatform,
+    MacOsPlatform,
+    WindowsPlatform,
+    linux_glibc_supported_tags,
+    linux_glibc_tag,
+    macos_supported_tags,
+    macos_tag,
+    windows_supported_tags,
+    windows_tag,
 };
 use std::collections::HashMap;
 #[cfg(windows)]
@@ -17,7 +34,8 @@ pub(super) enum ArtifactPlatform<'a> {
     Windows(WindowsPlatform<'a>),
 }
 impl ArtifactPlatform<'_> {
-    pub(super) fn node_major(self) -> u32 {
+    /// `None` for a project that leaves the Node.js major out of its key.
+    pub(super) fn node_major(self) -> Option<u32> {
         match self {
             Self::LinuxGlibc(platform) => platform.node_major,
             Self::MacOs(platform) => platform.node_major,
@@ -45,15 +63,22 @@ impl ArtifactPlatform<'_> {
         }
     }
 }
+/// The host platform the remote tier presents and publishes for. Under
+/// [`SideEffectsCacheKey::exclude_node_version`] it has no Node.js major,
+/// and the Node.js detection is skipped.
 pub(super) fn artifact_platform(
     importers: &HashMap<String, ProjectSnapshot>,
+    cache_key: &SideEffectsCacheKey,
 ) -> Option<ArtifactPlatform<'static>> {
     let architecture = pnpm_graph_hasher::host_arch();
     if !matches!(architecture, "x64" | "arm64") {
         return None;
     }
-    let node_major =
-        find_runtime_node_major(importers).or_else(pnpm_graph_hasher::detect_node_major)?;
+    let node_major = if cache_key.exclude_node_version {
+        None
+    } else {
+        Some(find_runtime_node_major(importers).or_else(pnpm_graph_hasher::detect_node_major)?)
+    };
     match pnpm_graph_hasher::host_platform() {
         "linux" => {
             let (glibc_major, glibc_minor) = pnpm_detect_libc::glibc_version()?;
@@ -130,7 +155,9 @@ pub(super) fn patch_hash(snapshot_key: &PackageKey) -> Option<String> {
     Some(value.split_once(')')?.0.to_string())
 }
 pub(super) fn package_version(package_key: &PackageKey, metadata_version: Option<&str>) -> String {
-    metadata_version.map_or_else(|| package_key.suffix.version().to_string(), ToString::to_string)
+    metadata_version
+        .map(ToString::to_string)
+        .unwrap_or_else(|| package_key.suffix.version().to_string())
 }
 pub(super) fn digest_integrity(digest: &str) -> Result<String, String> {
     if !digest.len().is_multiple_of(2) {
@@ -138,7 +165,9 @@ pub(super) fn digest_integrity(digest: &str) -> Result<String, String> {
     }
     let bytes = digest
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let pair = std::str::from_utf8(pair).map_err(|error| error.to_string())?;
             u8::from_str_radix(pair, 16).map_err(|error| error.to_string())

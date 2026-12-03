@@ -1,7 +1,24 @@
 use super::{
-    Diagnostic, EnterKeyListener, OidcHttpOptions, OpenUrl, OtpChallenge, OtpError, OtpErrorBody,
-    PromptOtp, Reporter, Sleep, StdinIsTty, StdoutIsTty, ThrottledClient, Value, WebAuthClock,
-    WebAuthFetch, WebAuthFetchOptions, WebAuthRetryOptions, WithOtpError, with_otp_handling,
+    Diagnostic,
+    EnterKeyListener,
+    OidcHttpOptions,
+    OpenUrl,
+    OtpChallenge,
+    OtpError,
+    OtpErrorBody,
+    PromptOtp,
+    Reporter,
+    Sleep,
+    StdinIsTty,
+    StdoutIsTty,
+    ThrottledClient,
+    Value,
+    WebAuthClock,
+    WebAuthFetch,
+    WebAuthFetchOptions,
+    WebAuthRetryOptions,
+    WithOtpError,
+    with_otp_handling,
 };
 
 /// One completed publish response.
@@ -77,7 +94,7 @@ where
         fetch_options,
         // A plain `FnMut` returning an `async move` block (not an `AsyncFnMut`),
         // so the produced future is a concrete type with an ordinary `Send`
-        // obligation — see `with_otp_handling`'s `Operation` bound.
+        // obligation; see `with_otp_handling`'s `Operation` bound.
         move |challenge_otp: Option<String>| {
             // The web-auth-provided OTP (a fresh challenge) takes precedence
             // over any statically configured one.
@@ -112,7 +129,10 @@ pub(super) async fn put_publish(
     otp: Option<&str>,
     is_stage: bool,
 ) -> Result<PublishResponse, PublishHttpError> {
-    let guard = client.acquire_for_url(put_url).await;
+    let guard = client
+        .acquire_for_url(put_url)
+        .await
+        .map_err(|error| PublishHttpError::Transport { reason: error.to_string() })?;
     // A staged publish POSTs to `-/stage/package/:pkg` (libnpmpublish's stage
     // route); a regular publish PUTs to `/:pkg`.
     let builder = if is_stage { guard.post(put_url) } else { guard.put(put_url) };
@@ -132,12 +152,22 @@ pub(super) async fn put_publish(
         .send()
         .await
         .map_err(|error| PublishHttpError::Transport { reason: error.to_string() })?;
+    classify_response(response, is_stage).await
+}
+
+/// Read a completed publish `response`. An OTP / web-auth challenge is an
+/// `Err`, carrying the notices the registry sent with it.
+async fn classify_response(
+    response: reqwest::Response,
+    is_stage: bool,
+) -> Result<PublishResponse, PublishHttpError> {
     let status = response.status();
     let status_text = status
         .canonical_reason()
         .unwrap_or_default()
         .to_owned();
     let www_authenticate = www_authenticate_header(&response);
+    let notices = pnpm_network::npm_notices(response.headers());
     let body = response.text().await.unwrap_or_default();
 
     // The registry signals an OTP / web-auth challenge with a 401 that either
@@ -145,7 +175,8 @@ pub(super) async fn put_publish(
     // `one-time pass` body (npm-registry-fetch's two detection paths). For web
     // auth the body also carries `authUrl` / `doneUrl`.
     if status.as_u16() == 401 && is_otp_challenge(www_authenticate.as_deref(), &body) {
-        return Err(PublishHttpError::Otp { challenge: parse_otp_challenge(&body) });
+        let challenge = parse_otp_challenge(&body).with_notices(notices);
+        return Err(PublishHttpError::Otp { challenge });
     }
 
     let stage_id = is_stage.then(|| stage_id_from_body(&body)).flatten();
@@ -162,7 +193,8 @@ fn www_authenticate_header(response: &reqwest::Response) -> Option<String> {
     response
         .headers()
         .get(reqwest::header::WWW_AUTHENTICATE)
-        .and_then(|value| value.to_str().ok())
+        .map(reqwest::header::HeaderValue::to_str)
+        .and_then(Result::ok)
         .map(str::to_owned)
 }
 
@@ -173,7 +205,8 @@ pub(super) fn is_otp_challenge(www_authenticate: Option<&str>, body: &str) -> bo
     let header_lists_otp = www_authenticate.is_some_and(|value| {
         value
             .split(',')
-            .any(|token| token.trim().eq_ignore_ascii_case("otp"))
+            .map(str::trim)
+            .any(|trimmed| trimmed.eq_ignore_ascii_case("otp"))
     });
     header_lists_otp || body.to_lowercase().contains("one-time pass")
 }
@@ -192,6 +225,7 @@ pub(super) fn parse_otp_challenge(body: &str) -> OtpChallenge {
     };
     OtpChallenge {
         body: Some(OtpErrorBody { auth_url: read("authUrl"), done_url: read("doneUrl") }),
+        notices: Vec::new(),
     }
 }
 

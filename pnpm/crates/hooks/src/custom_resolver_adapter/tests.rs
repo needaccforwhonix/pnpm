@@ -1,17 +1,31 @@
 use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    Arc,
+    Mutex,
+    atomic::{
+        AtomicUsize,
+        Ordering,
+    },
 };
 
-use serde_json::{Value, json};
+use serde_json::{
+    Value,
+    json,
+};
 
 use async_trait::async_trait;
 use pnpm_resolving_resolver_base::{
-    CurrentPkg, PkgResolutionId, ResolveOptions, Resolver, WantedDependency,
+    CurrentPkg,
+    PkgResolutionId,
+    ResolveOptions,
+    Resolver,
+    WantedDependency,
 };
 
 use super::CustomResolverAdapter;
-use crate::{CustomResolver, HookError};
+use crate::{
+    CustomResolver,
+    HookError,
+};
 
 struct ScriptedResolver {
     can_resolve: bool,
@@ -195,6 +209,23 @@ async fn manifest_passes_through() {
 
     let manifest = result.package.manifest.expect("manifest survives the adapter");
     assert_eq!(*manifest, json!({ "name": "foo", "version": "1.0.0" }));
+}
+
+#[tokio::test]
+async fn a_null_manifest_is_no_manifest() {
+    let adapter = CustomResolverAdapter::new(Arc::new(ScriptedResolver::answering(json!({
+        "id": "foo@1.0.0",
+        "resolution": { "tarball": "https://example.com/foo-1.0.0.tgz" },
+        "manifest": null,
+    }))));
+
+    let result = adapter
+        .resolve(&wanted("foo", "custom:foo"), &ResolveOptions::default())
+        .await
+        .unwrap()
+        .expect("resolved");
+
+    assert!(result.package.manifest.is_none());
 }
 
 #[tokio::test]

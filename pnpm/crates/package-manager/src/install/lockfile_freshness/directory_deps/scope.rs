@@ -1,9 +1,11 @@
-use pnpm_package_manifest::{DependencyGroup, PackageManifest};
+use pnpm_package_manifest::{
+    DependencyGroup,
+    PackageManifest,
+};
 use std::collections::HashSet;
 
 /// The snapshots already checked. What a package and its descendants must
-/// record depends on the peers its ancestors supply, and its children's
-/// specs on how it was declared.
+/// record depends on the peers its ancestors supply.
 #[derive(Clone)]
 pub(super) struct Visited {
     checked: HashSet<Visit>,
@@ -18,17 +20,17 @@ impl Visited {
             .iter()
             .flat_map(|packages| packages.values())
             .filter_map(|metadata| metadata.peer_dependencies.as_ref())
-            .flat_map(|peers| peers.keys().cloned())
+            .map(std::collections::HashMap::keys)
+            .flat_map(std::iter::Iterator::cloned)
             .collect();
         Visited { checked: HashSet::new(), recorded_peers }
     }
 
     /// Records the snapshot in `scope`. `false` when it was already checked
-    /// there under the same declaration: a cycle or a shared dependency.
+    /// there: a cycle or a shared dependency.
     pub(super) fn first_visit(
         &mut self,
         pkg_key: &pnpm_lockfile::PackageKey,
-        dep: &super::LocalDepContext<'_>,
         manifest: &PackageManifest,
         scope: &AliasScope,
     ) -> bool {
@@ -39,12 +41,7 @@ impl Visited {
             .collect();
         peers.sort_unstable();
         peers.dedup();
-        self.checked.insert(Visit {
-            pkg_key: pkg_key.clone(),
-            peers,
-            declared_by_path: dep.declared_by_path,
-            declaration_assumed: dep.declaration_assumed,
-        })
+        self.checked.insert(Visit { pkg_key: pkg_key.clone(), peers })
     }
 }
 
@@ -53,10 +50,6 @@ struct Visit {
     pkg_key: pnpm_lockfile::PackageKey,
     /// The peers the ancestors supply.
     peers: Vec<String>,
-    /// See [`super::is_declared_by_path`].
-    declared_by_path: bool,
-    /// See [`super::LocalDepContext::declaration_assumed`].
-    declaration_assumed: bool,
 }
 
 /// The aliases of every ancestor of a package, which supply its peers.
@@ -66,7 +59,8 @@ pub(super) fn importer_aliases(importer: &pnpm_lockfile::ProjectSnapshot) -> Ali
     [DependencyGroup::Prod, DependencyGroup::Dev, DependencyGroup::Optional]
         .into_iter()
         .filter_map(|group| importer.get_map_by_group(group))
-        .flat_map(|dependencies| dependencies.keys().map(ToString::to_string))
+        .map(std::collections::HashMap::keys)
+        .flat_map(|keys| keys.map(ToString::to_string))
         .collect()
 }
 
@@ -76,7 +70,8 @@ pub(super) fn snapshot_aliases(
     [snapshot.dependencies.as_ref(), snapshot.optional_dependencies.as_ref()]
         .into_iter()
         .flatten()
-        .flat_map(|dependencies| dependencies.keys().map(ToString::to_string))
+        .map(std::collections::HashMap::keys)
+        .flat_map(|keys| keys.map(ToString::to_string))
 }
 
 fn declared_peer_names(manifest: &PackageManifest) -> impl Iterator<Item = &str> {
@@ -85,5 +80,6 @@ fn declared_peer_names(manifest: &PackageManifest) -> impl Iterator<Item = &str>
         .get("peerDependencies")
         .and_then(serde_json::Value::as_object)
         .into_iter()
-        .flat_map(|peers| peers.keys().map(String::as_str))
+        .map(serde_json::Map::keys)
+        .flat_map(|keys| keys.map(String::as_str))
 }

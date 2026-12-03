@@ -1,16 +1,36 @@
 use super::{
-    Arc, Config, DependencyGroup, HashMap, IntoDiagnostic, Lockfile, OutdatedArgs, OutdatedFilters,
-    OutdatedOutcome, OutdatedPackage, OutdatedQuery, OutdatedRun, PackageManifest, PathBuf,
-    Reporter, State, collect_outdated, collect_outdated_for_importer_in_run,
-    discover_workspace_projects, github_actions, sort_workspace_outdated,
+    Arc,
+    Config,
+    DependencyGroup,
+    HashMap,
+    IntoDiagnostic,
+    Lockfile,
+    OutdatedArgs,
+    OutdatedFilters,
+    OutdatedOutcome,
+    OutdatedPackage,
+    OutdatedQuery,
+    OutdatedRun,
+    PackageManifest,
+    PathBuf,
+    Reporter,
+    State,
+    collect_outdated_for_importer_in_run,
+    discover_workspace_projects,
+    github_actions,
+    sort_workspace_outdated,
 };
 use crate::cli_args::{
     ecosystem_deps::{
-        collect_ecosystem_outdated, declared_ecosystem_dep_names, ecosystem_project_name,
-        requires_ecosystem_lockfile, select_recursive_and_standalone_projects,
+        collect_ecosystem_outdated,
+        declared_ecosystem_dep_names,
+        ecosystem_project_name,
+        requires_ecosystem_lockfile,
+        select_recursive_and_standalone_projects,
     },
     recursive::load_project_current_lockfile,
 };
+use miette::WrapErr;
 use std::borrow::Cow;
 
 pub(super) struct OutdatedInWorkspace {
@@ -46,15 +66,14 @@ pub(super) fn loaded_lockfile(state: &State) -> miette::Result<Option<Cow<'_, Lo
 /// Global groups share one [`Config`], so its install state directory is not
 /// theirs to fall back to.
 fn wanted_lockfile(state: &State) -> miette::Result<Option<&Lockfile>> {
-    state.lockfile
-        .get()
-        .map_err(|err| miette::Report::new(err).wrap_err("load the lockfile"))
+    state.lockfile.get().wrap_err("load the lockfile")
 }
 
 pub(super) fn isolated_global_config(config: &Config) -> &'static Config {
     let mut isolated_config = config.clone();
     isolated_config.workspace_dir = None;
     isolated_config.shared_workspace_lockfile = false;
+    isolated_config.configured_lockfile_dir = None;
     isolated_config.lockfile_dir = None;
     isolated_config.lockfile = true;
     Config::leak(isolated_config)
@@ -69,7 +88,7 @@ pub(super) fn global_states(
         .into_iter()
         .map(|pkg| {
             State::init(pkg.install_dir.join("package.json"), config, false)
-                .map_err(|err| miette::Report::new(err).wrap_err("initialize global state"))
+                .wrap_err("initialize global state")
         })
         .collect()
 }
@@ -137,19 +156,27 @@ async fn collect_standalone_ecosystem_outdated(
 ) -> miette::Result<Vec<miette::Result<(Vec<OutdatedPackage>, DependentProject)>>> {
     let mut project_results = Vec::new();
     for dir in dirs {
-        if requires_ecosystem_lockfile(dir, &run.config, query, &run.raw_packages)? {
-            return Err(no_lockfile_error(dir));
-        }
-        let name = ecosystem_project_name(dir, &run.config)
-            .unwrap_or_else(|| dir.to_string_lossy().into_owned());
-        let outdated =
-            collect_ecosystem_outdated(dir, Some(name.clone()), query, &run.raw_packages, run)
-                .await?;
+        let (name, outdated) = standalone_project_outdated(dir, query, run).await?;
         if !outdated.is_empty() {
             project_results.push(Ok((outdated, DependentProject { name, location: dir.clone() })));
         }
     }
     Ok(project_results)
+}
+
+pub(crate) async fn standalone_project_outdated(
+    dir: &std::path::Path,
+    query: &OutdatedQuery<'_>,
+    run: &OutdatedRun,
+) -> miette::Result<(String, Vec<OutdatedPackage>)> {
+    if requires_ecosystem_lockfile(dir, &run.config, query, &run.raw_packages)? {
+        return Err(no_lockfile_error(dir));
+    }
+    let name = ecosystem_project_name(dir, &run.config)
+        .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+    let outdated =
+        collect_ecosystem_outdated(dir, Some(name.clone()), query, &run.raw_packages, run).await?;
+    Ok((name, outdated))
 }
 
 pub(super) struct ProjectOutdatedInputs<'a> {
@@ -356,17 +383,21 @@ impl OutdatedArgs {
         )?;
         let query = filters.query(self.target_version());
         let mut outdated = Vec::new();
-        for state in states {
-            outdated.extend(
-                collect_outdated(
-                    &state.manifest,
-                    wanted_lockfile(&state)?,
-                    config,
-                    &state.http_client,
-                    &query,
-                )
-                .await?,
-            );
+        if !self.selects_github_actions_only(&package_patterns) {
+            for state in states {
+                let run = OutdatedRun::new(config, Arc::clone(&state.http_client), &query)?
+                    .with_raw_packages(package_patterns.clone());
+                outdated.extend(
+                    collect_outdated_for_importer_in_run(
+                        &state.manifest,
+                        wanted_lockfile(&state)?,
+                        Lockfile::ROOT_IMPORTER_KEY,
+                        &query,
+                        &run,
+                    )
+                    .await?,
+                );
+            }
         }
 
         self.report_outdated(config, &mut outdated).await

@@ -1,4 +1,9 @@
-use crate::{Lockfile, PackageKey, PkgName, merge_lockfile_changes};
+use crate::{
+    Lockfile,
+    PackageKey,
+    PkgName,
+    merge_lockfile_changes,
+};
 use std::path::Path;
 
 fn parse(yaml: &str) -> Lockfile {
@@ -94,7 +99,7 @@ fn entries_only_one_side_records_all_survive() {
 }
 
 /// An entry both sides record merges field by field, the way pnpm's
-/// object spread does — a field only ours carries is not dropped because
+/// object spread does, a field only ours carries is not dropped because
 /// theirs omits it.
 #[test]
 fn a_shared_entry_keeps_the_fields_only_one_side_records() {
@@ -135,7 +140,7 @@ snapshots:
 
 /// The merged lockfile is what the install then resolves against, so the
 /// recorded-config fields are deliberately dropped rather than picked
-/// from one side — the install writes its own back.
+/// from one side, the install writes its own back.
 #[test]
 fn the_recorded_configuration_is_preserved_and_merged() {
     let ours = "\
@@ -303,6 +308,70 @@ fn a_merged_lockfile_records_no_resolution_settings() {
     }
 }
 
+#[test]
+fn merged_platform_coverage_requires_resolution_only_when_the_sides_differ() {
+    let linux = OURS.replacen("importers:", "settings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n  resolvePlatforms: [linux-x64]\nimporters:", 1);
+    let mac = linux.replace("[linux-x64]", "[darwin-arm64]");
+    for other in [&mac, THEIRS] {
+        assert_eq!(merged(&linux, other).settings.unwrap().resolve_platforms, Some(vec![]));
+    }
+    assert_eq!(
+        merged(&linux, &linux).settings.unwrap().resolve_platforms,
+        Some(vec!["linux-x64".into()]),
+    );
+}
+
+/// No entry hashes to an empty string, so the next install resolves the
+/// tools of such a repository again.
+#[test]
+fn merged_release_tool_hashes_are_empty_where_the_sides_differ() {
+    let recorded = |tools: &str| {
+        let settings = format!(
+            "settings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n  ghReleaseTools: {tools}\nimporters:",
+        );
+        OURS.replacen("importers:", &settings, 1)
+    };
+    let ours = recorded("{acme/kit: sha256-one, acme/other: sha256-same}");
+    let theirs = recorded("{acme/kit: sha256-two, acme/other: sha256-same}");
+    let hashes = |kit: &str| {
+        let hashes = [("acme/kit", kit), ("acme/other", "sha256-same")];
+        Some(
+            hashes
+                .map(|(repository, hash)| (repository.to_string(), hash.to_string()))
+                .into(),
+        )
+    };
+    assert_eq!(merged(&ours, &theirs).settings.unwrap().gh_release_tools, hashes(""));
+    assert_eq!(merged(&ours, &ours).settings.unwrap().gh_release_tools, hashes("sha256-one"));
+    let one_sided = [("acme/kit", ""), ("acme/other", "")];
+    let one_sided = one_sided.map(|(repository, hash)| (repository.to_string(), hash.to_string()));
+    for (ours, theirs) in [(ours.as_str(), THEIRS), (THEIRS, ours.as_str())] {
+        let settings = merged(ours, theirs).settings.unwrap();
+        assert_eq!(settings.gh_release_tools, Some(one_sided.clone().into()));
+    }
+}
+
+#[test]
+fn merged_env_platform_coverage_requires_resolution_only_when_the_sides_differ() {
+    let with_platforms = |platforms: Option<&[&str]>| {
+        let mut env = crate::EnvLockfile::create();
+        env.set_resolve_platforms(platforms.map(|platforms| {
+            platforms
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        }));
+        env
+    };
+    let linux = with_platforms(Some(&["linux-x64"]));
+    for other in [with_platforms(Some(&["darwin-arm64"])), with_platforms(None)] {
+        let merged = crate::merge_env_lockfile_changes(&linux, &other);
+        assert_eq!(merged.resolve_platforms(), Some([].as_slice()));
+    }
+    let merged = crate::merge_env_lockfile_changes(&linux, &linux);
+    assert_eq!(merged.resolve_platforms(), Some(["linux-x64".to_string()].as_slice()));
+}
+
 /// Entries pinning another hash cannot share a lockfile with ours, so the
 /// resolution after the merge resolves them again.
 #[test]
@@ -319,4 +388,135 @@ fn a_side_pinning_another_integrity_target_lends_no_entries() {
     assert!(!packages.contains_key(&"only-theirs@2.0.0".parse::<PackageKey>().unwrap()));
     let snapshots = merged.snapshots.as_ref().unwrap();
     assert!(!snapshots.contains_key(&"only-theirs@2.0.0".parse::<PackageKey>().unwrap()));
+}
+
+#[test]
+fn merging_preserves_and_merges_importer_metadata() {
+    let ours = "\
+lockfileVersion: '9.0'
+importers:
+  .:
+    publishDirectory: dist
+    linkDirectory: false
+    dependenciesMeta:
+      only-ours:
+        injected: true
+      shared:
+        injected: true
+        patch: patches/old.patch
+  packages/ours-only:
+    publishDirectory: build
+    linkDirectory: false
+    dependenciesMeta:
+      ours-dep:
+        injected: true
+";
+    let theirs = "\
+lockfileVersion: '9.0'
+importers:
+  .:
+    publishDirectory: out
+    dependenciesMeta:
+      only-theirs:
+        injected: true
+      shared:
+        patch: patches/new.patch
+  packages/theirs-only:
+    publishDirectory: lib
+    linkDirectory: false
+    dependenciesMeta:
+      theirs-dep:
+        injected: true
+  packages/empty-meta:
+    dependenciesMeta: {}
+";
+    let merged = merged(ours, theirs);
+
+    let root = &merged.importers["."];
+    assert_eq!(root.publish_directory.as_deref(), Some("out"));
+    assert_eq!(root.link_directory, Some(false));
+    assert_eq!(
+        root.dependencies_meta,
+        Some(serde_json::json!({
+            "only-ours": { "injected": true },
+            "only-theirs": { "injected": true },
+            "shared": { "injected": true, "patch": "patches/new.patch" },
+        })),
+    );
+
+    let ours_only = &merged.importers["packages/ours-only"];
+    assert_eq!(ours_only.publish_directory.as_deref(), Some("build"));
+    assert_eq!(ours_only.link_directory, Some(false));
+    assert_eq!(
+        ours_only.dependencies_meta,
+        Some(serde_json::json!({ "ours-dep": { "injected": true } })),
+    );
+
+    let theirs_only = &merged.importers["packages/theirs-only"];
+    assert_eq!(theirs_only.publish_directory.as_deref(), Some("lib"));
+    assert_eq!(theirs_only.link_directory, Some(false));
+    assert_eq!(
+        theirs_only.dependencies_meta,
+        Some(serde_json::json!({ "theirs-dep": { "injected": true } })),
+    );
+
+    assert_eq!(merged.importers["packages/empty-meta"].dependencies_meta, None);
+}
+
+#[test]
+fn merging_normalizes_link_directory_true_and_orphan_link_directory() {
+    let ours = "\
+lockfileVersion: '9.0'
+importers:
+  packages/true-wins:
+    publishDirectory: dist
+    linkDirectory: false
+  packages/true-ours:
+    publishDirectory: dist
+    linkDirectory: true
+  packages/orphan-link:
+    linkDirectory: false
+  packages/scalar-meta:
+    dependenciesMeta:
+      dep: 'ours'
+";
+    let theirs = "\
+lockfileVersion: '9.0'
+importers:
+  packages/true-wins:
+    publishDirectory: dist
+    linkDirectory: true
+  packages/true-ours:
+    publishDirectory: dist
+  packages/orphan-link: {}
+  packages/scalar-meta:
+    dependenciesMeta:
+      dep: 'theirs'
+";
+    let merged = merged(ours, theirs);
+    assert_eq!(merged.importers["packages/true-wins"].link_directory, None);
+    assert_eq!(merged.importers["packages/true-ours"].link_directory, None);
+    assert_eq!(merged.importers["packages/orphan-link"].link_directory, None);
+    assert_eq!(
+        merged.importers["packages/scalar-meta"].dependencies_meta,
+        Some(serde_json::json!({ "dep": "theirs" })),
+    );
+}
+
+#[test]
+fn merging_preserves_in_memory_importer_specifiers() {
+    let mut ours = parse(OURS);
+    ours.importers.get_mut(".").unwrap().specifiers = Some(std::collections::HashMap::from([
+        ("is-positive".to_string(), "^3.0.0".to_string()),
+        ("only-ours".to_string(), "^1.0.0".to_string()),
+    ]));
+    let mut theirs = parse(THEIRS);
+    theirs.importers.get_mut(".").unwrap().specifiers =
+        Some(std::collections::HashMap::from([("is-positive".to_string(), "^3.1.0".to_string())]));
+
+    let merged = merge_lockfile_changes(&ours, &theirs);
+    let specifiers =
+        merged.importers["."].specifiers.as_ref().expect("in-memory specifiers survive");
+    assert_eq!(specifiers.get("is-positive").map(String::as_str), Some("^3.1.0"));
+    assert_eq!(specifiers.get("only-ours").map(String::as_str), Some("^1.0.0"));
 }

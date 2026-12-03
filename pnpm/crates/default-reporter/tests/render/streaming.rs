@@ -1,9 +1,28 @@
 use super::{
-    CWD, ExecutionTimeLog, LogEvent, LogLevel, MaxLogLevel, Output, ReporterOptions, Stage,
-    fetching_in_progress, fetching_started, interleaved_lifecycle_events, lifecycle_stdio_events,
-    pnpm_log, progress, progress_at, render, stage_at, state, state_with_options,
+    CWD,
+    ExecutionTimeLog,
+    LogEvent,
+    LogLevel,
+    MaxLogLevel,
+    Output,
+    ReporterOptions,
+    Stage,
+    fetching_in_progress,
+    fetching_started,
+    interleaved_lifecycle_events,
+    lifecycle_stdio_events,
+    pnpm_log,
+    progress,
+    progress_at,
+    render,
+    stage_at,
+    state,
+    state_with_options,
 };
-use pnpm_reporter::{LifecycleLog, LifecycleMessage};
+use pnpm_reporter::{
+    LifecycleLog,
+    LifecycleMessage,
+};
 
 #[test]
 fn prints_progress_on_first_download() {
@@ -84,6 +103,27 @@ fn prints_progress_of_big_files_download() {
             ),
         ],
     );
+}
+
+/// Append-only output cannot rewrite a line, so a big download prints
+/// only once it finishes.
+#[test]
+fn prints_only_finished_big_downloads_in_append_only_mode() {
+    const MIB: u64 = 1024 * 1024;
+    let pkg = "registry.npmjs.org/foo/1.0.0";
+    let mut reporter =
+        state_with_options(ReporterOptions { append_only: true, ..ReporterOptions::default() });
+    let mut lines = Vec::new();
+    for event in [
+        fetching_started(pkg, 10 * MIB, 1),
+        fetching_in_progress(pkg, 5 * MIB),
+        fetching_in_progress(pkg, 10 * MIB),
+    ] {
+        if let Output::Lines(emitted) = reporter.handle(&event) {
+            lines.extend(emitted);
+        }
+    }
+    assert_eq!(lines, vec![format!("Downloading {pkg}: 10.48 MB/10.48 MB, done")]);
 }
 
 #[test]
@@ -167,7 +207,7 @@ fn append_only_streams_each_lifecycle_output_line() {
 }
 
 /// `hideLifecycleOutput` keeps the script's output in its collapsed block
-/// rather than streaming it, even under append-only rendering — pnpm's
+/// rather than streaming it, even under append-only rendering, pnpm's
 /// behavior for an embedder that owns the surrounding terminal output.
 #[test]
 fn hide_lifecycle_output_stops_the_streaming_even_under_append_only() {

@@ -1,9 +1,15 @@
 mod purl;
 
-use crate::{cli_args::add::AddRequest, engine_pm::selector::rust_toolchain_request};
+use crate::{
+    cli_args::add::AddRequest,
+    engine_pm::selector::rust_toolchain_request,
+};
 use miette::Result;
 use percent_encoding::percent_decode_str;
-use purl::{Purl, PurlType};
+use purl::{
+    Purl,
+    PurlType,
+};
 
 const CARGO_PROTOCOL: &str = "crate:";
 const PYTHON_PROTOCOL: &str = "pypi:";
@@ -24,6 +30,108 @@ pub(crate) enum EcosystemPackageSpecifier {
 pub(crate) struct RegistryPackageSpecifier {
     pub(crate) name: String,
     pub(crate) version_spec: Option<String>,
+}
+
+/// `rustup[@<version>]` in a group of crates: the crates of the group run
+/// with rustup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RustupRequest {
+    version: Option<String>,
+}
+
+impl RustupRequest {
+    /// The rustup version asked for. `None` asks for the newest stable one.
+    pub(crate) fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+}
+
+/// The crates one `pnpm add -g` selector installs, which a comma separates,
+/// and the rustup they run with when the selector names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CrateGroup {
+    pub(crate) crates: Vec<RegistryPackageSpecifier>,
+    pub(crate) rustup: Option<RustupRequest>,
+}
+
+/// The name that stands for rustup in a group of crates.
+const RUSTUP: &str = "rustup";
+
+/// Take the selectors that name a crate out of `requests`, each as the
+/// group its commas make.
+pub(crate) fn take_crate_groups(
+    requests: Vec<AddRequest>,
+) -> Result<(Vec<CrateGroup>, Vec<AddRequest>)> {
+    let mut groups = Vec::new();
+    let mut others = Vec::new();
+    for request in requests {
+        match crate_group(request.selector()) {
+            Some(group) => groups.push(group?),
+            None => others.push(request),
+        }
+    }
+    Ok((groups, others))
+}
+
+/// The group `selector` names. `None` when no part of it names a crate.
+///
+/// A comma also joins the comparators of a Cargo version requirement, so a
+/// part that names neither a crate nor rustup continues the crate before it.
+fn crate_group(selector: &str) -> Option<Result<CrateGroup>> {
+    let mut members = Vec::<String>::new();
+    for part in selector.split(',') {
+        match members.last_mut() {
+            Some(member) if is_crate(member) && !is_crate(part) && !is_rustup(part) => {
+                member.push(',');
+                member.push_str(part);
+            }
+            _ => members.push(part.to_string()),
+        }
+    }
+    members
+        .iter()
+        .any(|member| is_crate(member))
+        .then(|| group_of(&members, selector))
+}
+
+fn group_of(members: &[String], selector: &str) -> Result<CrateGroup> {
+    let mut group = CrateGroup { crates: Vec::new(), rustup: None };
+    for member in members {
+        match parse_crate_specifier(member) {
+            Some(specifier) => group.crates.push(specifier?),
+            None => group.rustup = Some(rustup_request(member, selector)?),
+        }
+    }
+    Ok(group)
+}
+
+fn is_crate(member: &str) -> bool {
+    parse_crate_specifier(member).is_some()
+}
+
+fn is_rustup(member: &str) -> bool {
+    member
+        .strip_prefix(RUSTUP)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('@'))
+}
+
+/// What a member of a crate group that is not a crate asks for, which can
+/// only be rustup.
+fn rustup_request(member: &str, selector: &str) -> Result<RustupRequest> {
+    let version = match member.strip_prefix(RUSTUP) {
+        Some("") => None,
+        Some(rest) => match rest.strip_prefix('@') {
+            Some(version) if !version.is_empty() => Some(version.to_string()),
+            _ => return Err(not_in_a_crate_group(selector)),
+        },
+        None => return Err(not_in_a_crate_group(selector)),
+    };
+    Ok(RustupRequest { version })
+}
+
+fn not_in_a_crate_group(selector: &str) -> miette::Report {
+    let selector = Shown(selector);
+    miette::miette!("{selector} groups a crate with something that is neither a crate nor rustup")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,12 +374,12 @@ fn purl_python_specifier(purl: &Purl, source: Shown<'_>) -> Result<String> {
     reject_namespace(purl, source)?;
     let name = pypi_project_name(purl, source)?;
     let Some(version) = &purl.version else {
-        return python_requirement(name);
+        return python_requirement(name, source);
     };
     if version.parse::<pep440_rs::Version>().is_err() {
         return Err(miette::miette!("{source} does not carry a valid PyPI version"));
     }
-    python_requirement(&format!("{name}=={version}"))
+    python_requirement(&format!("{name}=={version}"), source)
 }
 
 /// A project name as PEP 508 spells it: ASCII alphanumerics joined by
@@ -307,22 +415,54 @@ fn python_specifier(requirement: String) -> ParsedSpecifier {
     ParsedSpecifier::Ecosystem(EcosystemPackageSpecifier::Python(requirement))
 }
 
-/// A `pypi:` specifier as a PEP 508 requirement. pnpm spells a pinned
-/// version `name@version`, which becomes an exact pin unless the version
+/// A `pypi:` specifier as a PEP 508 requirement. Direct URL references
+/// (`name @ <url>`, `name[extra] @ <url> ; marker`) stay PEP 508 URL
+/// requirements; `name@version` becomes an exact pin unless the version
 /// already carries its own comparison operator.
 fn parse_python_specifier(specifier: &str, source: Shown<'_>) -> Result<String> {
-    let Some((name, version)) = specifier.rsplit_once('@') else {
-        return python_requirement(specifier);
+    let marker_start = specifier.find(';');
+    let at_pos = specifier.find('@');
+    let Some(at) = at_pos.filter(|&at| marker_start.is_none_or(|semi| at < semi)) else {
+        return python_requirement(specifier, source);
     };
-    if version.is_empty() {
+    let (head, rest) = (&specifier[..at], &specifier[at + 1..]);
+    let trimmed = rest.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with(';') {
         return Err(miette::miette!("missing version after `@` in {source}"));
     }
-    let operator = if version.starts_with(['<', '>', '=', '!', '~']) { "" } else { "==" };
-    python_requirement(&format!("{name}{operator}{version}"))
+    if starts_with_url_scheme(trimmed) {
+        return python_requirement(specifier, source);
+    }
+    let operator = if trimmed.starts_with(['<', '>', '=', '!', '~']) { "" } else { "==" };
+    python_requirement(&format!("{}{operator}{trimmed}", head.trim_end()), source)
 }
 
-fn python_requirement(requirement: &str) -> Result<String> {
-    Ok(pnpm_python_resolver::parse_requirement(requirement)?.to_string())
+fn starts_with_url_scheme(text: &str) -> bool {
+    let Some((scheme, _)) = text.split_once(':') else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    chars.next().is_some_and(|first| first.is_ascii_alphabetic())
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+}
+
+fn python_requirement(requirement: &str, source: Shown<'_>) -> Result<String> {
+    pnpm_python_resolver::parse_requirement(requirement)
+        .and_then(|parsed| {
+            if let Some(pnpm_python_installer::VersionOrUrl::Url(url)) = &parsed.version_or_url {
+                pnpm_python_resolver::Source::parse(url.as_str())?;
+            }
+            Ok(parsed.to_string())
+        })
+        .map_err(|error| {
+            let decoded = percent_decode_str(source.0).decode_utf8_lossy();
+            let redacted = pnpm_network::redact_and_sanitize(&decoded);
+            if before_embedded_userinfo(&redacted).is_some() {
+                return miette::miette!("invalid Python requirement in {source}");
+            }
+            let sanitized = pnpm_network::redact_and_sanitize(&error.to_string());
+            miette::miette!("{sanitized}")
+        })
 }
 
 /// A crates.io package name: ASCII alphanumerics joined by `-` or `_`.
@@ -341,13 +481,30 @@ fn reject_invalid_cargo_name(name: &str, source: Shown<'_>) -> Result<()> {
     Ok(())
 }
 
+/// The crate a `crate:` specifier or a `pkg:cargo/` Package URL names.
+/// `None` for any other specifier.
+pub(crate) fn parse_crate_specifier(specifier: &str) -> Option<Result<RegistryPackageSpecifier>> {
+    let source = Shown(specifier);
+    if let Some(rest) = specifier.strip_prefix(CARGO_PROTOCOL) {
+        return Some(parse_registry_specifier(rest, source));
+    }
+    match Purl::parse(purl::strip_scheme(specifier)?, source) {
+        Ok(purl) if matches!(purl.package_type, PurlType::Cargo) => {
+            Some(purl_registry_specifier(&purl, source))
+        }
+        Ok(_) => None,
+        Err(error) => Some(Err(error)),
+    }
+}
+
 fn parse_registry_specifier(
     specifier: &str,
     source: Shown<'_>,
 ) -> Result<RegistryPackageSpecifier> {
     let (name, version_spec) = specifier
         .rsplit_once('@')
-        .map_or((specifier, None), |(name, version)| (name, Some(version)));
+        .map(|(name, version)| (name, Some(version)))
+        .unwrap_or((specifier, None));
     reject_invalid_cargo_name(name, source)?;
     if version_spec == Some("") {
         return Err(miette::miette!("missing version after `@` in {source}"));

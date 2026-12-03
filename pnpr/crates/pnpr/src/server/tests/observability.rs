@@ -1,19 +1,41 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
-    body::{Body, to_bytes},
-    http::{HeaderValue, Request, StatusCode, header},
+    body::{
+        Body,
+        to_bytes,
+    },
+    http::{
+        HeaderValue,
+        Request,
+        StatusCode,
+        header,
+    },
 };
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-use super::{app_with_config_and_token, record};
+use super::{
+    app_with_config_and_token,
+    record,
+};
 use crate::server::{
-    RequestId, ServerMetrics, generate_request_id, is_valid_request_id, metrics::DURATION_BUCKETS,
-    metrics_listener_router, state_and_router,
+    RequestId,
+    ServerMetrics,
+    generate_request_id,
+    is_valid_request_id,
+    metrics::DURATION_BUCKETS,
+    metrics_listener_router,
+    state_and_router,
 };
 use pnpr_auth::AuthState;
-use pnpr_config::{Config, MetricsConfig};
+use pnpr_config::{
+    Config,
+    MetricsConfig,
+};
 use pnpr_fixtures::MockConfigPresets;
 
 const METRICS_TOKEN: &str = "metrics-token-0123456789abcdef0123";
@@ -142,7 +164,8 @@ async fn a_metrics_token_is_never_resolved_as_a_user_token() {
 async fn a_metrics_token_matches_without_its_surrounding_whitespace() {
     let tmp = TempDir::new().unwrap();
     let padded = format!("{METRICS_TOKEN}\n");
-    let app = app_with_metrics(&tmp, Some(MetricsConfig { token: Some(padded), listen: None }));
+    let app =
+        app_with_metrics(&tmp, Some(MetricsConfig { token: Some(padded.into()), listen: None }));
     let response = app
         .oneshot(scrape("/-/metrics", Some(METRICS_TOKEN)))
         .await
@@ -443,6 +466,10 @@ fn records_request_and_renders_prometheus() {
     assert!(output.contains("pnpr_cache_hits_total 1"));
     assert!(output.contains("pnpr_cache_misses_total 1"));
     assert!(output.contains("pnpr_login_rate_limits_total 1"));
+    assert!(output.contains("pnpr_resolution_cache_misses_total 0"));
+    assert!(output.contains(r#"pnpr_resolution_cache_hits_total{footprint="public"} 0"#));
+    assert!(output.contains(r#"pnpr_resolution_cache_stores_total{footprint="private"} 0"#));
+    assert!(output.contains(r#"pnpr_tarball_routes_total{route="hosted"} 0"#));
 
     for bound in DURATION_BUCKETS {
         assert!(output.contains(&format!(

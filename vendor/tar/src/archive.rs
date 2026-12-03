@@ -1,18 +1,35 @@
-use std::cell::{Cell, RefCell};
-use std::cmp;
-use std::convert::TryFrom;
-use std::fs;
-use std::io::prelude::*;
-use std::io::{self, SeekFrom};
-use std::marker;
-use std::path::Path;
+use std::{
+    cell::{
+        Cell,
+        RefCell,
+    },
+    cmp,
+    collections::HashSet,
+    convert::TryFrom,
+    fs,
+    io::{
+        self,
+        SeekFrom,
+        prelude::*,
+    },
+    marker,
+    path::Path,
+};
 
-use crate::entry::{EntryFields, EntryIo};
-use crate::error::TarError;
-use crate::header::BLOCK_SIZE;
-use crate::other;
-use crate::pax::*;
-use crate::{Entry, GnuExtSparseHeader, GnuSparseHeader, Header};
+use crate::{
+    Entry,
+    GnuSparseHeader,
+    Header,
+    agreement,
+    entry::{
+        EntryFields,
+        EntryIo,
+        EntryPax,
+    },
+    error::TarError,
+    header::BLOCK_SIZE,
+    other,
+};
 
 /// A top-level representation of an archive file.
 ///
@@ -31,6 +48,8 @@ pub struct ArchiveInner<R: ?Sized> {
     overwrite: bool,
     ignore_zeros: bool,
     max_metadata_size: Option<u64>,
+    read_like_node_tar: bool,
+    ended_at_end_marker: Cell<bool>,
     obj: RefCell<R>,
 }
 
@@ -49,6 +68,12 @@ struct EntriesFields<'a> {
     next: u64,
     done: bool,
     raw: bool,
+    /// Whether a header was read, and whether a block was skipped as one
+    /// node-tar cannot read.
+    read_header: bool,
+    skipped_block: bool,
+    /// The header fields that global PAX records have set so far.
+    global_pax_field_keys: HashSet<&'static str>,
 }
 
 impl<R: Read> Archive<R> {
@@ -64,6 +89,8 @@ impl<R: Read> Archive<R> {
                 overwrite: true,
                 ignore_zeros: false,
                 max_metadata_size: None,
+                read_like_node_tar: false,
+                ended_at_end_marker: Cell::new(false),
                 obj: RefCell::new(obj),
                 pos: Cell::new(0),
             },
@@ -83,10 +110,8 @@ impl<R: Read> Archive<R> {
     /// corrupted.
     pub fn entries(&mut self) -> io::Result<Entries<'_, R>> {
         let me: &mut Archive<dyn Read> = self;
-        me._entries(None).map(|fields| Entries {
-            fields,
-            _ignored: marker::PhantomData,
-        })
+        me._entries(None)
+            .map(|fields| Entries { fields, _ignored: marker::PhantomData })
     }
 
     /// Unpacks the contents tarball into the specified `dst`.
@@ -185,6 +210,22 @@ impl<R: Read> Archive<R> {
         self.inner.max_metadata_size = max_metadata_size;
     }
 
+    /// Reads two header shapes the way node-tar does instead of refusing
+    /// them: a directory entry has no data whatever its size, and the last
+    /// of two PAX records with one key wins. Also refuses a GNU long-name,
+    /// GNU long-link, or PAX entry over 1 MiB, node-tar's default
+    /// `maxMetaEntrySize`, which node-tar skips without applying. Off by
+    /// default.
+    pub fn set_read_like_node_tar(&mut self, read_like_node_tar: bool) {
+        self.inner.read_like_node_tar = read_like_node_tar;
+    }
+
+    /// Whether entry iteration stopped at an end-of-archive marker: two
+    /// zero blocks. `false` while entries remain, and when the input ended
+    /// at a header boundary or after a single zero block.
+    pub fn ended_at_end_marker(&self) -> bool {
+        self.inner.ended_at_end_marker.get()
+    }
 }
 
 impl<R: Seek + Read> Archive<R> {
@@ -198,10 +239,8 @@ impl<R: Seek + Read> Archive<R> {
     pub fn entries_with_seek(&mut self) -> io::Result<Entries<'_, R>> {
         let me: &Archive<dyn Read> = self;
         let me_seekable: &Archive<dyn SeekRead> = self;
-        me._entries(Some(me_seekable)).map(|fields| Entries {
-            fields,
-            _ignored: marker::PhantomData,
-        })
+        me._entries(Some(me_seekable))
+            .map(|fields| Entries { fields, _ignored: marker::PhantomData })
     }
 }
 
@@ -222,6 +261,9 @@ impl Archive<dyn Read + '_> {
             done: false,
             next: 0,
             raw: false,
+            read_header: false,
+            skipped_block: false,
+            global_pax_field_keys: HashSet::new(),
         })
     }
 
@@ -274,10 +316,7 @@ impl<'a, R: Read> Entries<'a, R> {
     /// on account of this library, for example taking into account GNU long name
     /// or long link archive members. Raw iteration is disabled by default.
     pub fn raw(self, raw: bool) -> Entries<'a, R> {
-        Entries {
-            fields: EntriesFields { raw, ..self.fields },
-            _ignored: marker::PhantomData,
-        }
+        Entries { fields: EntriesFields { raw, ..self.fields }, _ignored: marker::PhantomData }
     }
 }
 impl<'a, R: Read> Iterator for Entries<'a, R> {
@@ -293,10 +332,11 @@ impl<'a, R: Read> Iterator for Entries<'a, R> {
 impl<'a> EntriesFields<'a> {
     fn next_entry_raw(
         &mut self,
-        pax_extensions: Option<&[u8]>,
+        pax_extensions: Option<&agreement::PaxHeader>,
     ) -> io::Result<Option<Entry<'a, io::Empty>>> {
         let mut header = Header::new_old();
-        let mut header_pos = self.next;
+        let read_like_node_tar = self.archive.inner.read_like_node_tar;
+        let mut saw_null_block = false;
         loop {
             // Seek to the start of the next header in the archive
             let delta = self.next - self.archive.inner.pos.get();
@@ -304,66 +344,103 @@ impl<'a> EntriesFields<'a> {
 
             // EOF is an indicator that we are at the end of the archive.
             if !try_read_all(&mut &self.archive.inner, header.as_mut_bytes())? {
-                return Ok(None);
+                return self.end_of_input();
             }
 
-            // If a header is not all zeros, we have another valid header.
+            self.next += BLOCK_SIZE;
+            // If a header is not a zero block, we have another header.
             // Otherwise, check if we are ignoring zeros and continue, or break as if this is the
             // end of the archive.
-            if !header.as_bytes().iter().all(|i| *i == 0) {
-                self.next += BLOCK_SIZE;
+            let block = header.as_bytes();
+            if read_like_node_tar && agreement::is_null_block(block) {
+                // node-tar ends the archive at two null blocks with only
+                // undecodable blocks between them, and reads a header after
+                // a single one.
+                if saw_null_block && !self.archive.inner.ignore_zeros {
+                    self.archive.inner.ended_at_end_marker.set(true);
+                    return self.end_of_input();
+                }
+                saw_null_block = true;
+                continue;
+            }
+            if read_like_node_tar {
+                match self.read_node_tar_header(block, pax_extensions) {
+                    agreement::HeaderRead::Header => break,
+                    agreement::HeaderRead::ChecksumFailure => saw_null_block = false,
+                    agreement::HeaderRead::Undecodable => {}
+                }
+                self.skipped_block = true;
+                continue;
+            }
+            if !block.iter().all(|byte| *byte == 0) {
                 break;
             }
-
             if !self.archive.inner.ignore_zeros {
-                return Ok(None);
+                return self.end_at_zero_block();
             }
-            self.next += BLOCK_SIZE;
-            header_pos = self.next;
         }
+        let header_pos = self.next - BLOCK_SIZE;
+        self.read_header = true;
 
-        // Make sure the checksum is ok
-        let sum = header.as_bytes()[..148]
-            .iter()
-            .chain(&header.as_bytes()[156..])
-            .fold(0, |a, b| a + (*b as u32))
-            + 8 * 32;
-        let cksum = header.cksum()?;
-        if sum != cksum {
-            return Err(other("archive header checksum mismatch"));
+        if !self.archive.inner.read_like_node_tar {
+            let sum = header.as_bytes()[..148]
+                .iter()
+                .chain(&header.as_bytes()[156..])
+                .fold(0, |a, b| a + (*b as u32))
+                + 8 * 32;
+            let cksum = header.cksum()?;
+            if sum != cksum {
+                return Err(other("archive header checksum mismatch"));
+            }
+        }
+        let header_names =
+            self.archive.inner.read_like_node_tar.then(|| agreement::header_names(&header));
+        match &header_names {
+            Some((path, link_name)) => {
+                agreement::check_header_block(&header, (path, link_name.as_deref()))?;
+            }
+            None => agreement::check_header_block(
+                &header,
+                (&header.path_bytes(), header.link_name_bytes().as_deref()),
+            )?,
         }
 
         // PAX extensions describe the *next file entry*, not intermediary
         // extension headers (GNU LongName `L`, GNU LongLink `K`, PAX `x`/`g`).
         let entry_type = header.entry_type();
-        let is_extension_header = entry_type.is_gnu_longname()
+        let is_extension_header = agreement::is_gnu_long_name_type(entry_type.as_byte())
             || entry_type.is_gnu_longlink()
             || entry_type.is_pax_local_extensions()
             || entry_type.is_pax_global_extensions();
 
-        let mut pax_size: Option<u64> = None;
-        if let Some(pax_extensions_ref) = pax_extensions.filter(|_| !is_extension_header) {
-            pax_size = pax_extensions_value(pax_extensions_ref, PAX_SIZE);
-
-            if let Some(pax_uid) = pax_extensions_value(pax_extensions_ref, PAX_UID) {
-                header.set_uid(pax_uid);
-            }
-
-            if let Some(pax_gid) = pax_extensions_value(pax_extensions_ref, PAX_GID) {
-                header.set_gid(pax_gid);
-            }
+        let pax = pax_extensions.filter(|_| !is_extension_header);
+        if let Some(uid) = pax.and_then(|fields| fields.uid) {
+            header.set_uid(uid);
+        }
+        if let Some(gid) = pax.and_then(|fields| fields.gid) {
+            header.set_gid(gid);
         }
 
         let file_pos = self.next;
-        let mut size = header.entry_size()?;
         // If this exists, it must override the header size. Disagreement among
         // parsers allows construction of malicious archives that appear different
         // when parsed.
-        if let Some(pax_size) = pax_size {
-            size = pax_size;
+        let mut size = match pax.and_then(|fields| fields.size) {
+            Some(pax_size) => pax_size,
+            None if self.archive.inner.read_like_node_tar => {
+                agreement::header_size(&header.as_old().size)
+                    .ok_or_else(|| other("archive header has a size node-tar cannot read"))?
+            }
+            None => header.entry_size()?,
+        };
+        if !is_extension_header {
+            if self.archive.inner.read_like_node_tar && header.entry_type().is_dir() {
+                size = 0;
+            }
+            agreement::check_entry_size(&header, size)?;
         }
         if is_extension_header {
-            if let Some(limit) = self.archive.inner.max_metadata_size {
+            if let Some(limit) = self.metadata_size_limit() {
                 if size > limit {
                     return Err(other(&format!(
                         "tar metadata entry of {} bytes exceeds the {}-byte limit",
@@ -380,6 +457,7 @@ impl<'a> EntriesFields<'a> {
             header,
             long_pathname: None,
             long_linkname: None,
+            header_names,
             pax_extensions: None,
             mask: self.archive.inner.mask,
             unpack_xattrs: self.archive.inner.unpack_xattrs,
@@ -394,12 +472,56 @@ impl<'a> EntriesFields<'a> {
         let size = size
             .checked_add(BLOCK_SIZE - 1)
             .ok_or_else(|| other("size overflow"))?;
-        self.next = self
-            .next
+        self.next = self.next
             .checked_add(size & !(BLOCK_SIZE - 1))
             .ok_or_else(|| other("size overflow"))?;
 
         Ok(Some(ret.into_entry()))
+    }
+
+    /// Ends the entries. An archive whose every block node-tar skipped is not
+    /// a tar.
+    fn end_of_input(&self) -> io::Result<Option<Entry<'a, io::Empty>>> {
+        if self.skipped_block && !self.read_header {
+            return Err(other("archive has no header that node-tar can read"));
+        }
+        Ok(None)
+    }
+
+    /// Whether node-tar reads `block` as a header, rather than skipping it,
+    /// with `pax_extensions` and the global PAX records pending.
+    fn read_node_tar_header(
+        &self,
+        block: &[u8; BLOCK_SIZE as usize],
+        pax_extensions: Option<&agreement::PaxHeader>,
+    ) -> agreement::HeaderRead {
+        agreement::read_header(block, |key| {
+            self.global_pax_field_keys.contains(key)
+                || pax_extensions.is_some_and(|pax| pax.header_keys.contains(key))
+        })
+    }
+
+    /// Ends the archive at a zero block, unless data follows it, which
+    /// node-tar would read as a header.
+    fn end_at_zero_block(&mut self) -> io::Result<Option<Entry<'a, io::Empty>>> {
+        let mut block = Vec::with_capacity(BLOCK_SIZE as usize);
+        (&self.archive.inner).take(BLOCK_SIZE).read_to_end(&mut block)?;
+        if block.iter().any(|byte| *byte != 0) {
+            return Err(other("archive has data after a single zero block"));
+        }
+        if block.len() == BLOCK_SIZE as usize {
+            self.archive.inner.ended_at_end_marker.set(true);
+        }
+        Ok(None)
+    }
+
+    fn metadata_size_limit(&self) -> Option<u64> {
+        let limit = self.archive.inner.max_metadata_size;
+        if !self.archive.inner.read_like_node_tar {
+            return limit;
+        }
+        let node_tar_limit = agreement::NODE_TAR_MAX_META_ENTRY_SIZE;
+        Some(limit.map_or(node_tar_limit, |limit| limit.min(node_tar_limit)))
     }
 
     fn next_entry(&mut self) -> io::Result<Option<Entry<'a, io::Empty>>> {
@@ -413,7 +535,7 @@ impl<'a> EntriesFields<'a> {
         let mut processed = 0;
         loop {
             processed += 1;
-            let entry = match self.next_entry_raw(pax_extensions.as_deref())? {
+            let entry = match self.next_entry_raw(pax_extensions.as_ref())? {
                 Some(entry) => entry,
                 None if processed > 1 => {
                     return Err(other(
@@ -426,45 +548,114 @@ impl<'a> EntriesFields<'a> {
 
             let is_recognized_header =
                 entry.header().as_gnu().is_some() || entry.header().as_ustar().is_some();
+            let entry_type = entry.header().entry_type();
+            let is_extension_type = agreement::is_gnu_long_name_type(entry_type.as_byte())
+                || entry_type.is_gnu_longlink()
+                || entry_type.is_pax_local_extensions()
+                || entry_type.is_pax_global_extensions();
+            if is_extension_type && !is_recognized_header {
+                return Err(other("extension header in an archive header without ustar magic"));
+            }
+            let has_pending_extension =
+                gnu_longname.is_some() || gnu_longlink.is_some() || pax_extensions.is_some();
 
-            if is_recognized_header && entry.header().entry_type().is_gnu_longname() {
+            if entry_type.is_pax_global_extensions() {
+                if has_pending_extension {
+                    return Err(other(
+                        "global PAX extended header between an extension header \
+                         and the member it describes",
+                    ));
+                }
+                let mut fields = EntryFields::from(entry);
+                let pax = agreement::PaxHeader::parse(
+                    &fields.read_all()?,
+                    true,
+                    self.archive.inner.read_like_node_tar,
+                )?;
+                self.global_pax_field_keys.extend(&pax.header_keys);
+                fields.pax_extensions = Some(EntryPax::Parsed(Box::new(pax)));
+                return Ok(Some(fields.into_entry()));
+            }
+
+            if is_recognized_header && agreement::is_gnu_long_name_type(entry_type.as_byte()) {
                 if gnu_longname.is_some() {
                     return Err(other(
                         "two long name entries describing \
                          the same member",
                     ));
                 }
-                gnu_longname = Some(EntryFields::from(entry).read_all()?);
+                let value = agreement::gnu_long_value(&EntryFields::from(entry).read_all()?)?;
+                gnu_longname = Some(value);
                 continue;
             }
 
-            if is_recognized_header && entry.header().entry_type().is_gnu_longlink() {
+            if is_recognized_header
+                && entry
+                    .header()
+                    .entry_type()
+                    .is_gnu_longlink()
+            {
                 if gnu_longlink.is_some() {
                     return Err(other(
                         "two long name entries describing \
                          the same member",
                     ));
                 }
-                gnu_longlink = Some(EntryFields::from(entry).read_all()?);
+                let value = agreement::gnu_long_value(&EntryFields::from(entry).read_all()?)?;
+                gnu_longlink = Some(value);
                 continue;
             }
 
-            if is_recognized_header && entry.header().entry_type().is_pax_local_extensions() {
+            if is_recognized_header
+                && entry
+                    .header()
+                    .entry_type()
+                    .is_pax_local_extensions()
+            {
                 if pax_extensions.is_some() {
                     return Err(other(
                         "two pax extensions entries describing \
                          the same member",
                     ));
                 }
-                pax_extensions = Some(EntryFields::from(entry).read_all()?);
+                let records = EntryFields::from(entry).read_all()?;
+                pax_extensions = Some(agreement::PaxHeader::parse(
+                    &records,
+                    false,
+                    self.archive.inner.read_like_node_tar,
+                )?);
                 continue;
             }
 
+            let typeflag = entry.header().as_old().linkflag[0];
+            if !agreement::is_normal_fs_type(typeflag) {
+                if has_pending_extension {
+                    return Err(other(
+                        "extension header describes an entry type it does not apply to",
+                    ));
+                }
+                let mut fields = EntryFields::from(entry);
+                self.parse_sparse_header(&mut fields)?;
+                return Ok(Some(fields.into_entry()));
+            }
+
+            let has_long_and_pax_name = pax_extensions
+                .as_ref()
+                .is_some_and(|pax| {
+                    (gnu_longname.is_some() && pax.path.is_some())
+                        || (gnu_longlink.is_some() && pax.link_path.is_some())
+                });
             let mut fields = EntryFields::from(entry);
             fields.long_pathname = gnu_longname;
             fields.long_linkname = gnu_longlink;
-            fields.pax_extensions = pax_extensions;
-            self.parse_sparse_header(&mut fields)?;
+            fields.pax_extensions = pax_extensions.map(|pax| EntryPax::Parsed(Box::new(pax)));
+            agreement::check_resolved_entry(
+                typeflag,
+                fields.size,
+                &fields.path_bytes(),
+                fields.link_name_bytes().as_deref(),
+                has_long_and_pax_name,
+            )?;
             return Ok(Some(fields.into_entry()));
         }
     }
@@ -477,6 +668,10 @@ impl<'a> EntriesFields<'a> {
             Some(gnu) => gnu,
             None => return Err(other("sparse entry type listed but not GNU header")),
         };
+        if gnu.is_extended() {
+            // node-tar reads the extension blocks as the entry's data.
+            return Err(other("GNU sparse entries with extension headers are not supported"));
+        }
 
         // Sparse files are represented internally as a list of blocks that are
         // read. Blocks are either a bunch of 0's or they're data from the
@@ -528,41 +723,19 @@ impl<'a> EntriesFields<'a> {
                 cur = off
                     .checked_add(len)
                     .ok_or_else(|| other("more bytes listed in sparse file than u64 can hold"))?;
-                remaining = remaining.checked_sub(len).ok_or_else(|| {
-                    other(
-                        "sparse file consumed more data than the header \
+                remaining = remaining
+                    .checked_sub(len)
+                    .ok_or_else(|| {
+                        other(
+                            "sparse file consumed more data than the header \
                          listed",
-                    )
-                })?;
+                        )
+                    })?;
                 data.push(EntryIo::Data(reader.take(len)));
                 Ok(())
             };
             for block in gnu.sparse.iter() {
                 add_block(block)?
-            }
-            if gnu.is_extended() {
-                let mut ext = GnuExtSparseHeader::new();
-                ext.isextended[0] = 1;
-                let mut metadata_bytes = 0u64;
-                while ext.is_extended() {
-                    metadata_bytes = metadata_bytes.checked_add(BLOCK_SIZE)
-                        .ok_or_else(|| other("sparse metadata size overflow"))?;
-                    if let Some(limit) = self.archive.inner.max_metadata_size {
-                        if metadata_bytes > limit {
-                            return Err(other(&format!(
-                                "tar sparse metadata exceeds the {}-byte limit", limit
-                            )));
-                        }
-                    }
-                    if !try_read_all(&mut &self.archive.inner, ext.as_mut_bytes())? {
-                        return Err(other("failed to read extension"));
-                    }
-
-                    self.next += BLOCK_SIZE;
-                    for block in ext.sparse.iter() {
-                        add_block(block)?;
-                    }
-                }
             }
         }
         if cur != gnu.real_size()? {

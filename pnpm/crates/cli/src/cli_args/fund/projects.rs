@@ -4,11 +4,19 @@ use crate::cli_args::{
     deps_tree::{
         DependencyNode,
         build::{
-            BuildTreeOptions, DependenciesHierarchy, LoadedState, build_dependencies_tree,
+            BuildTreeOptions,
+            DependenciesHierarchy,
+            LoadedState,
+            build_dependencies_tree,
             importer_root_ids,
         },
         get_tree::MaxDepth,
-        graph::{BuildGraphOptions, DependencyGraph, build_dependency_graph},
+        graph::{
+            BoundPeerEdges,
+            BuildGraphOptions,
+            DependencyGraph,
+            build_dependency_graph,
+        },
         pkg_info::PkgInfoEnv,
     },
     listed_projects::listed_projects,
@@ -18,7 +26,10 @@ use pnpm_config::Config;
 use pnpm_modules_yaml::IncludedDependencies;
 use pnpm_package_manifest::safe_read_project_manifest_from_dir;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::{
+    Path,
+    PathBuf,
+};
 
 /// One listed project and its whole installed dependency tree.
 pub struct ProjectDependencies {
@@ -84,12 +95,13 @@ fn load_hierarchies(
     };
     let root_ids = importer_root_ids(env.current_lockfile, lockfile_dir, project_dirs);
     let graph = build_dependency_graph(
-        &root_ids,
+        root_ids,
         &BuildGraphOptions {
             lockfile: env.current_lockfile,
             include,
             only_projects: false,
             peer_edges: config.peer_edge_options(),
+            bound_peer_edges: BoundPeerEdges::Follow,
         },
     );
     let options = BuildTreeOptions {
@@ -100,7 +112,7 @@ fn load_hierarchies(
         only_projects: false,
         search: None,
         show_deduped_search_matches: false,
-        modules_dir_opt: Some(config.modules_dir.as_path()),
+        unsaved_modules_dir_name: None,
     };
     build_unelided_trees(&state, &env, &graph, project_dirs, &options)
 }

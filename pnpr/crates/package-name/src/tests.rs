@@ -1,4 +1,8 @@
-use super::{CanonicalPackageName, Ecosystem, is_safe_path_segment};
+use super::{
+    CanonicalPackageName,
+    Ecosystem,
+    is_safe_path_segment,
+};
 
 #[test]
 fn canonicalizes_each_ecosystem() {
@@ -67,8 +71,8 @@ fn rejects_tarball_for_other_package() {
     assert!(name.parse_tarball_name("foo-1.0.0").is_err());
 }
 
-/// `C:foo` is a drive-relative prefix on Windows — `PathBuf::join` replaces
-/// the base path with it instead of descending — so a `:` anywhere in a name,
+/// `C:foo` is a drive-relative prefix on Windows. `PathBuf::join` replaces
+/// the base path with it instead of descending, so a `:` anywhere in a name,
 /// version, or preserved non-canonical tarball basename must be rejected
 /// before it can become a storage or cache path segment.
 #[test]
@@ -207,5 +211,15 @@ fn cargo_keys_fold_case_and_separators_without_collapsing_them() {
     }
     for (raw, expected) in [("_demo", "-demo"), ("demo__crate", "demo--crate")] {
         assert_eq!(CanonicalPackageName::parse(raw, Ecosystem::Cargo).unwrap().as_str(), expected);
+    }
+}
+
+#[test]
+fn archive_entries_have_unique_relative_paths() {
+    let mut paths = super::ArchivePaths::default();
+    assert_eq!(paths.insert_directory("assets/"), Some("assets"));
+    assert_eq!(paths.insert("assets/.keep"), Some("assets/.keep"));
+    for name in ["Assets/.keep", "a/./b", "a//b", "../b", "/b", "b/", "C:/b", r"a\b"] {
+        assert_eq!(paths.insert(name), None, "{name}");
     }
 }

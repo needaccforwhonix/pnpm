@@ -1,14 +1,27 @@
 use super::{
-    super::VirtualStoreLayout, LinkHashParityFixture, make_config, package_metadata,
+    super::VirtualStoreLayout,
+    LinkHashParityFixture,
+    make_config,
+    package_metadata,
     snapshot_with_link,
 };
 use pnpm_lockfile::{
-    LockfileResolution, PackageKey, PackageMetadata, RegistryResolution, SnapshotEntry,
+    LockfileResolution,
+    PackageKey,
+    PackageMetadata,
+    RegistryResolution,
+    SnapshotEntry,
 };
-use pretty_assertions::{assert_eq, assert_ne};
+use pretty_assertions::{
+    assert_eq,
+    assert_ne,
+};
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::{
+        Path,
+        PathBuf,
+    },
 };
 
 #[test]
@@ -23,6 +36,7 @@ fn slot_dir_engine_agnostic_with_empty_allow_build_policy() {
     packages.insert(
         key.clone(),
         PackageMetadata {
+            specifiers: None,
             resolution: LockfileResolution::Registry(RegistryResolution {
                 integrity: "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
                     .parse()
@@ -77,6 +91,7 @@ fn full_pkg_id_keeps_patch_hash_when_present() {
     packages.insert(
         metadata_key,
         PackageMetadata {
+            specifiers: None,
             resolution: LockfileResolution::Registry(RegistryResolution {
                 integrity: "sha512-PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP"
                     .parse()
@@ -103,7 +118,7 @@ fn full_pkg_id_keeps_patch_hash_when_present() {
         &snapshots,
         Some(&packages),
         None,
-        &crate::platform_selection::VariantPlatforms::host(),
+        &crate::host_platform_selector(),
     );
     let node = graph
         .get(&patched_key.to_string())
@@ -125,7 +140,7 @@ fn full_pkg_id_of_a_custom_resolution_follows_its_integrity() {
         crate::virtual_store_layout::graph_hash::full_pkg_id_of(
             &key,
             Some(&packages),
-            &crate::platform_selection::VariantPlatforms::host(),
+            &crate::host_platform_selector(),
         )
     };
 
@@ -171,7 +186,7 @@ fn link_hash_matches_the_shared_typescript_fixture() {
             &snapshots,
             Some(&packages),
             Some(Path::new(&case.lockfile_dir)),
-            &crate::platform_selection::VariantPlatforms::host(),
+            &crate::host_platform_selector(),
         );
         let link_node = graph
             .get(&fixture.package.key)

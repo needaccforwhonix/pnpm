@@ -14,11 +14,21 @@
 
 use std::sync::Arc;
 
-use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use derive_more::{Display, Error};
+use base64::{
+    Engine,
+    engine::general_purpose::STANDARD as BASE64_STANDARD,
+};
+use derive_more::{
+    Display,
+    Error,
+};
 use miette::Diagnostic;
 use pnpm_lockfile::{
-    BinaryArchive, BinaryResolution, BinarySpec, LockfileResolution, PlatformAssetResolution,
+    BinaryArchive,
+    BinaryResolution,
+    BinarySpec,
+    LockfileResolution,
+    PlatformAssetResolution,
     PlatformAssetTarget,
 };
 use pnpm_network::ThrottledClient;
@@ -121,6 +131,7 @@ async fn release_assets(
     let response = http_client
         .acquire_for_url(&release_index_url)
         .await
+        .map_err(fetch_failed)?
         .get(&release_index_url)
         .send()
         .await
@@ -197,18 +208,13 @@ fn parse_asset_name(name: &str) -> Option<Vec<PlatformAssetTarget>> {
         "pc-windows-msvc" => "win32",
         _ => return None,
     };
-    let mut targets = vec![PlatformAssetTarget {
-        os: os.to_string(),
-        cpu: cpu.to_string(),
-        libc: None,
-        ..PlatformAssetTarget::default()
-    }];
+    let mut targets =
+        vec![PlatformAssetTarget { os: os.to_string(), cpu: cpu.to_string(), libc: None }];
     if os == "win32" && cpu == "x64" {
         targets.push(PlatformAssetTarget {
             os: "win32".to_string(),
             cpu: "arm64".to_string(),
             libc: None,
-            ..PlatformAssetTarget::default()
         });
     }
     Some(targets)
@@ -221,6 +227,10 @@ async fn fetch_sha256(
     let response = http_client
         .acquire_for_url(url)
         .await
+        .map_err(|error| ReadDenoAssetsError::GithubFailure {
+            url: url.to_string(),
+            error: Arc::new(error),
+        })?
         .get(url)
         .send()
         .await
@@ -251,7 +261,8 @@ fn extract_sha256(body: &str) -> Option<String> {
     bytes
         .windows(64)
         .find(|window| window.iter().all(u8::is_ascii_hexdigit))
-        .map(|window| String::from_utf8_lossy(window).to_ascii_lowercase())
+        .map(String::from_utf8_lossy)
+        .map(|from_utf8_lossy| from_utf8_lossy.to_ascii_lowercase())
 }
 
 fn decode_hex(hex: &str) -> Option<Vec<u8>> {

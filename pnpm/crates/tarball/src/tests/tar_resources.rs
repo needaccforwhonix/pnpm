@@ -1,10 +1,23 @@
 use super::{
-    AuthHeaders, Integrity, SilentReporter, StoreDir, TarballError, ThrottledClient, assert_eq,
-    fast_retry_opts, fetch_and_extract_with_retry, gzip_bytes, incompressible_tarball,
-    tar_with_entries, tempdir_with_leaked_path,
+    AuthHeaders,
+    Integrity,
+    SilentReporter,
+    StoreDir,
+    TarballError,
+    ThrottledClient,
+    assert_eq,
+    fast_retry_opts,
+    fetch_and_extract_with_retry,
+    gzip_bytes,
+    incompressible_tarball,
+    tar_with_entries,
+    tempdir_with_leaked_path,
 };
 use crate::ArchiveLimit;
-use std::io::{Read, Write};
+use std::io::{
+    Read,
+    Write,
+};
 
 const MANIFEST: &[u8] = br#"{"name":"tar-pkg","version":"1.0.0"}"#;
 
@@ -242,20 +255,14 @@ async fn a_tgz_is_not_held_to_its_unpacked_size() {
     fetch(&url, None, Some(1), store_dir).await.expect("the tgz must extract");
 }
 
+/// node-tar stops at the end-of-archive marker and ignores what follows it.
 #[tokio::test]
-async fn data_after_the_end_of_archive_fails_the_package() {
+async fn data_after_the_end_of_archive_is_ignored() {
     let mut tar = small_tar();
-    let zero_padding = vec![0u8; 10 * 1024];
-    let mut padded = tar.clone();
-    padded.extend_from_slice(&zero_padding);
     tar.extend_from_slice(b"trailing junk");
-    for (body, accepted) in [(padded, true), (tar, false)] {
-        let (_store_keep, store_dir) = tempdir_with_leaked_path();
-        let (_server, _mock, url) = serve(body, None).await;
-        let received = fetch(&url, None, None, store_dir).await;
-        dbg!(accepted, received.as_ref().err());
-        assert_eq!(received.is_ok(), accepted);
-    }
+    let (_store_keep, store_dir) = tempdir_with_leaked_path();
+    let (_server, _mock, url) = serve(tar, None).await;
+    fetch(&url, None, None, store_dir).await.expect("the tar before the marker must extract");
 }
 
 #[tokio::test]
@@ -266,11 +273,12 @@ async fn an_empty_body_is_not_an_archive() {
     assert!(matches!(error, TarballError::ReadTarballEntries(_)), "got {error:?}");
 }
 
-/// A tar whose only entry is a skipped one with a body of `len` bytes.
+/// A tar whose only entry is a skipped GNU dump directory with a body of
+/// `len` bytes.
 fn tar_with_skipped_entry(len: usize) -> Vec<u8> {
     let mut builder = tar::Builder::new(Vec::new());
     let mut header = tar::Header::new_gnu();
-    header.set_entry_type(tar::EntryType::Char);
+    header.set_entry_type(tar::EntryType::new(b'D'));
     header.set_size(len as u64);
     header.set_mode(0o644);
     header.set_cksum();

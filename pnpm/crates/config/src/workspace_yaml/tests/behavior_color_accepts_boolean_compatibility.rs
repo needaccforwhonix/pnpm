@@ -1,6 +1,14 @@
 use super::{
-    AllowBuild, ColorMode, Config, Path, RegistryEntry, SideEffectsCacheSetting,
-    WORKSPACE_MANIFEST_FILENAME, WorkspaceSettings, assert_eq, fs,
+    AllowBuild,
+    ColorMode,
+    Config,
+    Path,
+    RegistryEntry,
+    SideEffectsCacheSetting,
+    WORKSPACE_MANIFEST_FILENAME,
+    WorkspaceSettings,
+    assert_eq,
+    fs,
 };
 
 #[test]
@@ -24,7 +32,7 @@ packages:
     // `pnpm-workspace.yaml` commonly contains top-level keys we do not
     // model in `WorkspaceSettings` (packages list, catalogs, build
     // allow-lists, ...). This guards against regressions that would make
-    // serde reject those unknown keys during deserialization — i.e.
+    // serde reject those unknown keys during deserialization, i.e.
     // someone adding `deny_unknown_fields` to the struct.
     let _settings: WorkspaceSettings = serde_saphyr::from_str(yaml).unwrap();
 }
@@ -259,7 +267,7 @@ remoteSideEffectsCache:
 }
 
 /// A boolean says whether to read and write. It says nothing about the remote
-/// tier, so one an earlier layer declared has to survive it — otherwise
+/// tier, so one an earlier layer declared has to survive it; otherwise
 /// `sideEffectsCache: false` in a project silently discards the org and
 /// eligibility list the machine's global config set.
 #[test]
@@ -561,7 +569,7 @@ allowBuilds:
     assert_eq!(config.allow_builds.get("esbuild").copied(), None);
 }
 
-/// `dangerouslyAllowAllBuilds` is a single boolean — default `false`
+/// `dangerouslyAllowAllBuilds` is a single boolean, default `false`
 /// to match pnpm 11.
 #[test]
 fn parses_dangerously_allow_all_builds_from_yaml_and_applies() {
@@ -632,7 +640,7 @@ gitShallowHosts:
     let settings: WorkspaceSettings = serde_saphyr::from_str(yaml).unwrap();
     let mut config = Config::new();
 
-    // Sanity-check the default before applying — `github.com` is the
+    // Sanity-check the default before applying, `github.com` is the
     // first entry in pnpm's list, and replacement (not merging) is the
     // bit we want to verify.
     assert!(
@@ -679,8 +687,8 @@ fn axes(
 ) -> pnpm_package_is_installable::ArchitectureAxes {
     match supported {
         pnpm_package_is_installable::SupportedArchitectures::Axes(axes) => axes,
-        pnpm_package_is_installable::SupportedArchitectures::Platforms(platforms) => {
-            panic!("{platforms:?} was written as a mapping")
+        other => {
+            panic!("{other:?} was written as a mapping")
         }
     }
 }
@@ -707,6 +715,20 @@ supportedArchitectures:
     );
 }
 
+#[test]
+fn supported_architectures_rejects_mixed_forms_and_uncovered_targets() {
+    for value in [
+        "{ resolve: [linux-x64], os: [linux] }",
+        "{ resolve: [linux-x64], fetch: [darwin-arm64] }",
+        "{ resolve: [linux-x64], required: [linux-arm64] }",
+        "{ resolve: [] }",
+        "{ resolve: [linux-x64], fetc: [linux-x64] }",
+    ] {
+        let yaml = format!("supportedArchitectures: {value}");
+        let error = serde_saphyr::from_str::<WorkspaceSettings>(&yaml).unwrap_err();
+        assert!(error.to_string().contains("supportedArchitectures"), "{error}");
+    }
+}
 /// Refused rather than read as unset: a list that names no platform
 /// prepares for nothing.
 #[test]
@@ -758,7 +780,7 @@ supportedArchitectures:
 
 /// `overrides` parses as an ordered string→string map and applies
 /// onto `Config::overrides`. Order is preserved because the field is
-/// an `IndexMap` — pnpm's lockfile-drift comparison is
+/// an `IndexMap`, pnpm's lockfile-drift comparison is
 /// order-insensitive, but the read-package hook iterates the map and
 /// downstream diagnostics reference the keys in user-supplied order.
 #[test]
@@ -770,7 +792,10 @@ overrides:
   'baz>qux': '-'
 ";
     let settings: WorkspaceSettings = serde_saphyr::from_str(yaml).unwrap();
-    let overrides = settings.overrides.as_ref().expect("overrides parsed");
+    let overrides = settings.overrides
+        .as_ref()
+        .expect("overrides parsed")
+        .rules();
     let entries: Vec<_> = overrides
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
@@ -795,7 +820,12 @@ overrides:
 fn empty_overrides_map_collapses_to_none() {
     let yaml = "overrides: {}\n";
     let settings: WorkspaceSettings = serde_saphyr::from_str(yaml).unwrap();
-    assert!(settings.overrides.as_ref().is_some_and(indexmap::IndexMap::is_empty));
+    assert!(
+        settings.overrides
+            .as_ref()
+            .map(pnpm_workspace::map_settings::Rules::rules)
+            .is_some_and(indexmap::IndexMap::is_empty),
+    );
 
     let mut config = Config::new();
     settings.apply_to(&mut config, Path::new("/irrelevant"));

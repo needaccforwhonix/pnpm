@@ -3,22 +3,40 @@
 use crate::cli_args::{
     deps_tree::{
         DependencyNode,
-        build::{DependenciesHierarchy, LoadedState, importer_id_for},
+        build::{
+            DependenciesHierarchy,
+            LoadedState,
+            importer_id_for,
+        },
         get_tree::MaxDepth,
         pkg_info::PkgInfoEnv,
     },
-    list::{ListArgs, TreeRequest, recursive::dedicated_project_config},
+    list::{
+        ListArgs,
+        TreeRequest,
+        recursive::dedicated_project_config,
+    },
     recursive::discover_workspace_projects,
 };
 use pnpm_config::Config;
 use pnpm_fs::lexical_normalize;
 use pnpm_workspace::Project;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{
+        HashMap,
+        HashSet,
+    },
     future::Future,
-    path::{Path, PathBuf},
+    path::{
+        Path,
+        PathBuf,
+    },
     pin::Pin,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc,
+        Mutex,
+        PoisonError,
+    },
 };
 
 type BoxedResult<'a, Output> = Pin<Box<dyn Future<Output = miette::Result<Output>> + Send + 'a>>;
@@ -311,15 +329,9 @@ fn linked_project_dirs(projects: &[Project]) -> HashMap<PathBuf, PathBuf> {
         .map(|project| (project.root_dir.clone(), project.root_dir.clone()))
         .collect();
     for project in projects {
-        let publish_config = project.manifest.value().get("publishConfig");
-        let publish_directory = publish_config
-            .and_then(|publish_config| publish_config.get("directory"))
-            .and_then(serde_json::Value::as_str);
-        let links_publish_directory = publish_config
-            .and_then(|publish_config| publish_config.get("linkDirectory"))
-            .and_then(serde_json::Value::as_bool)
-            != Some(false);
-        if links_publish_directory && let Some(publish_directory) = publish_directory {
+        if let Some(publish_directory) =
+            pnpm_package_manifest::linked_publish_directory(project.manifest.value())
+        {
             dirs.entry(lexical_normalize(&project.root_dir.join(publish_directory)))
                 .or_insert_with(|| project.root_dir.clone());
         }

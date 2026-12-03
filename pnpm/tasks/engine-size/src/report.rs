@@ -1,5 +1,8 @@
 use crate::{
-    attribution::{Attribution, Entry},
+    attribution::{
+        Attribution,
+        Entry,
+    },
     cli_args::Lto,
     install_timing::InstallTimings,
     sections::Section,
@@ -10,6 +13,7 @@ use std::fmt::Write as _;
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub target: String,
+    pub probe_features: String,
     pub measurements: Vec<Measurement>,
 }
 
@@ -24,7 +28,10 @@ pub struct Measurement {
 
 impl Report {
     pub fn to_markdown(&self, top: usize) -> String {
-        let mut out = format!("# Engine size\n\nTarget: `{}`\n\n", self.target);
+        let mut out = format!(
+            "# Engine size\n\nTarget: `{}`\nProbe features: `{}`\n\n",
+            self.target, self.probe_features,
+        );
         out.push_str("| LTO | Stripped size | Code (symbols) | `pnpm_*` code | Cold install | Warm install |\n");
         out.push_str("| --- | ---: | ---: | ---: | ---: | ---: |\n");
         for measurement in &self.measurements {
@@ -41,15 +48,10 @@ impl Measurement {
     fn summary_row(&self) -> String {
         let (cold, warm) = self.install
             .as_ref()
-            .map_or_else(
-                || ("-".to_string(), "-".to_string()),
-                |timings| {
-                    (
-                        format!("{} ms", timings.cold_store_ms),
-                        format!("{} ms", timings.warm_store_ms),
-                    )
-                },
-            );
+            .map(|timings| {
+                (format!("{} ms", timings.cold_store_ms), format!("{} ms", timings.warm_store_ms))
+            })
+            .unwrap_or_else(|| ("-".to_string(), "-".to_string()));
         format!(
             "| {} | {} | {} | {} | {cold} | {warm} |\n",
             self.lto.as_str(),

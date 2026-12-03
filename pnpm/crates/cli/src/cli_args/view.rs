@@ -1,4 +1,4 @@
-//! `pacquet view` (aliases `info`, `show`, `v`) — print package metadata
+//! `pacquet view` (aliases `info`, `show`, `v`), print package metadata
 //! from the registry.
 //!
 //! When the package name is omitted, the nearest project manifest's `name`
@@ -6,29 +6,64 @@
 //! field arguments, only those fields are printed; otherwise a formatted
 //! summary (or, with `--json`, the whole assembled info object) is shown.
 
+pub(super) use node::node_mirror;
+
 use crate::cli_args::{
     registry_client::{
-        build_registry_client, package_endpoint_url, resolve_registries_with_override,
+        build_registry_client,
+        package_endpoint_url,
+        resolve_registries_with_override,
         resolve_target_registry_for_package,
     },
-    release_notes::{NotesReader, render_upgrade_notes, stores_notes, upgrade_notes_json},
+    release_notes::{
+        NotesReader,
+        render_upgrade_notes,
+        stores_notes,
+        upgrade_notes_json,
+    },
 };
-use chrono::{DateTime, Utc};
 use clap::Args;
-use derive_more::{Display, Error};
+use derive_more::{
+    Display,
+    Error,
+};
+use jiff::Timestamp;
 use miette::Diagnostic;
-use owo_colors::{OwoColorize, Stream, Style};
+use node::{
+    NodeView,
+    fetch_node_view,
+    node_runtime_specifier,
+};
+use owo_colors::{
+    OwoColorize,
+    Stream,
+    Style,
+};
 use pnpm_config::Config;
 use pnpm_package_manifest::safe_read_project_manifest_from_dir;
 use pnpm_resolving_npm_resolver::{
-    FetchFullMetadataOptions, FetchFullMetadataOutcome, PickPackageFromMetaOptions,
-    fetch_full_metadata, parse_bare_specifier, pick_package_from_meta,
+    FetchFullMetadataOptions,
+    FetchFullMetadataOutcome,
+    PickPackageFromMetaOptions,
+    fetch_full_metadata,
+    parse_bare_specifier,
+    pick_package_from_meta,
     pick_version_by_version_range,
 };
 use pnpm_resolving_parse_wanted_dependency::parse_wanted_dependency;
-use render::{render_fields, render_summary, to_pretty};
-use serde_json::{Map, Value};
-use std::{path::Path, sync::Arc};
+use render::{
+    render_fields,
+    render_summary,
+    to_pretty,
+};
+use serde_json::{
+    Map,
+    Value,
+};
+use std::{
+    path::Path,
+    sync::Arc,
+};
 
 /// Errors from `pacquet view`. The codes are the `ERR_PNPM_*` codes pnpm
 /// defines for these failures.
@@ -58,6 +93,13 @@ pub enum ViewError {
         #[error(not(source))]
         name: String,
         spec: String,
+    },
+
+    #[display("No versions available for {name} because it was unpublished")]
+    #[diagnostic(code(ERR_PNPM_PACKAGE_NOT_FOUND))]
+    PackageUnpublished {
+        #[error(not(source))]
+        name: String,
     },
 
     #[display("GET {url}: Not Found - 404")]
@@ -92,11 +134,16 @@ impl ViewArgs {
     pub async fn run(self, config: &Config, dir: &Path) -> miette::Result<String> {
         let package_spec = match self.params.first() {
             Some(spec) => spec.clone(),
-            None => nearest_manifest_name(dir)?,
+            None => nearest_manifest_name(dir.ancestors())?,
         };
         let fields = self.params.get(1..).unwrap_or(&[]);
 
-        let (meta, picked) =
+        if let Some(specifier) = node_runtime_specifier(&package_spec) {
+            let NodeView { info, mirror } = fetch_node_view(config, &specifier).await?;
+            return Ok(self.render(&info, fields, &mirror));
+        }
+
+        let FetchedPackage { meta, picked, registry } =
             fetch_package_metadata(config, self.registry.as_deref(), &package_spec, "view").await?;
         let mut info = assemble_info(&meta, &picked);
         if fields
@@ -108,14 +155,19 @@ impl ViewArgs {
                 info.insert(RELEASE_NOTES_FIELD.to_owned(), notes);
             }
         }
+        Ok(self.render(&info, fields, &registry))
+    }
 
+    /// The requested `fields`, a JSON dump, or the formatted summary naming
+    /// `source`, the registry or mirror `info` came from.
+    fn render(&self, info: &Value, fields: &[String], source: &str) -> String {
         if !fields.is_empty() {
-            return Ok(render_fields(&info, fields, self.json));
+            return render_fields(info, fields, self.json);
         }
         if self.json {
-            return Ok(to_pretty(&info));
+            return to_pretty(info);
         }
-        Ok(render_summary(&info))
+        render_summary(info, source)
     }
 }
 
@@ -151,21 +203,16 @@ impl ViewArgs {
     }
 }
 
-/// Find the nearest project manifest's `name`, searching upward from
-/// `start_dir`. A missing manifest is [`ViewError::MissingPackageName`]; a
-/// present-but-invalid manifest (parse error, non-object body, or no `name`)
-/// is [`ViewError::InvalidPackageJson`].
-fn nearest_manifest_name(start_dir: &Path) -> Result<String, ViewError> {
-    let mut dir = start_dir;
-    loop {
+/// Read the first manifest in nearest-to-farthest order.
+fn nearest_manifest_name<'a>(
+    directories: impl IntoIterator<Item = &'a Path>,
+) -> Result<String, ViewError> {
+    for dir in directories {
         if let Some(name) = manifest_name(dir)? {
             return Ok(name);
         }
-        match dir.parent() {
-            Some(parent) => dir = parent,
-            None => return Err(ViewError::MissingPackageName),
-        }
     }
+    Err(ViewError::MissingPackageName)
 }
 
 /// The non-empty `name` of the manifest in `dir`. A body that is not an
@@ -200,6 +247,13 @@ fn invalid_manifest(dir: &Path) -> ViewError {
     }
 }
 
+/// A packument, the version picked from it, and the registry it was read from.
+pub(super) struct FetchedPackage {
+    pub meta: pnpm_registry::Package,
+    pub picked: Arc<pnpm_registry::PackageVersion>,
+    pub registry: String,
+}
+
 /// Fetch the registry packument for `package_spec` and select the version that
 /// satisfies the spec. The caller decides how much of the result to assemble.
 pub(super) async fn fetch_package_metadata(
@@ -207,7 +261,7 @@ pub(super) async fn fetch_package_metadata(
     registry_override: Option<&str>,
     package_spec: &str,
     _command_name: &str,
-) -> miette::Result<(pnpm_registry::Package, Arc<pnpm_registry::PackageVersion>)> {
+) -> miette::Result<FetchedPackage> {
     let parsed = parse_wanted_dependency(package_spec);
     let alias = parsed.alias.as_deref();
     let bare = parsed.bare_specifier.as_deref().unwrap_or("latest");
@@ -223,7 +277,7 @@ pub(super) async fn fetch_package_metadata(
     let meta = fetch_metadata_outcome(config, &registry, &spec.name).await?;
     let picked = pick_view_version(&meta, &spec)?;
 
-    Ok((meta, picked))
+    Ok(FetchedPackage { meta, picked, registry })
 }
 
 async fn fetch_metadata_outcome(
@@ -252,7 +306,7 @@ async fn fetch_metadata_outcome(
     match outcome {
         FetchFullMetadataOutcome::Modified(meta) => Ok(*meta),
         FetchFullMetadataOutcome::NotModified => {
-            miette::bail!("registry returned 304 Not Modified unexpectedly for {package_name}")
+            miette::bail!("registry returned 304 Not Modified unexpectedly for {package_name}");
         }
     }
 }
@@ -311,23 +365,25 @@ fn version_data(meta: &pnpm_registry::Package, picked: &pnpm_registry::PackageVe
         .unwrap_or_else(|| serde_json::to_value(picked).unwrap_or(Value::Null))
 }
 
-/// Map a metadata-fetch failure to the matching pnpm error. A `404`
-/// becomes [`ViewError::Fetch404`] (pnpm's `ERR_PNPM_FETCH_404`); every
-/// other failure is surfaced verbatim.
 fn map_fetch_error(
     error: pnpm_resolving_npm_resolver::FetchMetadataError,
     registry: &str,
     pkg_name: &str,
 ) -> miette::Report {
     use pnpm_resolving_npm_resolver::FetchMetadataError;
-    if let FetchMetadataError::Network { error: ref source, .. } = error
-        && source.status() == Some(reqwest::StatusCode::NOT_FOUND)
-    {
-        let url = package_endpoint_url(registry, pkg_name)
-            .unwrap_or_else(|_| format!("{registry}{pkg_name}"));
-        return ViewError::Fetch404 { url: pnpm_network::redact_url_credentials(&url) }.into();
+    match error {
+        FetchMetadataError::Network { error: ref source, .. }
+            if source.status() == Some(reqwest::StatusCode::NOT_FOUND) =>
+        {
+            let url = package_endpoint_url(registry, pkg_name)
+                .unwrap_or_else(|_| format!("{registry}{pkg_name}"));
+            ViewError::Fetch404 { url: pnpm_network::redact_url_credentials(&url) }.into()
+        }
+        FetchMetadataError::Unpublished { .. } => {
+            ViewError::PackageUnpublished { name: pkg_name.to_owned() }.into()
+        }
+        error => miette::Report::new(error),
     }
-    miette::Report::new(error)
 }
 
 #[cfg(test)]
@@ -348,4 +404,5 @@ fn pick_view_version(
     })
 }
 
+mod node;
 mod render;

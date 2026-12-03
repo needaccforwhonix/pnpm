@@ -5,43 +5,62 @@
 //! versions, and pick the one (or the set) matching a user-supplied
 //! selector. The selector may be:
 //!
-//! - `latest` or an empty selector — the newest stable entry in the
+//! - `latest` or an empty selector, the newest stable entry in the
 //!   index, or the first entry when the index has no stable entry (the
 //!   newest build on a prerelease channel such as `nightly`).
-//! - `lts` — the newest entry tagged with any LTS codename.
-//! - An LTS codename (`argon`, `iron`, ...) — `*` within that codename.
-//! - A semver range — pick the [`max_satisfying_stable_first`] version.
+//! - `lts`, the newest entry tagged with any LTS codename.
+//! - An LTS codename (`argon`, `iron`, ...), `*` within that codename.
+//! - A semver range, pick the [`max_satisfying_stable_first`] version.
 
 use std::sync::Arc;
 
-use derive_more::{Display, Error};
+use derive_more::{
+    Display,
+    Error,
+};
 use miette::Diagnostic;
-use node_semver::{Range, Version};
-use pnpm_network::{AuthHeaders, ThrottledClient};
+use node_semver::{
+    Range,
+    Version,
+};
+use pnpm_network::{
+    AuthHeaders,
+    ThrottledClient,
+};
 use serde::Deserialize;
 
 /// Pattern matched against archive entries pacquet strips out of the
-/// Node.js tarball — `npm`, `npx`, and `corepack` ship with Node but
+/// Node.js tarball, `npm`, `npx`, and `corepack` ship with Node but
 /// pnpm manages its own package managers, so the install layer
 /// excludes them.
 pub const NODE_EXTRAS_IGNORE_PATTERN: &str = r"^(?:(?:lib/)?node_modules/(?:npm|corepack)(?:/|$)|bin/(?:npm|npx|corepack)$|(?:npm|npx|corepack)(?:\.(?:cmd|ps1))?$)";
 
 /// One row of the `index.json` Node.js publishes for each mirror.
-///
-/// `version` arrives with a leading `v`; pacquet strips it at the
-/// deserialization boundary. `lts` is either `false` (non-LTS build)
-/// or a string codename — JSON deserialization needs the union shape.
 #[derive(Debug, Clone)]
-pub(crate) struct NodeVersion {
-    pub(crate) version: String,
-    pub(crate) lts: Option<String>,
+pub struct NodeRelease {
+    /// The version without the leading `v` the index spells it with.
+    pub version: String,
+    /// The LTS codename. The index writes `false` for a non-LTS build.
+    pub lts: Option<String>,
+    /// The row as the index publishes it.
+    pub index_entry: serde_json::Map<String, serde_json::Value>,
+}
+
+impl NodeRelease {
+    /// Publication time at the UTC date precision of the Node.js index.
+    #[must_use]
+    pub fn release_date(&self) -> Option<&str> {
+        self.index_entry.get("date")?.as_str()
+    }
 }
 
 #[derive(Debug, Deserialize)]
-struct RawNodeVersion {
+struct RawNodeRelease {
     version: String,
     #[serde(default)]
     lts: serde_json::Value,
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Errors raised by [`resolve_node_version`] and [`resolve_node_versions`].
@@ -72,7 +91,7 @@ pub enum ResolveNodeVersionError {
 ///
 /// `node_mirror_base_url` falls back to the official `release` channel
 /// when `None`. Returns `Ok(None)` when the index is reachable but no
-/// version satisfies the selector — the caller raises
+/// version satisfies the selector, the caller raises
 /// `ERR_PNPM_NODEJS_VERSION_NOT_FOUND`.
 pub async fn resolve_node_version(
     http_client: &ThrottledClient,
@@ -96,12 +115,44 @@ pub async fn resolve_node_version_with_auth(
     version_spec: &str,
     node_mirror_base_url: Option<&str>,
 ) -> Result<Option<String>, ResolveNodeVersionError> {
-    let all_versions = fetch_all_versions(http_client, auth_headers, node_mirror_base_url).await?;
+    let releases = fetch_node_releases(http_client, auth_headers, node_mirror_base_url).await?;
+    Ok(pick_node_version(&releases, version_spec))
+}
+
+/// Pick the single best version for a selector from a mirror's
+/// releases, as [`resolve_node_version`] does.
+#[must_use]
+pub fn pick_node_version(releases: &[NodeRelease], version_spec: &str) -> Option<String> {
+    pick_release(releases.iter(), version_spec)
+}
+
+pub(crate) fn pick_release<'a>(
+    releases: impl Iterator<Item = &'a NodeRelease> + Clone,
+    version_spec: &str,
+) -> Option<String> {
     if is_latest_selector(version_spec) {
-        return Ok(latest_version(&all_versions));
+        return latest_version(releases);
     }
-    let (versions, range) = filter_versions(&all_versions, version_spec);
-    Ok(max_satisfying_stable_first(&versions, &range))
+    let (versions, range) = filter_versions(releases, version_spec);
+    max_satisfying_stable_first(&versions, &range)
+}
+
+pub(super) fn lowest_matching_version<'a>(
+    releases: impl Iterator<Item = &'a NodeRelease>,
+    selector: &str,
+) -> Option<String> {
+    let selector = if is_latest_selector(selector) { "*" } else { selector };
+    let (versions, range) = filter_versions(releases, selector);
+    let range = Range::parse(&range).ok()?;
+    versions
+        .into_iter()
+        .filter_map(|raw| {
+            let version = Version::parse(&raw).ok()?;
+            satisfies_with_prereleases(&version, &range)
+                .then_some((!version.pre_release.is_empty(), version, raw))
+        })
+        .min()
+        .map(|(_, _, raw)| raw)
 }
 
 /// Pick every Node.js version a selector accepts against a mirror.
@@ -131,7 +182,7 @@ pub async fn resolve_node_versions_with_auth(
     version_spec: Option<&str>,
     node_mirror_base_url: Option<&str>,
 ) -> Result<Vec<String>, ResolveNodeVersionError> {
-    let all_versions = fetch_all_versions(http_client, auth_headers, node_mirror_base_url).await?;
+    let all_versions = fetch_node_releases(http_client, auth_headers, node_mirror_base_url).await?;
     let Some(version_spec) = version_spec else {
         return Ok(all_versions
             .into_iter()
@@ -139,9 +190,9 @@ pub async fn resolve_node_versions_with_auth(
             .collect());
     };
     if is_latest_selector(version_spec) {
-        return Ok(latest_version(&all_versions).into_iter().collect());
+        return Ok(latest_version(all_versions.iter()).into_iter().collect());
     }
-    let (versions, range) = filter_versions(&all_versions, version_spec);
+    let (versions, range) = filter_versions(all_versions.iter(), version_spec);
     let Ok(parsed_range) = Range::parse(&range) else { return Ok(Vec::new()) };
     Ok(versions
         .into_iter()
@@ -152,22 +203,28 @@ pub async fn resolve_node_versions_with_auth(
         .collect())
 }
 
-fn latest_version(versions: &[NodeVersion]) -> Option<String> {
+fn latest_version<'a>(
+    mut versions: impl Iterator<Item = &'a NodeRelease> + Clone,
+) -> Option<String> {
     versions
-        .iter()
+        .clone()
         .find(|version| {
             Version::parse(&version.version)
                 .is_ok_and(|parsed| parsed.pre_release.is_empty())
         })
-        .or_else(|| versions.first())
+        .or_else(|| versions.next())
         .map(|version| version.version.clone())
 }
 
-async fn fetch_all_versions(
+/// Fetch a mirror's release index, newest release first.
+///
+/// `node_mirror_base_url` falls back to the official `release` channel
+/// when `None`.
+pub async fn fetch_node_releases(
     http_client: &ThrottledClient,
     auth_headers: &AuthHeaders,
     node_mirror_base_url: Option<&str>,
-) -> Result<Vec<NodeVersion>, ResolveNodeVersionError> {
+) -> Result<Vec<NodeRelease>, ResolveNodeVersionError> {
     let base = node_mirror_base_url.unwrap_or("https://nodejs.org/download/release/");
     let url = format!("{base}index.json");
     let response = http_client
@@ -183,19 +240,22 @@ async fn fetch_all_versions(
             status: response.status.as_u16(),
         });
     }
-    let raw: Vec<RawNodeVersion> = serde_json::from_slice(&response.body)
+    let raw: Vec<RawNodeRelease> = serde_json::from_slice(&response.body)
         .map_err(|error| ResolveNodeVersionError::DecodeIndex {
             url: url.clone(),
             error: Arc::new(error),
         })?;
     Ok(raw
         .into_iter()
-        .map(|entry| NodeVersion {
-            version: entry.version
+        .map(|entry| {
+            let version = entry.version
                 .strip_prefix('v')
                 .unwrap_or(&entry.version)
-                .to_string(),
-            lts: lts_codename(entry.lts),
+                .to_string();
+            let mut index_entry = entry.rest;
+            index_entry.insert("version".to_string(), entry.version.into());
+            index_entry.insert("lts".to_string(), entry.lts.clone());
+            NodeRelease { version, lts: lts_codename(entry.lts), index_entry }
         })
         .collect())
 }
@@ -215,11 +275,14 @@ fn lts_codename(value: serde_json::Value) -> Option<String> {
 
 /// Reduce the mirror index into the candidate set + matching range
 /// for the user's selector.
-fn filter_versions(versions: &[NodeVersion], version_selector: &str) -> (Vec<String>, String) {
+fn filter_versions<'a>(
+    versions: impl IntoIterator<Item = &'a NodeRelease>,
+    version_selector: &str,
+) -> (Vec<String>, String) {
     if version_selector == "lts" {
         return (
             versions
-                .iter()
+                .into_iter()
                 .filter(|version| version.lts.is_some())
                 .map(|version| version.version.clone())
                 .collect(),
@@ -230,7 +293,7 @@ fn filter_versions(versions: &[NodeVersion], version_selector: &str) -> (Vec<Str
         let wanted = version_selector.to_ascii_lowercase();
         return (
             versions
-                .iter()
+                .into_iter()
                 .filter(|version| {
                     version.lts
                         .as_deref()
@@ -243,7 +306,7 @@ fn filter_versions(versions: &[NodeVersion], version_selector: &str) -> (Vec<Str
     }
     (
         versions
-            .iter()
+            .into_iter()
             .map(|version| version.version.clone())
             .collect(),
         version_selector.to_string(),
@@ -252,7 +315,7 @@ fn filter_versions(versions: &[NodeVersion], version_selector: &str) -> (Vec<Str
 
 /// A selector is a "tag" only when it parses as neither a `Version`
 /// nor a `Range`. The punctuation check that a full dist-tag validator
-/// would run is skipped — [`filter_versions`]'s only consumer is the
+/// would run is skipped, [`filter_versions`]'s only consumer is the
 /// LTS-codename branch, and codenames are alphabetic.
 fn is_dist_tag(selector: &str) -> bool {
     Version::parse(selector).is_err() && Range::parse(selector).is_err()
@@ -290,7 +353,7 @@ fn max_satisfying(versions: &[String], range: &str) -> Option<String> {
 /// non-prerelease comparators.
 ///
 /// `node-semver`'s [`Version::satisfies`] rejects prerelease versions
-/// against non-prerelease comparators by default — for example
+/// against non-prerelease comparators by default, for example
 /// `18.0.0-rc.1` against `^18.0.0` returns `false`. JavaScript's
 /// `semver` library exposes an `includePrerelease` opt-in that lets
 /// that pairing match, which node version resolution enables

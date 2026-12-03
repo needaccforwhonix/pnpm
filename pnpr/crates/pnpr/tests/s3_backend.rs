@@ -6,18 +6,47 @@
 use crate::npm;
 
 use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
+    body::{
+        Body,
+        to_bytes,
+    },
+    http::{
+        Request,
+        StatusCode,
+    },
 };
 use futures_util::StreamExt;
-use npm::{npm_tgz, publish_doc, sri_sha512};
-use object_store::{ObjectStore, memory::InMemory, path::Path as ObjectPath};
-use pnpr::{Config, HostedStoreConfig, MaxUsers, router};
+use npm::{
+    npm_tgz,
+    publish_doc,
+    sri_sha512,
+};
+use object_store::{
+    ObjectStore,
+    memory::InMemory,
+    path::Path as ObjectPath,
+};
+use pnpr::{
+    Config,
+    HostedStoreConfig,
+    MaxUsers,
+    router,
+};
 use pnpr_fixtures::MockConfigPresets;
-use serde_json::{Value, json};
+use serde_json::{
+    Value,
+    json,
+};
 use std::{
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    path::{Path, PathBuf},
+    net::{
+        Ipv4Addr,
+        SocketAddr,
+        SocketAddrV4,
+    },
+    path::{
+        Path,
+        PathBuf,
+    },
     sync::Arc,
 };
 use tempfile::TempDir;
@@ -31,7 +60,7 @@ const ARCHIVES: &str = "default/npm/archives";
 fn s3_config(storage: PathBuf, store: Arc<dyn ObjectStore>) -> Config {
     let listen = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4873));
     let mut config = Config::static_serve(listen, storage);
-    config.http.public_url = "http://example.test".to_string();
+    config.http.public_url = Some("http://example.test".to_string());
     config.identity.auth.users.max_users = MaxUsers::Unlimited;
     config.storage.hosted_backend = HostedStoreConfig::ObjectStore { store, prefix: String::new() };
     config
@@ -43,7 +72,7 @@ async fn publishes_to_and_serves_from_the_object_store() {
     let storage = tmp.path().to_path_buf();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let app = router(s3_config(storage.clone(), Arc::clone(&store)));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     let bytes = &npm_tgz("mypkg", "1.0.0", b"fake-tarball-bytes");
     let body = publish_doc("mypkg", "1.0.0", bytes);
@@ -107,7 +136,7 @@ async fn rejected_publish_uploads_nothing_and_leaves_no_staging_file() {
     let storage = tmp.path().to_path_buf();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let app = router(s3_config(storage.clone(), Arc::clone(&store)));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     let mut body = publish_doc("bad-pkg", "1.0.0", b"actual-bytes");
     // Declare an integrity over different bytes than the body carries,
@@ -127,7 +156,7 @@ async fn rejected_publish_uploads_nothing_and_leaves_no_staging_file() {
     assert_eq!(staging_file_count(&storage), 0, "no staging tmp file should be left behind");
 }
 
-/// A full-package unpublish (`DELETE /:pkg/-rev/:rev`) must remove the
+/// A full-package unpublish must remove the
 /// package's objects from the bucket.
 #[tokio::test]
 async fn unpublish_removes_the_package_from_the_bucket() {
@@ -135,7 +164,7 @@ async fn unpublish_removes_the_package_from_the_bucket() {
     let storage = tmp.path().to_path_buf();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let app = router(s3_config(storage.clone(), Arc::clone(&store)));
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     let body = publish_doc("mypkg", "1.0.0", b"fake-tarball-bytes");
     let request = Request::put("/npm/mypkg")
@@ -153,7 +182,7 @@ async fn unpublish_removes_the_package_from_the_bucket() {
     );
     assert_eq!(bucket_archives(&store).await.len(), 1, "the tarball uploaded");
 
-    let request = Request::delete("/npm/mypkg/-rev/anything")
+    let request = Request::delete("/npm/mypkg")
         .header("Authorization", format!("Bearer {token}"))
         .body(Body::empty())
         .unwrap();
@@ -228,7 +257,7 @@ async fn add_user_and_get_token(
 
 /// An embedder supplying its own store gives a prefix in the form a person
 /// writes it. `S3Store` concatenates the prefix onto the key, so a raw
-/// `packages` has to be normalized on the way in — otherwise every object
+/// `packages` has to be normalized on the way in; otherwise every object
 /// lands at `packagesdefault/...` and nothing that reads by prefix finds it.
 #[tokio::test]
 async fn a_caller_supplied_prefix_is_normalized_before_it_reaches_the_keys() {
@@ -237,7 +266,7 @@ async fn a_caller_supplied_prefix_is_normalized_before_it_reaches_the_keys() {
 
     let listen = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4873));
     let mut config = Config::static_serve(listen, tmp.path().to_path_buf());
-    config.http.public_url = "http://example.test".to_string();
+    config.http.public_url = Some("http://example.test".to_string());
     config.identity.auth.users.max_users = MaxUsers::Unlimited;
     config.storage.hosted_backend = HostedStoreConfig::ObjectStore {
         store: Arc::clone(&store),
@@ -246,7 +275,7 @@ async fn a_caller_supplied_prefix_is_normalized_before_it_reaches_the_keys() {
     };
 
     let app = router(config);
-    let (app, token) = add_user_and_get_token(app, "alice", "secret").await;
+    let (app, token) = add_user_and_get_token(app, "alice", "secret123").await;
 
     let body = publish_doc("mypkg", "1.0.0", b"fake-tarball-bytes");
     let response = app

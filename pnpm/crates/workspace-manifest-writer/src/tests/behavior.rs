@@ -1,7 +1,19 @@
 use super::{
-    TempDir, UpdateWorkspaceManifestOptions, WORKSPACE_MANIFEST_FILENAME, catalogs, fs, overrides,
-    run, run_age_excludes, run_allow_builds, run_allow_builds_clearing_legacy, run_overrides,
-    run_prune_allow_builds, run_remove_overrides, run_scaffold_allow_builds, run_update_field,
+    TempDir,
+    UpdateWorkspaceManifestOptions,
+    WORKSPACE_MANIFEST_FILENAME,
+    catalogs,
+    fs,
+    overrides,
+    run,
+    run_age_excludes,
+    run_allow_builds,
+    run_allow_builds_clearing_legacy,
+    run_overrides,
+    run_prune_allow_builds,
+    run_remove_overrides,
+    run_scaffold_allow_builds,
+    run_update_field,
     run_with,
 };
 
@@ -67,7 +79,7 @@ fn inserts_entry_into_a_four_space_indented_block() {
 #[test]
 fn quotes_scoped_package_keys() {
     // A key starting with `@` cannot be a YAML plain scalar, so it must be
-    // quoted — both when creating the block and when adding an entry.
+    // quoted; both when creating the block and when adding an entry.
     let out = run(None, &catalogs(&[("default", &[("@pnpm.e2e/foo", "1.0.0")])])).expect("written");
     assert_eq!(out, "catalog:\n  '@pnpm.e2e/foo': 1.0.0\n");
 
@@ -138,7 +150,7 @@ fn allow_builds_preserves_other_keys_and_comments() {
 fn allow_builds_upserts_a_key_containing_a_colon() {
     // Artifact allow-build keys keep the full pkgId, which contains `:`
     // (e.g. a tarball/git URL). The upsert must find and toggle the
-    // existing entry instead of appending a duplicate — which a
+    // existing entry instead of appending a duplicate, which a
     // first-colon line scan would do by truncating the key.
     let key = "foo@https://example.com/foo.tgz";
     let original = format!("allowBuilds:\n  '{key}': false\n");
@@ -539,6 +551,14 @@ fn set_object_field_with_json() {
 }
 
 #[test]
+fn set_string_field_preserves_multiple_trailing_newlines() {
+    let value = serde_json::json!("text\n\n");
+    let out = run_update_field(Some("cacheDir: ~/cache\n"), "notes", &value).expect("file written");
+    let parsed: serde_json::Value = serde_saphyr::from_str(&out).expect("parse");
+    assert_eq!(parsed["notes"], value);
+}
+
+#[test]
 fn delete_last_field_leaves_no_trailing_blank_line() {
     let out = run_update_field(
         Some("cacheDir: ~/cache\n\nvirtualStoreDir: .pnpm\n"),
@@ -566,6 +586,37 @@ fn delete_last_field_keeps_a_kept_chomped_block_scalars_trailing_blank() {
             .expect("file kept");
         assert_eq!(out, format!("notes: {header}\n  foo\n\n"), "header {header}");
     }
+}
+
+#[test]
+fn delete_last_field_keeps_a_kept_chomped_block_scalars_trailing_blank_with_crlf() {
+    let original = "notes: |+\r\n  foo\r\n\r\nvirtualStoreDir: .pnpm\r\n";
+    let out = run_update_field(Some(original), "virtualStoreDir", &serde_json::Value::Null)
+        .expect("file kept");
+    eprintln!("{out}");
+    assert_eq!(out, "notes: |+\r\n  foo\r\n\r\n");
+}
+
+#[test]
+fn delete_last_field_keeps_a_kept_chomped_block_scalar_starting_with_nbsp() {
+    let original = "notes: |+\n  \u{00a0}foo\n  bar\n\nvirtualStoreDir: .pnpm\n";
+    let out = run_update_field(Some(original), "virtualStoreDir", &serde_json::Value::Null)
+        .expect("file kept");
+    eprintln!("{out}");
+    let parsed: serde_json::Value = serde_saphyr::from_str(&out).expect("valid yaml");
+    assert_eq!(parsed["notes"], "\u{00a0}foo\nbar\n\n");
+    assert_eq!(out, "notes: |+\n  \u{00a0}foo\n  bar\n\n");
+}
+
+#[test]
+fn delete_last_field_keeps_enclosing_kept_scalar_when_body_contains_header_like_line() {
+    let original = "notes: |+\n  example: |4+\n   text\n\nvirtualStoreDir: .pnpm\n";
+    let out = run_update_field(Some(original), "virtualStoreDir", &serde_json::Value::Null)
+        .expect("file kept");
+    eprintln!("{out}");
+    let parsed: serde_json::Value = serde_saphyr::from_str(&out).expect("valid yaml");
+    assert_eq!(parsed["notes"], "example: |4+\n text\n\n");
+    assert_eq!(out, "notes: |+\n  example: |4+\n   text\n\n");
 }
 
 #[test]
@@ -788,4 +839,51 @@ fn minimum_release_age_exclude_falls_back_to_single_quotes_when_ambiguous_or_unq
         out,
         "packages:\n  - packages/*\nminimumReleaseAgeExclude:\n  - '@better-auth/core@1.7.3'\n",
     );
+}
+
+#[test]
+fn writes_nested_overrides_and_keeps_the_policy_after_removing_the_last_rule() {
+    for original in
+        ["overrides:\n  rules: {}\n  unused: warn\n", "overrides: {rules: {}, unused: warn}\n"]
+    {
+        let updated = run_overrides(Some(original), &overrides(&[("example", "1.0.0")])).unwrap();
+        let parsed: serde_json::Value = serde_saphyr::from_str(&updated).unwrap();
+        assert_eq!(parsed["overrides"]["rules"]["example"], "1.0.0", "{updated}");
+        let removed = run_remove_overrides(Some(&updated), &["example"]).unwrap();
+        let parsed: serde_json::Value = serde_saphyr::from_str(&removed).unwrap();
+        assert_eq!(
+            parsed["overrides"],
+            serde_json::json!({"unused": "warn", "rules": {}}),
+            "{removed}",
+        );
+    }
+}
+
+#[test]
+fn writes_nested_catalog_entries_and_preserves_the_policy_when_pruning() {
+    for original in
+        ["catalog:\n  unused: prune\n  entries: {}\n", "catalog: {unused: prune, entries: {}}\n"]
+    {
+        let updated = run(Some(original), &catalogs(&[("default", &[("example", "^1")])])).unwrap();
+        let parsed: serde_json::Value = serde_saphyr::from_str(&updated).unwrap();
+        assert_eq!(parsed["catalog"]["entries"]["example"], "^1", "{updated}");
+        let consumer = super::project(serde_json::json!({}));
+        let removed = super::run_cleanup(Some(&updated), None, &[&consumer]).unwrap();
+        let parsed: serde_json::Value = serde_saphyr::from_str(&removed).unwrap();
+        assert_eq!(
+            parsed["catalog"],
+            serde_json::json!({"unused": "prune", "entries": {}}),
+            "{removed}",
+        );
+    }
+}
+
+#[test]
+fn multiline_flow_sections_survive_removing_the_last_entry() {
+    let overrides = "overrides: {\n  unused: ignore,\n  rules: {example: '^1'}\n}\n";
+    assert_eq!(run_remove_overrides(Some(overrides), &["example"]).as_deref(), Some(overrides));
+
+    let catalog = "catalog: {\n  unused: prune,\n  entries: {example: '^1'}\n}\n";
+    let project = super::project(serde_json::json!({}));
+    assert_eq!(super::run_cleanup(Some(catalog), None, &[&project]).as_deref(), Some(catalog));
 }

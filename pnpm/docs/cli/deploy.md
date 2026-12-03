@@ -5,9 +5,11 @@ title: "pnpm deploy"
 
 Deploy a package from a workspace. During deployment, the files of the deployed package are copied to the target directory. All dependencies of the deployed package, including dependencies from the workspace, are installed inside an isolated `node_modules` directory at the target directory. The target directory will contain a portable package that can be copied to a server and executed without additional steps.
 
+When the selected project declares a `link:` dependency on a directory outside the workspace projects, pnpm resolves its dependencies and includes the package in the deployment.
+
 :::note
 
-Since v12.2.0, `pnpm deploy` no longer requires [`injectWorkspacePackages`](../workspaces.md#injectworkspacepackages). A linked workspace dependency is rewritten to a `file:` dependency in the dedicated deploy lockfile. The peer dependencies it declares are bound the way an injected install binds them: to the version its parent provides. If the parent does not depend on the peer, pnpm looks further up, to the deployed project. A peer that no ancestor provides is bound to the deployed graph's own resolution.
+Since v12.2.0, `pnpm deploy` no longer requires [`injectWorkspacePackages`](../workspaces.md#injectworkspacepackages). A linked workspace dependency is rewritten to a `file:` dependency in the dedicated deploy lockfile. The peer dependencies it declares are bound the way an injected install binds them: to the version its parent provides. If the parent does not depend on the peer, pnpm looks further up, to the deployed project. A peer that no ancestor provides is bound to the deployed graph's own resolution. This includes optional peers declared only in [`peerDependenciesMeta`](../package_json.md#peerdependenciesmeta).
 
 The binding is ambiguous when the ancestors provide more than one package or version, or when no ancestor provides the peer and the deployed graph holds more than one version. The deploy then fails with `ERR_PNPM_DEPLOY_AMBIGUOUS_PEER`, naming the package, the peer, and the competing resolutions. Pin the peer to one version with an [`overrides`](../settings/dependency-resolution.md#overrides) entry, or turn `injectWorkspacePackages` on, which is the setting that decides between the candidates.
 
@@ -28,6 +30,8 @@ pnpm --filter=<deployed project name> deploy <target directory>
 ```
 
 The filter must select exactly one project. Selecting none fails with `ERR_PNPM_NOTHING_TO_DEPLOY`, and selecting several fails with `ERR_PNPM_CANNOT_DEPLOY_MANY`. A target directory that is unsafe to write, such as the workspace root, fails with `ERR_PNPM_INVALID_DEPLOY_TARGET`.
+
+Relative `file:` paths in root `overrides` are resolved from the source workspace. Their dependencies are included in the deployed package.
 
 In case you build your project before deployment, also use the `--prod` option to skip `devDependencies` installation.
 
@@ -55,6 +59,15 @@ ENTRYPOINT ["node", "index.js"]
 ```
 
 A deployed symlink to a directory inside the project is kept even if the directory is not deployed. So is a symlink to a missing path inside the project, such as a link into a removed `node_modules`. A link into `node_modules` resolves to the dependency installed in the output directory. A symlink to a file that is not deployed is replaced by a copy of the file.
+
+To deploy without registry metadata, keep the source lockfile and populate the
+store with `pnpm install` or `pnpm fetch` before running `pnpm deploy --offline`.
+This also works with per-project lockfiles and `--legacy`. Use `--trust-lockfile`
+if deployment should skip supply-chain policy checks on the locked dependencies.
+New or changed dependencies may still require registry metadata.
+
+Deployment preserves the recorded peer bindings of injected workspace packages,
+including when using [`lockfile.format: v13`](../settings/store.md#lockfileformat).
 
 ## Options
 
@@ -91,6 +104,8 @@ Packages in `devDependencies` won't be installed.
 Force legacy deploy implementation.
 
 By default, `pnpm deploy` will try creating a dedicated lockfile from a shared lockfile for deployment. The `--legacy` flag disables this behavior.
+
+Legacy deploy checks patch usage only for package names in the deployed dependency graph. An unmatched patch for a deployed package still triggers an unused-patch diagnostic.
 
 Since v12.4.1, the legacy implementation prefers the versions the source workspace lockfile pins, wherever they still satisfy the deployed project's ranges.
 

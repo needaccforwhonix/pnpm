@@ -1,11 +1,34 @@
 use super::{
-    Arc, AtomicUsize, CappedDnsResolver, Duration, ForInstallsError, NetworkSettings,
-    NoProxyMatcher, NoProxySetting, NonZeroUsize, Ordering, PerRegistryTls, ProxyConfig,
-    ProxyError, RecordingResolver, Semaphore, TEST_CA_PEM, TEST_CLIENT_PKCS1_CERT,
-    TEST_CLIENT_PKCS1_KEY, ThrottledClient, TlsConfig, Url, list, parse_proxy_url, strip_userinfo,
+    Arc,
+    AtomicUsize,
+    CappedDnsResolver,
+    Duration,
+    ForInstallsError,
+    NetworkSettings,
+    NoProxyMatcher,
+    NoProxySetting,
+    NonZeroUsize,
+    Ordering,
+    PerRegistryTls,
+    ProxyConfig,
+    ProxyError,
+    RecordingResolver,
+    Semaphore,
+    TEST_CA_PEM,
+    TEST_CLIENT_PKCS1_CERT,
+    TEST_CLIENT_PKCS1_KEY,
+    ThrottledClient,
+    TlsConfig,
+    Url,
+    list,
+    parse_proxy_url,
+    strip_userinfo,
 };
 use reqwest::dns::Resolve as _;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{
+    AsyncReadExt as _,
+    AsyncWriteExt as _,
+};
 
 #[tokio::test]
 async fn capped_dns_resolver_limits_concurrency() {
@@ -121,7 +144,7 @@ fn no_proxy_matcher_leading_dot_matches_subdomains() {
 fn no_proxy_matcher_empty_entries_never_match() {
     // Trailing/leading commas in `.npmrc` already get filtered in the
     // config layer's `parse_no_proxy`, but a malformed `List(vec![""])`
-    // must still fail to match — defense in depth at the matcher.
+    // must still fail to match, defense in depth at the matcher.
     let matcher = NoProxyMatcher::from(Some(&list(&[""])));
     let got = matcher.matches_host("anything.example");
     assert!(!got, "matcher={matcher:?} host=anything.example expected miss, got match");
@@ -268,7 +291,7 @@ fn for_installs_with_invalid_proxy_url_errors() {
 
 #[test]
 fn for_installs_with_socks_proxy_url_builds() {
-    // Smoke test that the `socks` reqwest feature is wired correctly —
+    // Smoke test that the `socks` reqwest feature is wired correctly,
     // a socks URL must not be rejected at parse time, and the client
     // must build.
     let proxy = ProxyConfig {
@@ -372,6 +395,7 @@ async fn no_redirect_client_returns_the_first_redirect_response() {
     let response = client
         .acquire_for_url_without_redirects_with_priority(&url, 0)
         .await
+        .expect("registry client")
         .get(&url)
         .send()
         .await
@@ -483,7 +507,7 @@ fn for_installs_with_valid_ca_pem_builds() {
 
 #[test]
 fn for_installs_with_multiple_ca_pems_builds() {
-    // Same cert twice — exercises the `for` loop over `tls.ca`.
+    // Same cert twice, exercises the `for` loop over `tls.ca`.
     let tls = TlsConfig {
         ca: vec![TEST_CA_PEM.to_string(), TEST_CA_PEM.to_string()],
         ..TlsConfig::default()
@@ -499,7 +523,7 @@ fn for_installs_with_multiple_ca_pems_builds() {
 
 #[test]
 fn for_installs_strict_ssl_false_relaxes_verification() {
-    // `danger_accept_invalid_certs(true)` is a builder-level toggle —
+    // `danger_accept_invalid_certs(true)` is a builder-level toggle;
     // we can't observe it directly without a self-signed-cert HTTPS
     // server, and mockito speaks plain HTTP only. Asserting the
     // client builds is the best we can do here.
@@ -515,7 +539,7 @@ fn for_installs_strict_ssl_false_relaxes_verification() {
 
 #[test]
 fn for_installs_strict_ssl_default_is_true() {
-    // No explicit `strict_ssl` — `apply_tls` should leave the
+    // No explicit `strict_ssl`, `apply_tls` should leave the
     // builder's default cert verification untouched (which is the
     // same as strict_ssl=true). Asserting the client builds is the
     // best we can do without a server; the absence of
@@ -545,7 +569,7 @@ fn for_installs_local_address_pinned() {
 
 #[test]
 fn for_installs_with_malformed_client_identity_errors() {
-    // PKCS#8 PEM parser rejects garbage — surfaces as
+    // PKCS#8 PEM parser rejects garbage, surfaces as
     // `InvalidClientIdentity`.
     let tls = TlsConfig {
         cert: Some("not a real cert".to_string()),
@@ -567,30 +591,118 @@ fn for_installs_with_malformed_client_identity_errors() {
 
 // --- Per-registry routing tests ---
 
-#[test]
-fn for_installs_builds_per_registry_clients() {
-    // Two per-registry overrides — one per host — plus an empty
-    // override that `from_map` drops. The constructor should
-    // produce a client per non-empty override.
-    use crate::RegistryTls;
-    use std::collections::HashMap;
-    let mut map = HashMap::new();
-    map.insert(
-        "//reg-a.example.com/".to_string(),
-        RegistryTls { ca: Some(TEST_CA_PEM.to_string()), ..RegistryTls::default() },
-    );
-    map.insert(
-        "//reg-b.example.com/".to_string(),
-        RegistryTls { ca: Some(TEST_CA_PEM.to_string()), ..RegistryTls::default() },
-    );
-    let per_registry = PerRegistryTls::from_map(map);
-    ThrottledClient::for_installs(
+#[tokio::test]
+async fn metadata_skips_backoff_for_a_malformed_scoped_identity() {
+    let url = "https://registry.example/private/package";
+    let routes = PerRegistryTls::from_map(std::collections::HashMap::from([(
+        "//registry.example/private/".to_owned(),
+        crate::RegistryTls {
+            cert: Some("invalid certificate".to_owned()),
+            key: Some("invalid key".to_owned()),
+            ..Default::default()
+        },
+    )]));
+    let client = ThrottledClient::for_installs(
         &ProxyConfig::default(),
         &TlsConfig::default(),
-        &per_registry,
+        &routes,
         &NetworkSettings::default(),
     )
-    .expect("per-registry config builds");
+    .expect("scoped identity is deferred");
+    let auth = crate::AuthHeaders::default();
+    let request = crate::PackageRequest {
+        url,
+        package: "fixture",
+        auth: &auth,
+        headers: reqwest::header::HeaderMap::new(),
+        method: reqwest::Method::GET,
+        priority: crate::UNPRIORITIZED,
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        request.send(&client, crate::RetryOpts::default()),
+    )
+    .await
+    .expect("a TLS configuration error must skip metadata retry backoff");
+    let error = result.err().expect("invalid client identity");
+    assert!(error.is_builder());
+}
+
+#[tokio::test]
+async fn invalid_registry_identity_only_fails_requests_for_its_route() {
+    let registry = "//registry.example/private/";
+    let routes = PerRegistryTls::from_map(std::collections::HashMap::from([(
+        registry.to_owned(),
+        crate::RegistryTls {
+            cert: Some(include_str!("../../tests/fixtures/test-client-v1.crt").to_owned()),
+            key: Some(TEST_CLIENT_PKCS1_KEY.to_owned()),
+            ..Default::default()
+        },
+    )]));
+    let client = ThrottledClient::for_installs(
+        &ProxyConfig::default(),
+        &TlsConfig::default(),
+        &routes,
+        &NetworkSettings { network_concurrency: 1, ..NetworkSettings::default() },
+    )
+    .expect("unused invalid registry identity must not block initialization");
+
+    let url = "https://registry.example/private/pkg?token=secret";
+    let occupied = client.acquire_for_url("https://other.example/").await.expect("default client");
+    for decode_content in [true, false] {
+        let acquisition = client.acquire_with_client(
+            url,
+            0,
+            crate::ClientVariant { forbid_redirects: true, decode_content },
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), acquisition)
+            .await
+            .expect("TLS validation precedes waiting for a request slot");
+        let error = result.err().expect("selected registry identity must fail");
+        assert_eq!(
+            error.url().map(reqwest::Url::as_str),
+            Some("https://registry.example/private/"),
+        );
+    }
+    drop(occupied);
+    let error = client
+        .get_bytes_with_secure_auth_and_retry(
+            url,
+            &crate::AuthHeaders::default(),
+            None,
+            crate::RetryOpts::default(),
+        )
+        .await
+        .err()
+        .expect("retrying GET preserves the matched registry");
+    assert_eq!(error.url().map(reqwest::Url::as_str), Some("https://registry.example/private/"));
+    let mut server = mockito::Server::new_async().await;
+    let start = format!("{}/start", server.url());
+    let redirect = server
+        .mock("GET", "/start")
+        .with_status(302)
+        .with_header("location", url)
+        .expect(2)
+        .create_async()
+        .await;
+    let error = client
+        .get_response_with_scoped_headers(&start, |request, _| request)
+        .await
+        .err()
+        .expect("redirect target selects its invalid identity");
+    assert_eq!(error.url().map(reqwest::Url::as_str), Some("https://registry.example/private/"));
+
+    let error = client
+        .acquire_for_url(&start)
+        .await
+        .expect("source client")
+        .get(&start)
+        .send()
+        .await
+        .expect_err("automatic redirect must not use the source TLS configuration");
+    assert!(error.is_redirect(), "{error:?}");
+    redirect.assert_async().await;
+    client.acquire_for_url("https://registry.example/public/pkg").await.expect("unrelated route");
 }
 
 #[tokio::test]
@@ -601,7 +713,7 @@ async fn acquire_for_url_routes_per_registry_then_falls_back() {
     // URLs that don't. The semaphore is still shared, so the two
     // calls can interleave under concurrency.
     //
-    // We can't compare `Client` instances directly — reqwest's
+    // We can't compare `Client` instances directly, reqwest's
     // `Client` doesn't implement `PartialEq`. Compare the underlying
     // pointer instead: `&Client` is what the guard derefs to, and two
     // distinct builds produce two distinct `Client` allocations.
@@ -621,8 +733,10 @@ async fn acquire_for_url_routes_per_registry_then_falls_back() {
     )
     .expect("valid");
 
-    let scoped_guard = throttled.acquire_for_url("https://reg.example.com/pkg").await;
-    let default_guard = throttled.acquire_for_url("https://other.example.org/pkg").await;
+    let scoped_guard =
+        throttled.acquire_for_url("https://reg.example.com/pkg").await.expect("registry client");
+    let default_guard =
+        throttled.acquire_for_url("https://other.example.org/pkg").await.expect("registry client");
     let scoped_ptr: *const reqwest::Client = &raw const *scoped_guard;
     let default_ptr: *const reqwest::Client = &raw const *default_guard;
     assert_ne!(
@@ -630,14 +744,14 @@ async fn acquire_for_url_routes_per_registry_then_falls_back() {
         "scoped and default URLs must route through different reqwest clients",
     );
 
-    let scoped_guard =
-        throttled.acquire_for_url_without_redirects_with_priority("https://reg.example.com/pkg", 0)
-            .await;
-    let default_guard = throttled.acquire_for_url_without_redirects_with_priority(
-        "https://other.example.org/pkg",
-        0,
-    )
-    .await;
+    let scoped_guard = throttled
+        .acquire_for_url_without_redirects_with_priority("https://reg.example.com/pkg", 0)
+        .await
+        .expect("registry client");
+    let default_guard = throttled
+        .acquire_for_url_without_redirects_with_priority("https://other.example.org/pkg", 0)
+        .await
+        .expect("registry client");
     let scoped_ptr: *const reqwest::Client = &raw const *scoped_guard;
     let default_ptr: *const reqwest::Client = &raw const *default_guard;
     assert_ne!(
@@ -689,8 +803,11 @@ async fn per_registry_route_selects_the_client_for_the_requested_redirect_mode()
     // routing first: a route map that lost the key would fall back
     // and still look green.
     {
-        let routed_guard = throttled.acquire_for_url(&url).await;
-        let unmatched_guard = throttled.acquire_for_url("https://other.example.org/pkg").await;
+        let routed_guard = throttled.acquire_for_url(&url).await.expect("registry client");
+        let unmatched_guard = throttled
+            .acquire_for_url("https://other.example.org/pkg")
+            .await
+            .expect("registry client");
         let routed: *const reqwest::Client = &raw const *routed_guard;
         let unmatched: *const reqwest::Client = &raw const *unmatched_guard;
         assert_ne!(routed, unmatched, "the fixture URL must reach its own routed client");
@@ -699,6 +816,7 @@ async fn per_registry_route_selects_the_client_for_the_requested_redirect_mode()
     let blocked = throttled
         .acquire_for_url_without_redirects_with_priority(&url, 0)
         .await
+        .expect("registry client")
         .get(&url)
         .send()
         .await
@@ -708,6 +826,7 @@ async fn per_registry_route_selects_the_client_for_the_requested_redirect_mode()
     let followed = throttled
         .acquire_for_url(&url)
         .await
+        .expect("registry client")
         .get(&url)
         .send()
         .await
@@ -720,12 +839,14 @@ async fn per_registry_route_selects_the_client_for_the_requested_redirect_mode()
 
 #[tokio::test]
 async fn acquire_for_url_falls_back_to_default_when_no_overrides() {
-    // The common case — no per-registry overrides at all. The lookup
+    // The common case, no per-registry overrides at all. The lookup
     // short-circuits and `acquire_for_url` always returns the
     // default client.
     let throttled = ThrottledClient::new_for_installs();
-    let permit_a = throttled.acquire_for_url("https://example.com/").await;
-    let permit_b = throttled.acquire_for_url("https://other.example.org/").await;
+    let permit_a =
+        throttled.acquire_for_url("https://example.com/").await.expect("registry client");
+    let permit_b =
+        throttled.acquire_for_url("https://other.example.org/").await.expect("registry client");
     let a_ptr: *const reqwest::Client = &raw const *permit_a;
     let b_ptr: *const reqwest::Client = &raw const *permit_b;
     assert_eq!(a_ptr, b_ptr, "without overrides every URL should hit the default client");
@@ -734,7 +855,7 @@ async fn acquire_for_url_falls_back_to_default_when_no_overrides() {
 #[test]
 fn for_installs_with_pkcs1_client_key_builds() {
     // rustls's `Identity::from_pem` accepts PKCS#1, PKCS#8, and EC keys.
-    // This test pins that contract — if a future change narrows the
+    // This test pins that contract, if a future change narrows the
     // accepted key formats, this build will fail with a clear
     // `InvalidClientIdentity`.
     let tls = TlsConfig {

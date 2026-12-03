@@ -1,24 +1,45 @@
 use super::{
     super::{
-        Decision, OptimisticRepeatInstallCheck, check_optimistic_repeat_install,
+        Decision,
+        OptimisticRepeatInstallCheck,
+        check_optimistic_repeat_install,
         deps_status::install_args_from_state,
     },
-    assert_deps_status_converges_after_collision, backdate_validated_files, check,
-    check_with_lockfile, content_check_decision, isolated_included, setup_content_check_project,
-    setup_fresh_install, setup_fresh_install_with_config, validate_existing_files,
-    write_empty_lockfile, write_registry_lockfile, write_state,
+    assert_deps_status_converges_after_collision,
+    backdate_validated_files,
+    check,
+    check_with_lockfile,
+    content_check_decision,
+    isolated_included,
+    setup_content_check_project,
+    setup_fresh_install,
+    setup_fresh_install_with_config,
+    validate_existing_files,
+    write_empty_lockfile,
+    write_registry_lockfile,
+    write_state,
 };
 use crate::install_state::{
     settings::current_settings,
-    timestamps::{FileMtime, modified_at_or_after},
+    timestamps::{
+        FileMtime,
+        modified_at_or_after,
+    },
 };
 use indexmap::IndexMap;
 use pnpm_config::Config;
 use pnpm_lockfile::MaybeLazyLockfile;
 use pnpm_modules_yaml::IncludedDependencies;
 use pnpm_package_manifest::PackageManifest;
-use pnpm_workspace_state::{ProjectEntry, WorkspaceState, WorkspaceStateSettings};
-use std::{collections::BTreeMap, fs};
+use pnpm_workspace_state::{
+    ProjectEntry,
+    WorkspaceState,
+    WorkspaceStateSettings,
+};
+use std::{
+    collections::BTreeMap,
+    fs,
+};
 use tempfile::tempdir;
 
 /// Happy path: state is fresh, manifest hasn't been touched since
@@ -220,7 +241,7 @@ fn returns_skipped_when_a_package_extension_injects_a_local_file_dependency() {
 }
 /// A local file dependency injected via a packageExtension's
 /// optionalDependencies does not bail when optionals are excluded from
-/// the install — they aren't installed, so their contents can't be stale.
+/// the install; they aren't installed, so their contents can't be stale.
 #[test]
 fn returns_up_to_date_when_a_package_extension_optional_dependency_is_excluded() {
     let (dir, config, manifest) = setup_fresh_install_with_config(
@@ -278,7 +299,7 @@ fn returns_up_to_date_when_a_package_extension_optional_dependency_is_excluded()
     assert_eq!(decision, Decision::UpToDate);
 }
 /// Specs the git, remote-tarball, and registry resolvers claim must not
-/// bail — matching them would disable the fast path for every project
+/// bail, matching them would disable the fast path for every project
 /// with git dependencies.
 #[test]
 fn returns_up_to_date_when_specs_are_not_local_paths() {
@@ -288,7 +309,7 @@ fn returns_up_to_date_when_specs_are_not_local_paths() {
         "1.0.0",
         concat!(
             r#""dependencies":{"foo":"user/repo","bar":"github:user/repo","#,
-            // `quux` is a git shorthand whose committish ends in .tgz — it
+            // `quux` is a git shorthand whose committish ends in .tgz; it
             // must not be mistaken for a local tarball.
             r#""baz":"https://example.com/pkg.tgz","qux":"~1.2.3","quux":"user/repo#release.tgz"}"#,
         ),
@@ -317,7 +338,7 @@ fn returns_skipped_when_config_disabled() {
     let config = config.leak();
 
     // Even though the state file is missing (would also skip), the
-    // disabled-config branch is checked first — that's the reason
+    // disabled-config branch is checked first; that's the reason
     // string we assert on.
     let decision = check(
         workspace_root,
@@ -383,7 +404,7 @@ fn returns_up_to_date_when_the_manifest_is_rewritten_unchanged() {
 
     let manifest_path = dir.path().join("package.json");
     fs::write(&manifest_path, r#"{"name":"root","version":"1.0.0"}"#).unwrap();
-    pnpm_testing_utils::fs::bump_mtime(&manifest_path);
+    pnpm_testing_utils_registry::fs::bump_mtime(&manifest_path);
     let rewritten_manifest = PackageManifest::from_path(manifest_path).unwrap();
 
     let decision = check(
@@ -401,7 +422,7 @@ fn returns_up_to_date_for_a_satisfied_edit_on_a_current_thread_runtime() {
     let (dir, config) = setup_content_check_project();
     let manifest_path = dir.path().join("package.json");
     fs::write(&manifest_path, super::FOO_MANIFEST_EDITED).unwrap();
-    pnpm_testing_utils::fs::bump_mtime(&manifest_path);
+    pnpm_testing_utils_registry::fs::bump_mtime(&manifest_path);
     let edited_manifest = PackageManifest::from_path(manifest_path).unwrap();
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -549,14 +570,14 @@ fn returns_skipped_when_a_scope_moves_to_another_registry() {
         },
     );
     let project_manifests = [(dir.path().to_path_buf(), &manifest)];
-    let recorded = crate::install_state::recorded_registry_prefixes(recorded_config);
+    let recorded = crate::install_state::settings::recorded_registry_prefixes(recorded_config);
     assert_eq!(recorded, Some(BTreeMap::from([("work".to_string(), work.to_string())])));
 
     let mut routed = recorded_config.clone();
     routed.registries_by_scope.insert("@corp".to_string(), work.to_string());
     let routed = routed.leak();
 
-    assert_eq!(crate::install_state::recorded_registry_prefixes(routed), recorded);
+    assert_eq!(crate::install_state::settings::recorded_registry_prefixes(routed), recorded);
     assert_eq!(
         crate::install_state::settings::recorded_registry_routes(routed).get("@corp"),
         Some(&work.to_string()),
@@ -566,6 +587,48 @@ fn returns_skipped_when_a_scope_moves_to_another_registry() {
         Decision::Skipped { reason } if reason.contains("settings"),
     ));
 }
+#[test]
+fn run_checks_registry_routes_when_its_install_can_resolve_the_whole_lockfile() {
+    for (ci, filtered, shared_lockfile, selected_resolved, expects_drift) in [
+        (true, false, true, false, false),
+        (false, true, true, true, false),
+        (false, true, true, false, true),
+        (false, true, false, true, true),
+        (false, false, true, true, true),
+    ] {
+        let (dir, config) = super::setup_content_check_project();
+        let mut config = config.clone();
+        config.ci = ci;
+        config.shared_workspace_lockfile = shared_lockfile;
+        config.registries_by_scope.insert("@example".into(), "https://registry.example/".into());
+        if filtered {
+            config.filter.push(".".into());
+        }
+        let mut state = pnpm_workspace_state::load_workspace_state(dir.path()).unwrap().unwrap();
+        state.settings.selected_registry_routes_resolved = selected_resolved;
+        state.settings.installed_registry_routes =
+            Some(crate::install_state::settings::recorded_registry_routes(&config));
+        pnpm_workspace_state::update_workspace_state(dir.path(), &state).unwrap();
+        let manifest = PackageManifest::from_path(dir.path().join("package.json")).unwrap();
+        let projects = [(dir.path().to_path_buf(), &manifest)];
+        let status = super::workspace_deps_status_for_selected(
+            &dir,
+            config.leak(),
+            &projects,
+            &[dir.path()],
+        );
+        let expected = if expects_drift {
+            super::RunDepsStatus::Outdated {
+                issue: "The value of the registryRoutes setting has changed".into(),
+                install_args: Vec::new(),
+            }
+        } else {
+            super::RunDepsStatus::UpToDate
+        };
+        assert_eq!(status, expected);
+    }
+}
+
 /// Drift in `minimumReleaseAgeIgnoreMissingTime` invalidates the cached
 /// state. pnpm resolves it to a concrete `true` default and records it,
 /// so pacquet records and compares it too.
@@ -762,7 +825,7 @@ fn returns_skipped_when_package_extensions_drift() {
 }
 /// Drift in `dedupeDirectDeps` invalidates the cached state. The
 /// setting steers which symlinks each non-root workspace project's
-/// `node_modules/` ends up with — flipping it changes the on-disk
+/// `node_modules/` ends up with, flipping it changes the on-disk
 /// shape, so the fast path can't reuse the previous install.
 #[test]
 fn returns_skipped_when_dedupe_direct_deps_drifts() {
@@ -810,7 +873,7 @@ fn returns_skipped_when_dedupe_direct_deps_drifts() {
 /// consume during install (e.g. `packageExtensions`,
 /// `excludeLinksFromLockfile`) does NOT trip the settings-drift gate.
 /// Pacquet ignores those fields because its install pipeline
-/// doesn't react to them — invalidating the fast path on a value
+/// doesn't react to them, invalidating the fast path on a value
 /// pacquet can't actually consume would force a redundant reinstall
 /// every time a user runs `pacquet install` after `pnpm install` in
 /// the same project, which is the scenario the vlt benchmark
@@ -937,7 +1000,10 @@ fn install_args_reproduce_the_recorded_dependency_groups() {
 
 #[test]
 fn install_already_up_to_date_bails_before_walking_projects_when_workspace_state_is_missing() {
-    use crate::{UpToDateFastPathCheck, install_already_up_to_date};
+    use crate::{
+        UpToDateFastPathCheck,
+        install_already_up_to_date,
+    };
     use pnpm_package_manifest::DependencyGroup;
 
     let dir = tempdir().unwrap();

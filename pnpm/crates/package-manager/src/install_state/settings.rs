@@ -1,41 +1,92 @@
 //! Comparing the settings a previous install recorded against the current ones.
 
 pub(crate) use install_policy::recorded_extend_node_path_matches;
-pub(crate) use platforms::{
-    linked_platform_missing, linked_platform_to_record, recorded_platforms_match,
-};
 pub(crate) use recorded_values::{
-    catalogs_to_json, empty_json_object, filter_null_object_values,
-    link_workspace_packages_to_json, map_node_linker,
+    catalogs_to_json,
+    empty_json_object,
+    filter_null_object_values,
+    link_workspace_packages_to_json,
+    map_node_linker,
+    release_tool_hashes,
 };
 pub(crate) use registry_prefixes::{
-    ResolvedImporters, recorded_default_registry, recorded_registry_prefixes,
-    recorded_registry_routes, recorded_registry_routes_after_install, records_registry_keys_of,
+    ResolvedImporters,
+    recorded_default_registry,
+    recorded_registry_prefixes,
+    recorded_registry_routes,
+    recorded_registry_routes_after_install,
+    records_registry_keys_of,
     registry_key_settings_differ,
+};
+pub(crate) use side_effects_cache_key::{
+    partly_applied_side_effects_cache_key,
+    recorded_side_effects_cache_key_matches,
+    side_effects_cache_key_settings_of,
 };
 
 mod agent_skills;
 mod equivalence;
 mod install_policy;
-mod platforms;
 mod recorded_values;
 mod registry_prefixes;
+mod side_effects_cache_key;
 mod store_location;
 use agent_skills::agent_skills_settings;
 use equivalence::{
-    allow_builds_match, enable_global_virtual_store_match, package_extensions_match,
+    allow_builds_match,
+    enable_global_virtual_store_match,
+    package_extensions_match,
     patched_dependencies_match,
+    reference_time_moved_back,
 };
 use install_policy::install_policy_settings;
-use platforms::{live_linked_platform, supported_architectures_json};
 use recorded_values::map_trust_policy;
+use side_effects_cache_key::side_effects_cache_key_settings;
 
 use pnpm_catalogs_types::Catalogs;
-use pnpm_config::{Config, NodeLinker};
+use pnpm_config::{
+    Config,
+    NodeLinker,
+    version_policy::ResolvedPackageVersions,
+};
 use pnpm_modules_yaml::IncludedDependencies;
 use pnpm_package_is_installable::SupportedArchitectures;
-use pnpm_workspace_state::{WorkspaceState, WorkspaceStateSettings};
-use std::path::Path;
+use pnpm_workspace_state::{
+    WorkspaceState,
+    WorkspaceStateSettings,
+};
+use std::cell::LazyCell;
+
+/// The workspace-state key of [`global_virtual_store_layout_version`]. It is
+/// not a setting a user can name, so a message words it separately.
+pub(crate) const GLOBAL_VIRTUAL_STORE_LAYOUT_VERSION_KEY: &str = "globalVirtualStoreLayoutVersion";
+
+pub(crate) fn global_virtual_store_layout_version(config: &Config) -> Option<u8> {
+    config.enable_global_virtual_store.then_some(
+        pnpm_deps_restorer::GLOBAL_VIRTUAL_STORE_LAYOUT_VERSION,
+    )
+}
+
+/// Whether the `supportedArchitectures` recorded by the last install
+/// matches `live` (today's CLI-merged value). Read from the workspace
+/// state for the frozen path's lockfile-up-to-date early return, whose
+/// other guards (`wanted == current`, `.modules.yaml` consistency) cannot
+/// see an architecture change: the skip set it would produce differs, so
+/// the shortcut must not fire. A missing or unreadable state (`None`)
+/// reports a match only when `live` is also unset, the conservative
+/// direction is a full install.
+pub(crate) fn recorded_supported_architectures_match(
+    recorded: Option<&WorkspaceState>,
+    live: Option<&SupportedArchitectures>,
+) -> bool {
+    let recorded =
+        recorded.and_then(|state| state.settings.supported_architectures.as_ref());
+    recorded
+        == live
+            .map(serde_json::to_value)
+            .and_then(Result::ok)
+            .as_ref()
+}
 
 /// Compare today's settings against what the previous install
 /// recorded.
@@ -48,9 +99,9 @@ use std::path::Path;
 /// key absent from the recorded state as `undefined`. So the reverse
 /// scenario (pacquet wrote the state, pnpm reads it next) stays on the
 /// fast path only for keys whose pnpm-resolved value is also
-/// `undefined`. Every key pnpm resolves to a concrete default —
-/// `excludeLinksFromLockfile` (`false`), `minimumReleaseAge` (`1440`),
-/// `minimumReleaseAgeIgnoreMissingTime` (`true`) — must therefore be
+/// `undefined`. Every key pnpm resolves to a concrete default
+/// (`excludeLinksFromLockfile` (`false`), `minimumReleaseAge` (`1440`),
+/// `minimumReleaseAgeIgnoreMissingTime` (`true`)) must therefore be
 /// written by [`current_settings`] and compared here, or pnpm would
 /// report drift and re-run a (no-op) install on every command after a
 /// pacquet install. `enableGlobalVirtualStore` is `undefined` by
@@ -69,21 +120,22 @@ use std::path::Path;
 pub(crate) fn first_setting_drift(
     state: &WorkspaceState,
     config: &Config,
-    node_linker: NodeLinker,
-    included: IncludedDependencies,
-    supported_architectures: Option<&SupportedArchitectures>,
+    load_prune_versions: &dyn Fn() -> Option<ResolvedPackageVersions>,
+    layout: crate::RepeatInstallLayout<'_>,
     ignored_workspace_state_settings: &[&str],
 ) -> Option<&'static str> {
-    let mut current = current_settings(config, node_linker, included, supported_architectures);
-    let recorded_linked = state.settings.linked_platform.as_deref();
-    current.linked_platform = recorded_linked.map(|recorded| {
-        live_linked_platform(Some(recorded), supported_architectures)
-    });
+    let current = current_settings(
+        config,
+        layout.node_linker,
+        layout.included,
+        layout.supported_architectures,
+    );
     SettingsComparison {
         recorded: &state.settings,
         live: &current,
         ignored: ignored_workspace_state_settings,
-        workspace_dir: config.workspace_dir.as_deref(),
+        config,
+        prune_versions: LazyCell::new(load_prune_versions),
     }
     .first_drift()
 }
@@ -96,11 +148,15 @@ macro_rules! return_drift_if {
     };
 }
 
+mod release_policy;
+
 struct SettingsComparison<'a> {
     recorded: &'a WorkspaceStateSettings,
     live: &'a WorkspaceStateSettings,
     ignored: &'a [&'a str],
-    workspace_dir: Option<&'a Path>,
+    config: &'a Config,
+    prune_versions:
+        LazyCell<Option<ResolvedPackageVersions>, &'a dyn Fn() -> Option<ResolvedPackageVersions>>,
 }
 
 impl SettingsComparison<'_> {
@@ -111,6 +167,7 @@ impl SettingsComparison<'_> {
             .or_else(|| self.resolution_drift())
             .or_else(|| self.workspace_policy_drift())
             .or_else(|| self.agent_skills_drift())
+            .or_else(|| self.side_effects_cache_key_drift())
             .or_else(|| self.store_location_drift())
             .or_else(|| self.install_policy_drift())
     }
@@ -159,6 +216,7 @@ impl SettingsComparison<'_> {
     fn lockfile_drift(&self) -> Option<&'static str> {
         let recorded = self.recorded;
         let live = self.live;
+        return_drift_if!(self, "lockfile.format", recorded.lockfile_format != live.lockfile_format);
         return_drift_if!(
             self,
             "lockfile.includeResolutionSettings",
@@ -172,7 +230,15 @@ impl SettingsComparison<'_> {
         );
         let registry_keys_drift = registry_key_settings_differ(recorded, live);
         return_drift_if!(self, "registryPrefixes", registry_keys_drift);
-        return_drift_if!(self, "registryRoutes", recorded.registry_routes != live.registry_routes);
+        if self.registry_routes_differ() {
+            return Some("registryRoutes");
+        }
+        let reference_time_drift = reference_time_moved_back(
+            recorded.reference_time.as_deref(),
+            live.reference_time.as_deref(),
+            jiff::Timestamp::now(),
+        );
+        return_drift_if!(self, "referenceTime", reference_time_drift);
         None
     }
     fn linking_drift(&self) -> Option<&'static str> {
@@ -194,6 +260,7 @@ impl SettingsComparison<'_> {
             "sideEffectsCache.exclude",
             recorded.side_effects_cache_exclude != live.side_effects_cache_exclude,
         );
+
         return_drift_if!(
             self,
             "hoistWorkspacePackages",
@@ -221,25 +288,12 @@ impl SettingsComparison<'_> {
         let live = self.live;
         return_drift_if!(
             self,
-            "minimumReleaseAge",
-            recorded.minimum_release_age != live.minimum_release_age,
+            "blockExoticSubdeps",
+            recorded.block_exotic_subdeps != live.block_exotic_subdeps,
         );
-        return_drift_if!(
-            self,
-            "minimumReleaseAgeExclude",
-            recorded.minimum_release_age_exclude != live.minimum_release_age_exclude,
-        );
-        return_drift_if!(
-            self,
-            "minimumReleaseAgeIgnoreMissingTime",
-            recorded.minimum_release_age_ignore_missing_time
-                != live.minimum_release_age_ignore_missing_time,
-        );
-        return_drift_if!(
-            self,
-            "minimumReleaseAgeStrict",
-            recorded.minimum_release_age_strict != live.minimum_release_age_strict,
-        );
+        if let Some(drift) = self.minimum_release_age_drift() {
+            return Some(drift);
+        }
         return_drift_if!(
             self,
             "nodeLinker",
@@ -253,13 +307,18 @@ impl SettingsComparison<'_> {
             live.package_extensions.as_ref(),
         );
         return_drift_if!(self, "packageExtensions", package_extensions_drift);
+        return_drift_if!(
+            self,
+            "ghReleaseTools",
+            recorded.gh_release_tools != live.gh_release_tools,
+        );
         None
     }
     fn workspace_policy_drift(&self) -> Option<&'static str> {
         let recorded = self.recorded;
         let live = self.live;
         let patched_dependencies_drift =
-            !patched_dependencies_match(recorded, live, self.workspace_dir);
+            !patched_dependencies_match(recorded, live, self.config.workspace_dir.as_deref());
         return_drift_if!(self, "patchedDependencies", patched_dependencies_drift);
         return_drift_if!(
             self,
@@ -282,25 +341,20 @@ impl SettingsComparison<'_> {
             "supportedArchitectures",
             recorded.supported_architectures != live.supported_architectures,
         );
-        return_drift_if!(self, "linkedPlatform", recorded.linked_platform != live.linked_platform);
-        return_drift_if!(self, "trustPolicy", recorded.trust_policy != live.trust_policy);
-        return_drift_if!(
-            self,
-            "trustPolicyExclude",
-            recorded.trust_policy_exclude != live.trust_policy_exclude,
-        );
-        return_drift_if!(
-            self,
-            "trustPolicyIgnoreAfter",
-            recorded.trust_policy_ignore_after != live.trust_policy_ignore_after,
-        );
-        None
+        self.trust_policy_drift()
     }
+}
+
+fn recorded_package_extensions(config: &Config) -> Option<serde_json::Value> {
+    config.package_extensions
+        .as_ref()
+        .map(serde_json::to_value)
+        .and_then(Result::ok)
 }
 
 /// Build the [`WorkspaceStateSettings`] that today's install would
 /// write. Shared with `install::build_workspace_state` so the
-/// freshness check sees the same byte shape the writer produced —
+/// freshness check sees the same byte shape the writer produced,
 /// when one side grows a field, the other automatically does too.
 pub(crate) fn current_settings(
     config: &Config,
@@ -323,6 +377,7 @@ pub(crate) fn current_settings(
         // is `true`; an off store maps back to the omitted `None`.
         enable_global_virtual_store: config.enable_global_virtual_store.then_some(true),
         exclude_links_from_lockfile: Some(config.exclude_links_from_lockfile),
+        gh_release_tools: release_tool_hashes(config),
         hoist_pattern: config.hoist_pattern.clone(),
         hoist_workspace_packages: Some(config.hoist_workspace_packages),
         ignored_optional_dependencies: config.ignored_optional_dependencies.clone(),
@@ -337,9 +392,7 @@ pub(crate) fn current_settings(
         }),
         optional: Some(included.optional_dependencies),
         overrides: recorded_overrides(config),
-        package_extensions: config.package_extensions
-            .as_ref()
-            .and_then(|map| serde_json::to_value(map).ok()),
+        package_extensions: recorded_package_extensions(config),
         patched_dependencies: config.patched_dependencies.clone(),
         peers_suffix_max_length: Some(
             u32::try_from(config.peers_suffix_max_length).unwrap_or(u32::MAX),
@@ -350,7 +403,9 @@ pub(crate) fn current_settings(
         // The CLI-merged effective value (yaml plus `--cpu` / `--os` /
         // `--libc`), like `included` above: a change through either
         // channel re-evaluates the skipped optionals on the next run.
-        supported_architectures: supported_architectures_json(supported_architectures),
+        supported_architectures: supported_architectures.and_then(|value| {
+            serde_json::to_value(value).ok()
+        }),
         ..current_policy_settings(config)
     }
 }
@@ -368,8 +423,12 @@ fn recorded_allow_builds(
 
 fn current_policy_settings(config: &Config) -> WorkspaceStateSettings {
     WorkspaceStateSettings {
+        block_exotic_subdeps: Some(config.block_exotic_subdeps),
+        lockfile_format: (config.lockfile_format == pnpm_lockfile::LockfileFormat::V13).then(
+            || "v13".to_string(),
+        ),
         lockfile_include_resolution_settings: config
-            .lockfile_include_resolution_settings
+            .lockfile_records_resolution_settings()
             .then_some(true),
         lockfile_integrity_target: (config.lockfile_integrity_target
             != pnpm_lockfile::IntegrityTarget::Resource)
@@ -379,18 +438,21 @@ fn current_policy_settings(config: &Config) -> WorkspaceStateSettings {
         minimum_release_age_ignore_missing_time: Some(
             config.minimum_release_age_ignore_missing_time,
         ),
-        // The resolved form pnpm records — see
+        // The resolved form pnpm records; see
         // `WorkspaceStateSettings::minimum_release_age_strict`.
         minimum_release_age_strict: config.minimum_release_age_strict.or_else(|| {
             config.resolved_minimum_release_age_strict().then_some(true)
         }),
+        reference_time: config.reference_time
+            .filter(|_| config.reference_time_applies())
+            .map(|time| time.to_string()),
         project_scoped_optional_peers: config.project_scoped_optional_peers.then_some(true),
         registry_prefixes: recorded_registry_prefixes(config),
         default_registry: recorded_default_registry(config),
         registry_routes: Some(recorded_registry_routes(config)),
         side_effects_cache_exclude: config.side_effects_cache_exclude.clone(),
         // pnpm records the raw config value, which stays `undefined`
-        // until the user configures the setting — `explicit_settings` is
+        // until the user configures the setting, `explicit_settings` is
         // how pacquet tells its resolved default apart from a real
         // `trustPolicy: off`.
         trust_policy: config.explicit_settings
@@ -399,11 +461,14 @@ fn current_policy_settings(config: &Config) -> WorkspaceStateSettings {
         trust_policy_exclude: config.trust_policy_exclude.clone(),
         trust_policy_ignore_after: config.trust_policy_ignore_after,
         workspace_package_patterns: config.workspace_package_patterns.clone(),
-        ..store_location::store_location_settings(
-            config,
-            install_policy_settings(config, agent_skills_settings(config)),
-        )
+        ..store_location::store_location_settings(config, recorded_by_submodules(config))
     }
+}
+
+/// The settings the submodules record, each over the next.
+fn recorded_by_submodules(config: &Config) -> WorkspaceStateSettings {
+    let rest = side_effects_cache_key_settings(config, agent_skills_settings(config));
+    install_policy_settings(config, rest)
 }
 
 pub(crate) fn current_settings_with_catalogs(

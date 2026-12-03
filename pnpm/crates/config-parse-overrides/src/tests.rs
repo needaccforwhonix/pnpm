@@ -1,8 +1,16 @@
 use crate::{
-    OverrideDependencyType, PackageSelector, ParseOverridesError, VersionOverride,
-    create_overrides_map_from_parsed, parse_overrides, parse_pkg_and_parent_selector,
+    OverrideDependencyType,
+    PackageSelector,
+    ParseOverridesError,
+    VersionOverride,
+    create_overrides_map_from_parsed,
+    parse_overrides,
+    parse_pkg_and_parent_selector,
 };
-use pnpm_catalogs_types::{Catalog, Catalogs};
+use pnpm_catalogs_types::{
+    Catalog,
+    Catalogs,
+};
 use std::collections::HashMap;
 
 fn vo(
@@ -118,6 +126,17 @@ fn range_operator_on_parent_does_not_split() {
 }
 
 #[test]
+fn rejects_a_second_parent_delimiter_before_resolving_the_value() {
+    for value in ["-", "catalog:"] {
+        let input = HashMap::from([("outer>middle@^2>leaf".to_string(), value.to_string())]);
+        assert_eq!(
+            parse_overrides(&input, &Catalogs::new()).unwrap_err(),
+            ParseOverridesError::InvalidSelector { selector: "middle@^2>leaf".to_string() },
+        );
+    }
+}
+
+#[test]
 fn rejects_invalid_selector() {
     let input = HashMap::from([("%".to_string(), "2".to_string())]);
     assert_eq!(
@@ -128,7 +147,7 @@ fn rejects_invalid_selector() {
 
 #[test]
 fn rejects_invalid_selector_with_whitespace() {
-    // `foo > bar` — the regex requires the byte before `>` to be
+    // `foo > bar`: the regex requires the byte before `>` to be
     // non-space, so the parser sees no parent>child split and falls
     // through to `parse_pkg_selector("foo > bar")`, which fails
     // because `parse_wanted_dependency` doesn't validate the alias.

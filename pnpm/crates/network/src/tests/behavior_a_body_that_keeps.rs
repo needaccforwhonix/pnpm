@@ -1,6 +1,13 @@
 use super::{
-    Duration, NetworkSettings, NoProxySetting, PerRegistryTls, ProxyConfig, ThrottledClient,
-    TlsConfig, client_with_fetch_timeout, drain_until_timed_out,
+    Duration,
+    NetworkSettings,
+    NoProxySetting,
+    PerRegistryTls,
+    ProxyConfig,
+    ThrottledClient,
+    TlsConfig,
+    client_with_fetch_timeout,
+    drain_until_timed_out,
 };
 
 /// Regression test for <https://github.com/pnpm/pnpm/issues/14604>.
@@ -22,7 +29,7 @@ async fn a_body_that_keeps_arriving_outlives_the_fetch_timeout() {
     let client = client_with_fetch_timeout(Duration::from_millis(200));
     let url = format!("{}/runtime.tar.gz", server.url());
 
-    let guard = client.acquire_for_url(&url).await;
+    let guard = client.acquire_for_url(&url).await.expect("registry client");
     let response = guard
         .get(&url)
         .send()
@@ -49,7 +56,7 @@ async fn a_stalled_body_fails_after_the_fetch_timeout() {
     let client = client_with_fetch_timeout(Duration::from_millis(100));
     let url = format!("{}/runtime.tar.gz", server.url());
 
-    let guard = client.acquire_for_url(&url).await;
+    let guard = client.acquire_for_url(&url).await.expect("registry client");
     let response = guard
         .get(&url)
         .send()
@@ -88,7 +95,7 @@ fn default_network_concurrency_stays_within_floor_and_cap() {
 }
 
 /// A redirect to a host the guard rejects must fail the request before the
-/// off-allowlist target is ever contacted — the redirect SSRF boundary.
+/// off-allowlist target is ever contacted, the redirect SSRF boundary.
 #[tokio::test]
 async fn redirect_guard_blocks_off_allowlist_redirect_target() {
     let mut server = mockito::Server::new_async().await;
@@ -160,7 +167,8 @@ async fn max_sockets_caps_concurrent_sockets_per_origin() {
     use std::time::Duration;
 
     let client = ThrottledClient::new_for_installs().with_max_sockets_per_host(Some(1));
-    let held = client.acquire_for_url("https://registry.example.com/a").await;
+    let held =
+        client.acquire_for_url("https://registry.example.com/a").await.expect("registry client");
 
     // A second socket to the same origin must wait for `held` to drop.
     let blocked = tokio::time::timeout(
@@ -176,7 +184,8 @@ async fn max_sockets_caps_concurrent_sockets_per_origin() {
         client.acquire_for_url("https://other.example.com/a"),
     )
     .await
-    .expect("a different origin should not be blocked");
+    .expect("a different origin should not be blocked")
+    .expect("registry client");
 
     // Releasing the first guard frees the origin's single slot.
     drop(held);
@@ -185,7 +194,8 @@ async fn max_sockets_caps_concurrent_sockets_per_origin() {
         client.acquire_for_url("https://registry.example.com/c"),
     )
     .await
-    .expect("the origin's slot should be free after the first guard drops");
+    .expect("the origin's slot should be free after the first guard drops")
+    .expect("registry client");
 }
 
 /// A saturated origin hands its next free `maxSockets` slot to a queued
@@ -193,17 +203,22 @@ async fn max_sockets_caps_concurrent_sockets_per_origin() {
 /// does not wait behind the tarballs of packages it already resolved.
 #[tokio::test]
 async fn max_sockets_serves_queued_metadata_before_queued_downloads() {
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        Arc,
+        Mutex,
+    };
 
     let client = Arc::new(ThrottledClient::new_for_installs().with_max_sockets_per_host(Some(1)));
-    let held = client.acquire_for_url("https://registry.example.com/held").await;
+    let held =
+        client.acquire_for_url("https://registry.example.com/held").await.expect("registry client");
     let order = Arc::new(Mutex::new(Vec::new()));
     let download = tokio::spawn({
         let (client, order) = (Arc::clone(&client), Arc::clone(&order));
         async move {
-            let _slot =
-                client.acquire_for_url_with_priority("https://registry.example.com/a.tgz", 100)
-                    .await;
+            let _slot = client
+                .acquire_for_url_with_priority("https://registry.example.com/a.tgz", 100)
+                .await
+                .expect("registry client");
             order.lock().unwrap().push("download");
         }
     });
@@ -211,7 +226,10 @@ async fn max_sockets_serves_queued_metadata_before_queued_downloads() {
     let metadata = tokio::spawn({
         let (client, order) = (Arc::clone(&client), Arc::clone(&order));
         async move {
-            let _slot = client.acquire_for_url("https://registry.example.com/pkg").await;
+            let _slot = client
+                .acquire_for_url("https://registry.example.com/pkg")
+                .await
+                .expect("registry client");
             order.lock().unwrap().push("metadata");
         }
     });
@@ -239,13 +257,15 @@ async fn no_max_sockets_leaves_per_origin_uncapped() {
     use std::time::Duration;
 
     let client = ThrottledClient::new_for_installs();
-    let _g1 = client.acquire_for_url("https://registry.example.com/a").await;
+    let _g1 =
+        client.acquire_for_url("https://registry.example.com/a").await.expect("registry client");
     tokio::time::timeout(
         Duration::from_millis(150),
         client.acquire_for_url("https://registry.example.com/b"),
     )
     .await
-    .expect("a second socket to the same origin should not block without maxSockets");
+    .expect("a second socket to the same origin should not block without maxSockets")
+    .expect("registry client");
 }
 
 #[tokio::test]
@@ -264,7 +284,8 @@ async fn proxied_requests_share_proxy_origin_socket_limit() {
     .unwrap()
     .with_max_sockets_per_host(Some(1));
 
-    let held = client.acquire_for_url("https://registry.example.com/a").await;
+    let held =
+        client.acquire_for_url("https://registry.example.com/a").await.expect("registry client");
 
     let blocked = tokio::time::timeout(
         Duration::from_millis(150),
@@ -281,7 +302,8 @@ async fn proxied_requests_share_proxy_origin_socket_limit() {
         client.acquire_for_url("https://bypass.example.com/c"),
     )
     .await
-    .expect("no_proxy bypassed origin should not be blocked by the proxy origin cap");
+    .expect("no_proxy bypassed origin should not be blocked by the proxy origin cap")
+    .expect("registry client");
 
     drop(held);
     tokio::time::timeout(
@@ -289,7 +311,8 @@ async fn proxied_requests_share_proxy_origin_socket_limit() {
         client.acquire_for_url("https://other.example.com/b"),
     )
     .await
-    .expect("slot should be free after first guard drops");
+    .expect("slot should be free after first guard drops")
+    .expect("registry client");
 }
 
 #[tokio::test]
@@ -309,7 +332,12 @@ async fn default_proxy_socket_limit_caps_at_fifty() {
 
     let mut guards = Vec::new();
     for i in 0..50 {
-        guards.push(client.acquire_for_url(&format!("https://registry.example.com/{i}")).await);
+        guards.push(
+            client
+                .acquire_for_url(&format!("https://registry.example.com/{i}"))
+                .await
+                .expect("registry client"),
+        );
     }
 
     let blocked = tokio::time::timeout(
@@ -324,7 +352,8 @@ async fn default_proxy_socket_limit_caps_at_fifty() {
         client.acquire_for_url("https://bypass.example.com/direct"),
     )
     .await
-    .expect("bypassed request should not block on the proxy socket limit");
+    .expect("bypassed request should not block on the proxy socket limit")
+    .expect("registry client");
 
     guards.pop();
     tokio::time::timeout(
@@ -332,7 +361,8 @@ async fn default_proxy_socket_limit_caps_at_fifty() {
         client.acquire_for_url("https://registry.example.com/extra"),
     )
     .await
-    .expect("releasing one guard should free a proxy slot");
+    .expect("releasing one guard should free a proxy slot")
+    .expect("registry client");
 }
 
 #[tokio::test]
@@ -358,7 +388,8 @@ async fn zero_max_sockets_leaves_proxied_origins_uncapped() {
             client.acquire_for_url(&format!("https://registry.example.com/{i}")),
         )
         .await
-        .expect("max_sockets=0 should leave proxied connections uncapped");
+        .expect("max_sockets=0 should leave proxied connections uncapped")
+        .expect("registry client");
         guards.push(guard);
     }
 }
@@ -378,7 +409,7 @@ async fn stalled_consumers_release_permits_on_timeout_or_cancellation() {
     let client = ThrottledClient::new_for_installs().with_max_sockets_per_host(Some(1));
     let initial_permits = client.semaphore.available_permits();
     for cancel in [false, true] {
-        let guard = client.acquire_for_url(&url).await;
+        let guard = client.acquire_for_url(&url).await.expect("registry client");
         let response = guard.get(&url).send().await.unwrap();
         let budget = if cancel { Duration::from_secs(30) } else { Duration::from_millis(100) };
         let mut stream = Box::pin(guard.retain_for_body(response, budget).bytes_stream());
@@ -393,13 +424,15 @@ async fn stalled_consumers_release_permits_on_timeout_or_cancellation() {
         } else {
             let guard = tokio::time::timeout(Duration::from_secs(1), client.acquire_for_url(&url))
                 .await
-                .expect("the timeout releases a stalled stream's permits");
+                .expect("the timeout releases a stalled stream's permits")
+                .expect("registry client");
             drop(guard);
             drain_until_timed_out(&mut stream).await;
         }
         let guard = tokio::time::timeout(Duration::from_secs(1), client.acquire_for_url(&url))
             .await
-            .unwrap();
+            .unwrap()
+            .expect("registry client");
         drop(guard);
         assert_eq!(client.semaphore.available_permits(), initial_permits);
     }

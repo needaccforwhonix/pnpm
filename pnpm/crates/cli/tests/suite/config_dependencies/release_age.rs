@@ -1,12 +1,19 @@
 use super::pacquet_at;
 use crate::_utils::{
-    append_workspace_yaml_key, bravo_dep_mature_up_to_1_0_1_minimum_release_age,
+    append_workspace_yaml_key,
+    bravo_dep_mature_up_to_1_0_1_minimum_release_age,
     set_minimum_release_age,
 };
 use assert_cmd::prelude::*;
 use command_extra::CommandExtra;
-use pnpm_testing_utils::bin::{AddMockedRegistry, CommandTempCwd};
-use std::{fs, path::Path};
+use pnpm_testing_utils_registry::bin::{
+    AddMockedRegistry,
+    CommandTempCwd,
+};
+use std::{
+    fs,
+    path::Path,
+};
 
 fn declare_config_dependency(workspace: &Path, specifier: &str) {
     declare_named_config_dependency(workspace, "@pnpm.e2e/bravo-dep", specifier);
@@ -75,6 +82,32 @@ fn config_dependency_newer_than_minimum_release_age_is_rejected() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("minimumReleaseAge"), "stderr: {stderr}");
+
+    drop((root, mock_instance));
+}
+
+#[test]
+fn scoped_version_exclusion_admits_only_the_pinned_release() {
+    let CommandTempCwd { root, workspace, npmrc_info, .. } =
+        CommandTempCwd::init().add_mocked_registry();
+    let AddMockedRegistry { mock_instance, .. } = npmrc_info;
+    declare_config_dependency(&workspace, "^1.0.0");
+    set_minimum_release_age(&workspace, 100 * 365 * 24 * 60);
+    append_workspace_yaml_key(
+        &workspace,
+        "minimumReleaseAgeExclude",
+        "['@pnpm.e2e/bravo-*@1.0.1']",
+    );
+
+    pacquet_at(&workspace)
+        .with_arg("install")
+        .assert()
+        .success();
+    assert_eq!(installed_bravo_dep_version(&workspace), "1.0.1");
+    pacquet_at(&workspace)
+        .with_args(["install", "--frozen-lockfile"])
+        .assert()
+        .success();
 
     drop((root, mock_instance));
 }

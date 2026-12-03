@@ -1,5 +1,10 @@
 use super::{
-    Profile, ToolchainRequest, Unmanaged, find_toolchain_file, parse_toolchain_file, with_channel,
+    Profile,
+    ToolchainRequest,
+    Unmanaged,
+    find_toolchain_file,
+    parse_toolchain_file,
+    with_channel,
 };
 use crate::Channel;
 use pretty_assertions::assert_eq;
@@ -175,5 +180,22 @@ fn adds_targets_but_not_target_specification_files() {
     assert_eq!(
         request.targets,
         ["aarch64-apple-darwin", "thumbv8m.main-none-eabi", "wasm32-wasip1-threads"],
+    );
+}
+
+#[test]
+fn a_channel_may_name_this_machines_host() {
+    let Some(host) = crate::host::host_triple() else { return };
+    assert_eq!(
+        parse_toolchain_file(&format!("[toolchain]\nchannel = \"nightly-2026-01-01-{host}\"\n"))
+            .unwrap()
+            .unwrap()
+            .channel,
+        Channel::parse("nightly-2026-01-01").unwrap(),
+    );
+    let other_host = "nightly-2026-01-01-sparc64-unknown-linux-gnu";
+    assert_eq!(
+        parse_toolchain_file(other_host).unwrap(),
+        Err(Unmanaged::UnknownChannel(other_host.to_string())),
     );
 }

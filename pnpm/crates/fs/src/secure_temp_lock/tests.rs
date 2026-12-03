@@ -1,7 +1,16 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test setup starts processes the executor does not run"
+)]
 use super::{
-    android_user_lock_root, open_secure_lock_file, secure_temp_lock_dir, secure_user_lock_dir,
-    validate_unix_file, xdg_runtime_dir,
+    android_user_lock_root,
+    open_secure_lock_file,
+    secure_temp_lock_dir,
+    secure_user_lock_dir,
+    validate_unix_file,
+    xdg_runtime_dir,
 };
+use command_extra::CommandExtra;
 
 #[test]
 fn android_lock_root_falls_back_when_home_is_unavailable() {
@@ -66,8 +75,8 @@ fn xdg_runtime_dir_its_owner_cannot_write_to_is_ignored() {
 
 #[test]
 fn xdg_runtime_dir_owned_by_another_user_is_ignored() {
-    // SAFETY: `geteuid` has no preconditions and does not mutate memory.
-    if unsafe { libc::geteuid() } == 0 {
+    // Root owns `/`, so there would be no other user's directory to ignore.
+    if pnpm_ffi_process::effective_user_id() == 0 {
         return;
     }
     assert_eq!(xdg_runtime_dir(Some("/".into())), None);
@@ -76,14 +85,16 @@ fn xdg_runtime_dir_owned_by_another_user_is_ignored() {
 #[cfg(unix)]
 #[test]
 fn creates_a_private_user_owned_lock_directory() {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::{
+        MetadataExt as _,
+        PermissionsExt as _,
+    };
 
     let name = format!("pnpm-secure-lock-test-{}", std::process::id());
     let directory = secure_temp_lock_dir(&name).unwrap();
     let metadata = std::fs::symlink_metadata(&directory).unwrap();
     assert!(metadata.is_dir());
-    // SAFETY: `geteuid` has no preconditions and does not mutate memory.
-    assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+    assert_eq!(metadata.uid(), pnpm_ffi_process::effective_user_id());
     assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
     std::fs::remove_dir(directory).unwrap();
 }
@@ -97,6 +108,88 @@ fn refuses_a_symlinked_lock_file() {
     let link = root.path().join("lock");
     std::os::unix::fs::symlink(target, &link).unwrap();
     assert!(open_secure_lock_file(&link).is_err());
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[test]
+fn restores_an_unreadable_owned_lock_directory() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let directory = super::secure_lock_dir(root.path().to_owned(), "locks").unwrap();
+    #[cfg(target_os = "macos")]
+    let initial_modes = [0o300];
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let initial_modes = [0o300, 0];
+    for initial_mode in initial_modes {
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(initial_mode))
+            .unwrap();
+        let repaired = super::secure_lock_dir(root.path().to_owned(), "locks").unwrap();
+        assert_eq!(
+            std::fs::metadata(&repaired)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+        );
+        open_secure_lock_file(&repaired.join("lock")).unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn reports_a_lock_directory_that_cannot_be_opened_for_reading_or_search() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if pnpm_ffi_process::effective_user_id() == 0 {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let directory = super::secure_lock_dir(root.path().to_owned(), "locks").unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let error = super::secure_lock_dir(root.path().to_owned(), "locks").unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("Restore owner read or search permission"));
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn concurrent_first_opens_share_the_lock_file() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let lock = root.path().join("lock");
+    let callers = 8;
+    let start = std::sync::Barrier::new(callers);
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..callers)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    open_secure_lock_file(&lock)
+                        .unwrap()
+                        .metadata()
+                        .unwrap()
+                        .ino()
+                })
+            })
+            .collect();
+        for thread in threads {
+            assert_eq!(thread.join().unwrap(), std::fs::metadata(&lock).unwrap().ino());
+        }
+    });
+}
+
+#[test]
+fn refuses_a_symlinked_lock_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("directory");
+    std::fs::create_dir(&directory).unwrap();
+    let alias = root.path().join("alias");
+    std::os::unix::fs::symlink(&directory, &alias).unwrap();
+    assert!(open_secure_lock_file(&alias.join("lock")).is_err());
+    assert!(!directory.join("lock").exists());
 }
 
 #[cfg(unix)]
@@ -128,13 +221,13 @@ fn stable_user_lock_directory_does_not_use_the_process_temp_root() {
     if std::env::var_os(CHILD).is_none() {
         let process_temp = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
+            .with_args([
                 "--exact",
                 "secure_temp_lock::tests::stable_user_lock_directory_does_not_use_the_process_temp_root",
             ])
-            .env(CHILD, "1")
-            .env("TMPDIR", process_temp.path())
-            .env_remove("XDG_RUNTIME_DIR")
+            .with_env(CHILD, "1")
+            .with_env("TMPDIR", process_temp.path())
+            .without_env("XDG_RUNTIME_DIR")
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -154,12 +247,12 @@ fn user_lock_directory_lives_in_the_xdg_runtime_dir() {
     let Some(runtime_dir) = std::env::var_os(CHILD) else {
         let runtime_dir = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
+            .with_args([
                 "--exact",
                 "secure_temp_lock::tests::user_lock_directory_lives_in_the_xdg_runtime_dir",
             ])
-            .env(CHILD, runtime_dir.path())
-            .env("XDG_RUNTIME_DIR", runtime_dir.path())
+            .with_env(CHILD, runtime_dir.path())
+            .with_env("XDG_RUNTIME_DIR", runtime_dir.path())
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");

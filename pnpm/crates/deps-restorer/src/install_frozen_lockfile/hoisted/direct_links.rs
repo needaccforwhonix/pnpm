@@ -2,7 +2,12 @@
 mod tests;
 
 use super::{
-    Config, HoistedLinkerError, NodeLinker, Path, PathBuf, SymlinkDirectDependenciesError,
+    Config,
+    HoistedLinkerError,
+    NodeLinker,
+    Path,
+    PathBuf,
+    SymlinkDirectDependenciesError,
     SymlinkPackageError,
 };
 use std::collections::HashSet;
@@ -109,13 +114,17 @@ impl HoistedLinkScope<'_> {
         if !changed && self.already_linked(&linked_names, initial_sources) {
             return Ok((false, None));
         }
-        crate::link_direct_dep_bins_before_builds(&self.modules_dir, &linked_names, link_options)
-            .map_err(|source| {
-                HoistedLinkerError::SymlinkDirectDependencies(
-                    SymlinkDirectDependenciesError::LinkBins(source),
-                )
-            })
-            .map(|outcome| (changed, Some(outcome.linked_commands)))
+        crate::link_bins_dir(
+            &self.modules_dir,
+            crate::BinCandidates::Aliases(&linked_names),
+            crate::BinsDirPass::new(link_options).with_targets(crate::BinTargets::MayBeBuilt),
+        )
+        .map_err(|source| {
+            HoistedLinkerError::SymlinkDirectDependencies(SymlinkDirectDependenciesError::LinkBins(
+                source,
+            ))
+        })
+        .map(|outcome| (changed, Some(outcome.linked_commands)))
     }
 
     // Both passes precede lifecycle execution and use identical hoisted shim options.
@@ -138,7 +147,10 @@ impl HoistedLinkScope<'_> {
         let link_path =
             crate::safe_join_modules_dir::safe_join_modules_dir(&self.modules_dir, alias)
                 .map_err(|source| {
-                    self.symlink_failure(alias, SymlinkPackageError::InvalidAlias(source))
+                    self.symlink_failure(
+                        alias.to_owned(),
+                        SymlinkPackageError::InvalidAlias(source),
+                    )
                 })?;
         // A dependency that won the workspace-root slot is reached by
         // walking up from the project, exactly as it is under pnpm.
@@ -156,13 +168,13 @@ impl HoistedLinkScope<'_> {
             return Ok(DirectLink::Unchanged);
         }
         crate::symlink_package(target, &link_path)
-            .map_err(|source| self.symlink_failure(alias, source))?;
+            .map_err(|source| self.symlink_failure(alias.to_owned(), source))?;
         Ok(DirectLink::Created)
     }
 
     /// An install that predates the walk-up rule, or one where the
     /// version had lost the root slot, leaves a link shadowing the root
-    /// copy — the duplicate the rule exists to avoid. A real directory
+    /// copy, the duplicate the rule exists to avoid. A real directory
     /// is the pruner's to remove, and only ever belongs to a version
     /// that lost the slot.
     fn remove_root_shadow(
@@ -175,22 +187,36 @@ impl HoistedLinkScope<'_> {
         // `lstat` surfaces instead of reading as "no link".
         let stale_link = match pnpm_fs::is_symlink_or_junction(link_path) {
             Ok(is_link) => is_link,
-            // Nothing to clean up — the common case.
+            // Nothing to clean up, the common case.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(self.symlink_dir_failure(alias, target, link_path, error)),
+            Err(error) => {
+                return Err(self.symlink_dir_failure(
+                    alias.to_owned(),
+                    target.to_path_buf(),
+                    link_path.to_path_buf(),
+                    error,
+                ));
+            }
         };
         if !stale_link {
             return Ok(());
         }
         pnpm_fs::remove_symlink_dir(link_path)
-            .map_err(|error| self.symlink_dir_failure(alias, target, link_path, error))
+            .map_err(|error| {
+                self.symlink_dir_failure(
+                    alias.to_owned(),
+                    target.to_path_buf(),
+                    link_path.to_path_buf(),
+                    error,
+                )
+            })
     }
 
-    fn symlink_failure(&self, alias: &str, source: SymlinkPackageError) -> HoistedLinkerError {
+    fn symlink_failure(&self, alias: String, source: SymlinkPackageError) -> HoistedLinkerError {
         HoistedLinkerError::SymlinkDirectDependencies(
             SymlinkDirectDependenciesError::SymlinkPackage {
                 importer_id: self.importer_id.clone(),
-                name: alias.to_owned(),
+                name: alias,
                 source,
             },
         )
@@ -198,16 +224,16 @@ impl HoistedLinkScope<'_> {
 
     fn symlink_dir_failure(
         &self,
-        alias: &str,
-        target: &Path,
-        link_path: &Path,
+        alias: String,
+        target: PathBuf,
+        link_path: PathBuf,
         error: std::io::Error,
     ) -> HoistedLinkerError {
         self.symlink_failure(
             alias,
             SymlinkPackageError::SymlinkDir {
-                symlink_target: target.to_path_buf(),
-                symlink_path: link_path.to_path_buf(),
+                symlink_target: target,
+                symlink_path: link_path,
                 error,
             },
         )

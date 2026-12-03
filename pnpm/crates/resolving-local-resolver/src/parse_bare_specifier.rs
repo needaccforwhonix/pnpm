@@ -1,15 +1,28 @@
 //! Bare-specifier parsing for the local-filesystem resolver.
 //!
 //! Decides whether a wanted dep is a local-filesystem shape (and which
-//! protocol — `link:` vs `file:`) and builds the [`LocalPackageSpec`]
+//! protocol, `link:` vs `file:`) and builds the [`LocalPackageSpec`]
 //! the resolver consumes.
 
-use std::path::{Path, PathBuf};
+use std::path::{
+    Path,
+    PathBuf,
+};
 
-use derive_more::{Display, Error};
+use derive_more::{
+    Display,
+    Error,
+};
 use miette::Diagnostic;
-use pnpm_fs::{lexical_normalize, relative_path};
-use pnpm_local_spec::{is_filespec, is_tarball_filename, normalize_specifier};
+use pnpm_fs::{
+    lexical_normalize,
+    relative_path,
+};
+use pnpm_local_spec::{
+    is_filespec,
+    is_tarball_filename,
+    normalize_specifier,
+};
 use pnpm_resolving_resolver_base::PkgResolutionId;
 
 /// The wanted-dependency slice the local resolver consumes.
@@ -101,7 +114,7 @@ pub(crate) fn parse_local_scheme(
     Ok(None)
 }
 
-/// Parse a wanted dep by path shape alone — no scheme prefix. The
+/// Parse a wanted dep by path shape alone, no scheme prefix. The
 /// dispatcher calls this *after* [`parse_local_scheme`] so explicit
 /// `link:`/`file:`/`workspace:`/`path:` prefixes don't slip through.
 pub(crate) fn parse_local_path(
@@ -137,28 +150,25 @@ fn from_local(
     let (fetch_spec, normalized_bare_specifier) =
         fetched_and_normalized(&spec, project_dir, protocol);
 
-    let copy_shaped = protocol == "file:";
-
-    let dependency_path = if copy_shaped {
-        normalize_relative_or_absolute(lockfile_dir, &fetch_spec, &spec, opts)
+    let (dependency_path, id) = if protocol == "file:" {
+        let path = normalize_relative_or_absolute(lockfile_dir, &fetch_spec, &spec, opts);
+        let id = match kind {
+            LocalSpecKind::Directory => PkgResolutionId::file_directory(&path),
+            LocalSpecKind::File => PkgResolutionId::from(format!("file:{path}")),
+        };
+        (path, id)
     } else {
-        forward_slashes(fetch_spec.display().to_string())
+        let path = normalize_relative_or_absolute(project_dir, &fetch_spec, &spec, opts);
+        (
+            forward_slashes(fetch_spec.display().to_string()),
+            PkgResolutionId::from(format!("link:{path}")),
+        )
     };
-
-    let id_base = if !copy_shaped
-        && (matches!(kind, LocalSpecKind::Directory) || project_dir == lockfile_dir)
-    {
-        project_dir
-    } else {
-        lockfile_dir
-    };
-    let id_value =
-        format!("{protocol}{}", normalize_relative_or_absolute(id_base, &fetch_spec, &spec, opts));
 
     LocalPackageSpec {
         dependency_path,
         fetch_spec,
-        id: PkgResolutionId::from(id_value),
+        id,
         kind,
         normalized_bare_specifier,
         resolved_via: resolved_via(bare),

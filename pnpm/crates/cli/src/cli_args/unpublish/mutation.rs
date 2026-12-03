@@ -1,11 +1,28 @@
 use super::{
-    AuthType, Config, DEPRECATION_ERROR_BODY_LIMIT, DeprecateContext, DeprecateError, Diagnostic,
-    Display, Error, Method, OtpChallenge, OtpError, OtpSession, Reporter, StatusCode,
-    UnpublishHost, WebAuthFetchOptions, WebAuthRetryOptions, WithOtpError,
-    otp_challenge_from_unauthorized_body, read_limited_body, registry_operation_failed,
-    send_with_retry, write_error_for_status,
+    AuthType,
+    DEPRECATION_ERROR_BODY_LIMIT,
+    DeprecateContext,
+    DeprecateError,
+    Diagnostic,
+    Display,
+    Error,
+    Method,
+    OtpChallenge,
+    OtpError,
+    OtpSession,
+    Reporter,
+    StatusCode,
+    WithOtpError,
+    otp_challenge_from_unauthorized_body,
+    read_limited_body,
+    registry_operation_failed,
+    send_with_retry,
+    write_error_for_status,
 };
-use crate::cli_args::registry_client::apply_auth_and_otp;
+use crate::cli_args::registry_client::{
+    OtpHost,
+    apply_auth_and_otp,
+};
 
 /// Everything a registry mutation of one package needs. The OTP session is
 /// shared by every mutation of the run, so a partial unpublish (one `PUT`
@@ -53,7 +70,7 @@ impl OtpError for UnpublishHttpError {
 /// the request is retried with the obtained password, while any other 401 is
 /// a plain authentication failure. Every other status is returned for the
 /// caller to classify.
-pub(super) async fn send_mutation<Sys: UnpublishHost, Reporter: self::Reporter>(
+pub(super) async fn send_mutation<Sys: OtpHost, Reporter: self::Reporter>(
     mutation: &mut MutationContext<'_>,
     request: MutationRequest<'_>,
 ) -> miette::Result<reqwest::Response> {
@@ -68,7 +85,7 @@ pub(super) async fn send_mutation<Sys: UnpublishHost, Reporter: self::Reporter>(
         .run::<Sys, Reporter, reqwest::Response, UnpublishHttpError, _, _>(
             // A plain `FnMut` returning an `async move` block (not an
             // `AsyncFnMut`) so the produced future carries an ordinary `Send`
-            // obligation — see `with_otp_handling`'s `Operation` bound.
+            // obligation; see `with_otp_handling`'s `Operation` bound.
             move |challenge_otp: Option<String>| {
                 // The web-auth-provided OTP (a fresh challenge) takes precedence
                 // over any statically configured one.
@@ -124,22 +141,10 @@ async fn send_once(
     unauthorized_unpublish(response).await
 }
 
-pub(super) fn web_auth_fetch_options(config: &Config) -> WebAuthFetchOptions {
-    WebAuthFetchOptions {
-        timeout: Some(config.fetch_timeout),
-        retry: Some(WebAuthRetryOptions {
-            factor: Some(f64::from(config.fetch_retry_factor)),
-            max_timeout: Some(config.fetch_retry_maxtimeout),
-            min_timeout: Some(config.fetch_retry_mintimeout),
-            randomize: None,
-            retries: Some(config.fetch_retries),
-        }),
-    }
-}
-
 async fn unauthorized_unpublish(
     response: reqwest::Response,
 ) -> Result<reqwest::Response, UnpublishHttpError> {
+    let notices = pnpm_network::npm_notices(response.headers());
     let body = read_limited_body(response, DEPRECATION_ERROR_BODY_LIMIT).await
         .map_err(|source| {
             UnpublishHttpError::Registry(registry_operation_failed(
@@ -148,7 +153,7 @@ async fn unauthorized_unpublish(
             ))
         })?;
     if let Some(challenge) = otp_challenge_from_unauthorized_body(&body.bytes) {
-        return Err(UnpublishHttpError::Otp { challenge });
+        return Err(UnpublishHttpError::Otp { challenge: challenge.with_notices(notices) });
     }
     Err(UnpublishHttpError::Registry(write_error_for_status(
         StatusCode::UNAUTHORIZED,

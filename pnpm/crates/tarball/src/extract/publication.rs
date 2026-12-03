@@ -9,10 +9,24 @@
 //! [`MAX_PUBLICATION_ARCHIVE_ENTRIES`], or file paths longer in total than
 //! [`MAX_PUBLICATION_PATH_BYTES`]. The caller bounds the decoded size.
 
-use super::{archive_entry_segments, check_trailer, clean_archive_entry_path};
-use derive_more::{Display, Error};
-use ssri::{Algorithm, Integrity, IntegrityOpts};
-use std::{collections::BTreeSet, io::Read};
+use super::{
+    archive_entry_segments,
+    check_trailer,
+    clean_archive_entry_path,
+};
+use derive_more::{
+    Display,
+    Error,
+};
+use ssri::{
+    Algorithm,
+    Integrity,
+    IntegrityOpts,
+};
+use std::{
+    collections::BTreeSet,
+    io::Read,
+};
 
 /// The most entries a published archive may hold.
 pub const MAX_PUBLICATION_ARCHIVE_ENTRIES: u64 = 200_000;
@@ -54,6 +68,8 @@ pub struct PublicationArchive {
     pub binding_gyp: bool,
     /// Every regular file, as a package-relative path with `/` separators.
     pub files: BTreeSet<String>,
+    /// Total byte size of the regular files.
+    pub unpacked_size: u64,
 }
 
 /// Why a published archive cannot be read for its manifest.
@@ -65,11 +81,6 @@ pub enum PublicationArchiveError {
     UnsafePath(#[error(not(source))] String),
     #[display("archive entry {_0:?} makes the package's {_1} ambiguous")]
     AmbiguousManifest(#[error(not(source))] String, #[error(not(source))] &'static str),
-    #[display(
-        "the archive's global PAX header sets {_0:?}, which some installers apply to every \
-         later entry"
-    )]
-    GlobalHeaderOverride(#[error(not(source))] String),
     #[display("the archive has no package.json")]
     MissingManifest,
     #[display("the archive holds more than {MAX_PUBLICATION_ARCHIVE_ENTRIES} entries")]
@@ -97,6 +108,7 @@ fn read_publication_archive_within(
 ) -> Result<PublicationArchive, PublicationArchiveError> {
     let mut archive = tar::Archive::new(tar);
     archive.set_max_metadata_size(Some(MAX_METADATA_BYTES));
+    archive.set_read_like_node_tar(true);
     let mut scan = PublicationScan { path_bytes_left: path_bytes_limit, ..Default::default() };
     let entries = archive.entries().map_err(|err| unreadable(&err))?;
     for (index, entry) in entries.enumerate() {
@@ -105,10 +117,10 @@ fn read_publication_archive_within(
         }
         scan.visit(&mut entry.map_err(|err| unreadable(&err))?)?;
     }
-    // An installer refuses data after the end-of-archive marker, so the
-    // archive is refused here too.
+    // Older pnpm releases refuse data after the end-of-archive marker.
     check_trailer(archive.into_inner())
-        .map_err(|err| PublicationArchiveError::Unreadable(err.to_string()))?;
+        .map_err(|err| err.to_string())
+        .map_err(PublicationArchiveError::Unreadable)?;
     scan.finish()
 }
 
@@ -122,6 +134,7 @@ struct PublicationScan {
     shrinkwrap: Option<(Integrity, String)>,
     binding_gyp: bool,
     files: BTreeSet<String>,
+    unpacked_size: u64,
     /// What the paths kept in `files` may still add up to.
     path_bytes_left: usize,
 }
@@ -137,9 +150,6 @@ impl PublicationScan {
             .to_string_lossy()
             .into_owned();
         let entry_type = entry.header().entry_type();
-        if entry_type.is_pax_global_extensions() {
-            refuse_global_overrides(entry)?;
-        }
         if !entry_type.is_file() {
             return refuse_special_manifest(&raw, entry_type);
         }
@@ -152,6 +162,9 @@ impl PublicationScan {
             None => {}
         }
         self.binding_gyp |= path == pnpm_package_manifest::BINDING_GYP;
+        // Header-declared sizes, summed for the pack report; saturation
+        // only matters for an archive lying about its entries.
+        self.unpacked_size = self.unpacked_size.saturating_add(entry.size());
         self.path_bytes_left = self.path_bytes_left
             .checked_sub(path.len())
             .ok_or(PublicationArchiveError::OversizedPaths)?;
@@ -216,37 +229,9 @@ impl PublicationScan {
             shrinkwrap_path,
             binding_gyp: self.binding_gyp,
             files: self.files,
+            unpacked_size: self.unpacked_size,
         })
     }
-}
-
-/// The global PAX keys that change where or what a later entry is. node-tar
-/// applies a global `size` and `linkpath` to every later entry, while this
-/// scan, like the installer here, ignores global headers. An archive that
-/// sets one would read differently to the two.
-const GLOBAL_OVERRIDES: &[&str] = &["size", "path", "linkpath"];
-
-/// Refuse a global PAX header that sets any of [`GLOBAL_OVERRIDES`]. Other
-/// global keys, such as the `comment` `git archive` writes, are accepted.
-fn refuse_global_overrides(
-    entry: &mut tar::Entry<'_, impl Read>,
-) -> Result<(), PublicationArchiveError> {
-    if entry.size() > MAX_METADATA_BYTES {
-        return Err(unreadable(&std::io::Error::other(format!(
-            "a global PAX header exceeds {MAX_METADATA_BYTES} bytes",
-        ))));
-    }
-    let Some(extensions) = entry.pax_extensions().map_err(|err| unreadable(&err))? else {
-        return Ok(());
-    };
-    for extension in extensions {
-        let extension = extension.map_err(|err| unreadable(&err))?;
-        let key = extension.key().unwrap_or_default();
-        if GLOBAL_OVERRIDES.contains(&key) {
-            return Err(PublicationArchiveError::GlobalHeaderOverride(key.to_string()));
-        }
-    }
-    Ok(())
 }
 
 /// Which root document `path` names when compared without regard to case, or

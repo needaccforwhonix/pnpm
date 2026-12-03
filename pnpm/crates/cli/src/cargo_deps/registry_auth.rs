@@ -1,10 +1,21 @@
-use miette::{IntoDiagnostic, Result, WrapErr};
-use pnpm_config::{EnvVar, EnvVarOs, GetHomeDir};
+use miette::{
+    IntoDiagnostic,
+    Result,
+    WrapErr,
+};
+use pnpm_config::{
+    EnvVar,
+    EnvVarOs,
+    GetHomeDir,
+};
 use pnpm_network::AuthHeaders;
 use serde::Deserialize;
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::{
+        Path,
+        PathBuf,
+    },
     sync::Arc,
 };
 
@@ -54,7 +65,7 @@ fn crates_io_from_sources(
     Ok(Arc::new(auth_headers))
 }
 
-fn cargo_home<Sys>() -> Option<PathBuf>
+pub(super) fn cargo_home<Sys>() -> Option<PathBuf>
 where
     Sys: EnvVarOs + GetHomeDir,
 {

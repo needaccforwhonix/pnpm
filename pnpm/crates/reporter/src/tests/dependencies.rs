@@ -1,7 +1,90 @@
 use super::{
-    Envelope, LogEvent, LogLevel, PeerDependencyIssuesLog, Pipe, SkippedOptionalDependencyLog,
-    SkippedOptionalPackage, SkippedOptionalReason, Value, assert_eq,
+    Envelope,
+    LogEvent,
+    LogLevel,
+    PeerDependencyIssuesLog,
+    Pipe,
+    SkippedOptionalDependencyLog,
+    SkippedOptionalPackage,
+    SkippedOptionalReason,
+    UnusedOverrideLog,
+    Value,
+    assert_eq,
 };
+
+#[test]
+fn install_check_matches_the_package_installability_warning() {
+    let event = LogEvent::InstallCheck(super::InstallCheckLog {
+        level: LogLevel::Warn,
+        message: "Unsupported engine for foo@1.0.0".to_string(),
+        prefix: "/projects/x".to_string(),
+        unsupported: Some(super::UnsupportedPackage::Engine {
+            pkg_id: "foo@1.0.0".to_string(),
+            wanted: super::EngineVersions { node: Some(">=99".to_string()), pnpm: None },
+            current: super::EngineVersions { node: Some("20.10.0".to_string()), pnpm: None },
+        }),
+    });
+    assert_eq!(
+        serde_json::to_value(&event).unwrap(),
+        serde_json::json!({
+            "name": "pnpm:install-check",
+            "level": "warn",
+            "message": "Unsupported engine for foo@1.0.0",
+            "prefix": "/projects/x",
+            "code": "ERR_PNPM_UNSUPPORTED_ENGINE",
+            "pkgId": "foo@1.0.0",
+            "wanted": { "node": ">=99" },
+            "current": { "node": "20.10.0" },
+        }),
+    );
+}
+
+#[test]
+fn install_check_names_the_wanted_platform() {
+    let event = LogEvent::InstallCheck(super::InstallCheckLog {
+        level: LogLevel::Warn,
+        message: "Unsupported platform for fsevents@2.3.3".to_string(),
+        prefix: "/projects/x".to_string(),
+        unsupported: Some(super::UnsupportedPackage::Platform {
+            pkg_id: "fsevents@2.3.3".to_string(),
+            wanted: super::WantedPlatform {
+                os: Some(vec!["darwin".to_string()]),
+                ..Default::default()
+            },
+        }),
+    });
+    assert_eq!(
+        serde_json::to_value(&event).unwrap(),
+        serde_json::json!({
+            "name": "pnpm:install-check",
+            "level": "warn",
+            "message": "Unsupported platform for fsevents@2.3.3",
+            "prefix": "/projects/x",
+            "code": "ERR_PNPM_UNSUPPORTED_PLATFORM",
+            "pkgId": "fsevents@2.3.3",
+            "wanted": { "os": ["darwin"] },
+        }),
+    );
+}
+
+#[test]
+fn install_check_without_a_failed_check_has_only_the_message() {
+    let event = LogEvent::InstallCheck(super::InstallCheckLog {
+        level: LogLevel::Warn,
+        message: "invalid".to_string(),
+        prefix: "/projects/x".to_string(),
+        unsupported: None,
+    });
+    assert_eq!(
+        serde_json::to_value(&event).unwrap(),
+        serde_json::json!({
+            "name": "pnpm:install-check",
+            "level": "warn",
+            "message": "invalid",
+            "prefix": "/projects/x",
+        }),
+    );
+}
 
 /// `pnpm:skipped-optional-dependency` matches pnpm's wire shape:
 /// top-level `details`, `package: { id, name, version }`, `prefix`,
@@ -111,4 +194,47 @@ fn peer_dependency_issues_event_matches_pnpm_wire_shape() {
     assert_eq!(json["name"], "pnpm:peer-dependency-issues");
     assert_eq!(json["level"], "debug");
     assert_eq!(json["issuesByProjects"]["."]["bad"]["react"][0]["foundVersion"], "19.1.0");
+}
+
+/// `pnpm:unused-override` matches pnpm's wire shape: `prefix` and
+/// `selector` at the top level alongside the envelope `level`.
+#[test]
+fn unused_override_event_matches_pnpm_wire_shape() {
+    let event = LogEvent::UnusedOverride(UnusedOverrideLog {
+        level: LogLevel::Debug,
+        prefix: "/projects/x".to_string(),
+        selector: "foo>bar".to_string(),
+    });
+    let envelope = Envelope { time: 1_700_000_000_000, hostname: "host", pid: 4242, event: &event };
+    let json: Value = envelope
+        .pipe_ref(serde_json::to_string)
+        .expect("serialize envelope")
+        .pipe_as_ref(serde_json::from_str)
+        .expect("parse JSON");
+    assert_eq!(json["name"], "pnpm:unused-override");
+    assert_eq!(json["level"], "debug");
+    assert_eq!(json["prefix"], "/projects/x");
+    assert_eq!(json["selector"], "foo>bar");
+}
+
+#[test]
+fn side_effects_cache_hit_names_the_package() {
+    let event = LogEvent::SideEffectsCacheHit(super::SideEffectsCacheHitLog {
+        level: LogLevel::Debug,
+        prefix: "/projects/x".to_string(),
+        dep_path: "esbuild@0.21.5".to_string(),
+        pkg_name: "esbuild".to_string(),
+        pkg_version: "0.21.5".to_string(),
+    });
+    assert_eq!(
+        serde_json::to_value(&event).unwrap(),
+        serde_json::json!({
+            "name": "pnpm:side-effects-cache-hit",
+            "level": "debug",
+            "prefix": "/projects/x",
+            "depPath": "esbuild@0.21.5",
+            "pkgName": "esbuild",
+            "pkgVersion": "0.21.5",
+        }),
+    );
 }

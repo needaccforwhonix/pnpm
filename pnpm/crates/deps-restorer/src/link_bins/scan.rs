@@ -1,16 +1,30 @@
 use super::LinkVirtualStoreBinsError;
 use pnpm_cmd_shim::{
-    FsCreateDirAll, FsEnsureExecutableBits, FsReadDir, FsReadFile, FsReadHead, FsReadToString,
-    FsSetExecutable, FsWalkFiles, FsWrite, Host, LinkBinsError, LinkBinsOptions, PackageBinSource,
+    FsCreateDirAll,
+    FsEnsureExecutableBits,
+    FsReadDir,
+    FsReadFile,
+    FsReadHead,
+    FsReadToString,
+    FsSetExecutable,
+    FsWalkFiles,
+    FsWrite,
+    Host,
+    LinkBinsError,
+    LinkBinsOptions,
+    PackageBinSource,
     link_bins_of_packages,
+    read_package,
 };
-use pnpm_package_manifest::parse_manifest_bytes;
 use rayon::prelude::*;
 use std::{
     collections::HashSet,
-    fs, io,
-    path::{Path, PathBuf},
-    sync::Arc,
+    fs,
+    io,
+    path::{
+        Path,
+        PathBuf,
+    },
 };
 
 /// Fallback (non-lockfile) path: enumerate slots via `read_dir`,
@@ -82,7 +96,7 @@ where
 /// and silently break peer-resolved slots; parse from the left
 /// instead, skipping a leading `@` that belongs to a scoped package.
 ///
-/// Returns `None` only when the slot name fails to parse — there's no
+/// Returns `None` only when the slot name fails to parse; there's no
 /// filesystem probe for the resolved candidate. The slot's own package
 /// directory is an invariant of [`crate::create_virtual_dir_by_snapshot`];
 /// the downstream [`link_bins_excluding`] handles `NotFound` from its own
@@ -164,7 +178,7 @@ where
 }
 /// The entries of a `node_modules`-shaped directory, or `None` when it
 /// does not exist. Only `NotFound` is plausibly skippable (a concurrent
-/// delete); other errors — permission denied, EIO, `AppArmor` deny — would
+/// delete); other errors (permission denied, EIO, `AppArmor` deny) would
 /// make the bins under the directory silently disappear, so they
 /// surface.
 pub(super) fn read_modules_entries<Sys: FsReadDir>(
@@ -201,19 +215,6 @@ pub(super) fn push_package_bin_source<Sys: FsReadFile>(
         packages.push(pkg);
     }
     Ok(())
-}
-pub(super) fn read_package<Sys: FsReadFile>(
-    location: &Path,
-) -> Result<Option<PackageBinSource>, LinkBinsError> {
-    let manifest_path = location.join("package.json");
-    let bytes = match Sys::read_file(&manifest_path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(LinkBinsError::ReadManifest { path: manifest_path, error }),
-    };
-    let manifest: serde_json::Value = parse_manifest_bytes(&bytes)
-        .map_err(|error| LinkBinsError::ParseManifest { path: manifest_path, error })?;
-    Ok(Some(PackageBinSource::new(location.to_path_buf(), Arc::new(manifest))))
 }
 pub(super) fn paths_eq(lhs: &Path, rhs: &Path) -> bool {
     // Lexical comparison is enough; both paths come from the same

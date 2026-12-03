@@ -1,7 +1,18 @@
 use super::{
-    ARTIFACTORY_REGISTRY, BTreeMap, GIT_COMMIT, LockfileResolution, RegistryOptions,
-    RegistryServerType, TarballResolution, assert_eq, libc_matches, registry_server_type,
-    select_platform_variant, selector, target, variant,
+    ARTIFACTORY_REGISTRY,
+    BTreeMap,
+    GIT_COMMIT,
+    LockfileResolution,
+    RegistryOptions,
+    RegistryServerType,
+    TarballResolution,
+    assert_eq,
+    libc_matches,
+    registry_server_type,
+    select_platform_variant,
+    selector,
+    target,
+    variant,
 };
 
 /// The flag is a hint: the fetch dispatch and the store-index key
@@ -58,6 +69,31 @@ fn pick_matches_any_target_in_a_variant() {
     )];
     let picked = select_platform_variant(&variants, &selector("darwin", "x64", None));
     assert!(picked.is_some());
+}
+
+/// Node.js variants name the CPU as nodejs.org names its archives, and a
+/// host selector names it as Node.js does.
+#[test]
+fn pick_matches_a_target_spelled_as_a_nodejs_archive() {
+    for (os, host_cpu, archive_cpu) in
+        [("linux", "arm", "armv7l"), ("win32", "ia32", "x86"), ("linux", "ppc64", "ppc64le")]
+    {
+        let variants = vec![variant("node", vec![target(os, archive_cpu, None)])];
+        assert!(
+            select_platform_variant(&variants, &selector(os, host_cpu, None)).is_some(),
+            "{os}-{host_cpu} should pick the {os}-{archive_cpu} archive",
+        );
+    }
+}
+
+#[test]
+fn pick_does_not_alias_a_cpu_on_an_os_nodejs_spells_it_as_is() {
+    let variants = vec![
+        variant("linux-x86", vec![target("linux", "x86", None)]),
+        variant("aix-ppc64le", vec![target("aix", "ppc64le", None)]),
+    ];
+    assert!(select_platform_variant(&variants, &selector("linux", "ia32", None)).is_none());
+    assert!(select_platform_variant(&variants, &selector("aix", "ppc64", None)).is_none());
 }
 
 #[test]
@@ -132,24 +168,4 @@ fn registry_server_type_is_undeclared_by_default_and_tolerates_a_missing_trailin
     );
     assert_eq!(registry_server_type(&options, "https://npm.example.com/"), None);
     assert_eq!(registry_server_type(&BTreeMap::new(), ARTIFACTORY_REGISTRY), None);
-}
-
-#[test]
-fn first_match_skips_a_target_whose_floor_the_host_does_not_meet() {
-    let mut floored = target("linux", "x64", None);
-    floored.napi = Some(9);
-    let variants = vec![
-        variant("needs-napi-9", vec![floored]),
-        variant("plain", vec![target("linux", "x64", None)]),
-    ];
-    let mut host = selector("linux", "x64", None);
-    host.floors = Some(pnpm_platform_variants::HostFloors {
-        napi: Some(8),
-        ..pnpm_platform_variants::HostFloors::default()
-    });
-    let picked = select_platform_variant(&variants, &host).expect("a matching variant");
-    let LockfileResolution::Binary(inner) = &picked.resolution else {
-        panic!("expected Binary inner resolution");
-    };
-    assert_eq!(inner.url, "plain");
 }

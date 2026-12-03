@@ -1,9 +1,19 @@
 use super::{
-    Arc, ArchiveStoreProjection, GlobalLog, LogEvent, LogLevel, PackageContentCheck,
-    PackageFilesIndex, PkgContentMismatch, SharedReadonlyStoreIndex, SharedVerifiedFilesCache,
-    StoreDir, TarballError,
+    Arc,
+    ArchiveStoreProjection,
+    GlobalLog,
+    LogEvent,
+    LogLevel,
+    PackageContentCheck,
+    PackageFilesIndex,
+    PkgContentMismatch,
+    SharedReadonlyStoreIndex,
+    SharedVerifiedFilesCache,
+    StoreDir,
+    TarballError,
 };
 use pnpm_package_manifest::PackageBin;
+use ssri::Integrity;
 use std::collections::BTreeMap;
 
 /// Files reconstructed from a store-index row, plus the bundled
@@ -45,7 +55,7 @@ enum CachedRow {
 
 /// Reconstruct a package's `{filename → CAFS path}` map from the
 /// `SQLite` store index instead of the network. `Ok(None)` on any doubt
-/// — no index, no row, unreadable row, failed integrity check — leaving
+/// (no index, no row, unreadable row, failed integrity check) leaving
 /// the caller to download.
 ///
 /// `verify_store_integrity` matches pnpm's flag of the same name, and
@@ -62,7 +72,7 @@ enum CachedRow {
 /// npm-specific check for a raw archive projection.
 pub(crate) async fn load_cached_cas_paths<Reporter: crate::Reporter>(
     index: Option<SharedReadonlyStoreIndex>,
-    store_dir: &'static StoreDir,
+    store_dir: &StoreDir,
     cache_key: String,
     verify_store_integrity: bool,
     package_content_check: PackageContentCheck,
@@ -70,10 +80,11 @@ pub(crate) async fn load_cached_cas_paths<Reporter: crate::Reporter>(
 ) -> Result<Option<CachedCasPaths>, TarballError> {
     let Some(index) = index else { return Ok(None) };
     let outer_cache_key = cache_key.clone();
+    let store_dir = store_dir.clone();
     let result = tokio::task::spawn_blocking(move || {
         cached_row(
             &index,
-            store_dir,
+            &store_dir,
             &cache_key,
             verify_store_integrity,
             package_content_check,
@@ -85,7 +96,7 @@ pub(crate) async fn load_cached_cas_paths<Reporter: crate::Reporter>(
     let row = match result {
         Ok(row) => row,
         Err(error) => {
-            // `JoinError` — the blocking task panicked, or the runtime was
+            // `JoinError`: the blocking task panicked, or the runtime was
             // cancelled mid-install. Degrade to a cache miss so the caller
             // falls through to a fresh download, but surface the error so
             // the panic / cancellation stays diagnosable.
@@ -138,7 +149,7 @@ fn cached_row_paths<Reporter: crate::Reporter>(
 /// Look up one row and decide whether it can stand in for a download.
 fn cached_row(
     index: &SharedReadonlyStoreIndex,
-    store_dir: &'static StoreDir,
+    store_dir: &StoreDir,
     cache_key: &str,
     verify_store_integrity: bool,
     package_content_check: PackageContentCheck,
@@ -172,7 +183,7 @@ fn cached_row(
         // Per-file reason (filename, CAS path, size mismatch, hash
         // mismatch, ...) is logged at `debug!` inside
         // `check_pkg_files_integrity` / `build_file_maps_from_index`
-        // where the failure actually happens — this caller-side log
+        // where the failure actually happens; this caller-side log
         // just summarises "the row as a whole didn't verify" so log
         // scrapers can correlate the per-file debug lines with the
         // snapshot they belong to.
@@ -209,27 +220,28 @@ fn resolve_cached_row_bins(
 /// A poisoned mutex is treated as a cache miss rather than propagating the
 /// panic: the `SELECT` is stateless, so the prior panic couldn't have left
 /// the index in an inconsistent shape, and cache lookups are a best-effort
-/// hint anyway — failing over to a fresh download is the more resilient
+/// hint anyway, failing over to a fresh download is the more resilient
 /// default than turning every subsequent snapshot into a crash.
 fn read_row(index: &SharedReadonlyStoreIndex, cache_key: &str) -> Option<PackageFilesIndex> {
     pnpm_store_dir::StoreIndex::get_shared(index, cache_key).ok().flatten()
 }
 
 /// Reuse a pre-projection-key runtime row only when its synthesized
-/// `package.json` is byte-for-byte the one requested by this projection.
-/// This keeps offline upgrades working without letting two runtime manifests
-/// share the legacy row.
+/// `package.json` is byte-for-byte the one requested by this projection,
+/// and its files can be those of the layout the projection unpacks.
+/// This keeps offline upgrades working without letting two runtime manifests,
+/// or two layouts of one download, share the legacy row.
 pub(crate) async fn load_legacy_synthesized_cas_paths<Reporter: crate::Reporter>(
     index: Option<SharedReadonlyStoreIndex>,
-    store_dir: &'static StoreDir,
-    integrity: &str,
+    store_dir: &StoreDir,
+    integrity: &Integrity,
     package_id: &str,
     verify_store_integrity: bool,
     verified_files_cache: SharedVerifiedFilesCache,
     store_projection: ArchiveStoreProjection<'_>,
 ) -> Result<Option<pnpm_fs::CasPaths>, TarballError> {
-    let Some((legacy_key, expected_manifest)) =
-        store_projection.legacy_synthesized_store_row(integrity, package_id)
+    let Some((legacy_key, expected)) =
+        store_projection.legacy_synthesized_store_row(&integrity.to_string(), package_id)
     else {
         return Ok(None);
     };
@@ -251,7 +263,7 @@ pub(crate) async fn load_legacy_synthesized_cas_paths<Reporter: crate::Reporter>
     let Ok(cached_manifest) = tokio::fs::read(package_json_path).await else {
         return Ok(None);
     };
-    if cached_manifest != expected_manifest {
+    if cached_manifest != expected.bytes {
         tracing::debug!(
             target: "pacquet::download",
             ?package_id,
@@ -259,14 +271,21 @@ pub(crate) async fn load_legacy_synthesized_cas_paths<Reporter: crate::Reporter>
         );
         return Ok(None);
     }
-    Ok(Some(Arc::unwrap_or_clone(cached.files)))
+    let (files, integrity, archive) =
+        (Arc::clone(&cached.files), integrity.clone(), expected.archive);
+    let fits = tokio::task::spawn_blocking(move || {
+        crate::download::row_fits_layout(&files, &integrity, archive)
+    })
+    .await
+    .unwrap_or(false);
+    Ok(fits.then(|| Arc::unwrap_or_clone(cached.files)))
 }
 
 /// Read every requested row's undecoded bytes, holding the store-index
 /// mutex for the `SELECT` loop alone.
 ///
-/// Decoding is the dominant cost once rows carry a `manifest` — a
-/// nested JSON tree per row, across ~1k rows on a real lockfile — so it
+/// Decoding is the dominant cost once rows carry a `manifest` (a
+/// nested JSON tree per row, across ~1k rows on a real lockfile) so it
 /// stays outside the guard, leaving concurrent readers to wait only on
 /// the queries. `get_many_raw` batches those into one round-trip per
 /// `GET_MANY_CHUNK` rather than one per key, which is what makes a

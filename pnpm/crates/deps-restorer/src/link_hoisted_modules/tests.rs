@@ -1,24 +1,49 @@
 //! Tests for [`super::link_hoisted_modules`].
 
 use super::{
-    CasPathsByPkgId, LinkHoistedModulesError, LinkHoistedModulesOpts, link_hoisted_modules,
+    CasPathsByPkgId,
+    LinkHoistedModulesError,
+    LinkHoistedModulesOpts,
+    link_hoisted_modules,
 };
-use crate::{DepHierarchy, DependenciesGraph, DependenciesGraphNode};
+use crate::{
+    DepHierarchy,
+    DependenciesGraph,
+    DependenciesGraphNode,
+};
 use pnpm_cmd_shim::LinkBinsOptions;
 use pnpm_config::PackageImportMethod;
 use pnpm_lockfile::{
-    DirectoryResolution, LockfileResolution, PkgIdWithPatchHash, TarballResolution,
+    DirectoryResolution,
+    LockfileResolution,
+    PkgIdWithPatchHash,
+    TarballResolution,
 };
 use pnpm_modules_yaml::DepPath;
 use pnpm_reporter::{
-    LogEvent, PackageImportMethod as WireImportMethod, ProgressMessage, Reporter, SilentReporter,
+    LogEvent,
+    PackageImportMethod as WireImportMethod,
+    ProgressMessage,
+    Reporter,
+    SilentReporter,
 };
 use pretty_assertions::assert_eq;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{
+        BTreeMap,
+        BTreeSet,
+        HashMap,
+    },
     fs,
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::AtomicU8},
+    path::{
+        Path,
+        PathBuf,
+    },
+    sync::{
+        Arc,
+        Mutex,
+        atomic::AtomicU8,
+    },
 };
 
 fn sample_resolution() -> LockfileResolution {
@@ -707,6 +732,59 @@ fn orphan_scan_does_not_delete_through_a_symlinked_scope() {
     assert!(outside_pkg.exists(), "package outside the install root at {outside_pkg:?}");
 }
 
+/// A recorded package below a symlinked scope container is lexically inside
+/// the removal bound while its target is not, in a modules directory inside
+/// the workspace and in one configured outside it.
+#[test]
+fn orphan_removal_does_not_delete_through_a_symlinked_scope() {
+    for external in [false, true] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cas_root = tmp.path().join("cas");
+        let lockfile_dir = tmp.path().join("repo");
+        let modules =
+            if external { tmp.path().join("vendor") } else { lockfile_dir.join("node_modules") };
+        let modules_dirs = crate::ImporterModulesDirs::new(
+            &lockfile_dir,
+            &modules,
+            std::ffi::OsString::from("node_modules"),
+        );
+
+        let outside = tmp.path().join("outside");
+        let outside_pkg = outside.join("child");
+        fs::create_dir_all(&outside_pkg).expect("create outside package");
+        fs::create_dir_all(&modules).expect("create modules dir");
+        pnpm_fs::symlink_dir(&outside, &modules.join("@scope")).expect("create scope symlink");
+
+        let (graph, hierarchy, cas_paths) = flat_layout(
+            &lockfile_dir,
+            &cas_root,
+            &[("a", "a@1.0.0", "a@1.0.0", &[("package/index.js", b"hi")])],
+        );
+        let previous_dirs = std::collections::BTreeSet::from([modules.join("@scope/child")]);
+
+        let logged = AtomicU8::new(0);
+        let opts = LinkHoistedModulesOpts {
+            import: crate::PackageImportOptions {
+                method: PackageImportMethod::Auto,
+                logged_methods: &logged,
+                swap_lock: None,
+                requester: lockfile_dir.to_str().expect("requester"),
+                isolate_mutable_sources: false,
+            },
+            dir_clone_cache: None,
+            graph: &graph,
+            previous_dirs: &previous_dirs,
+            hierarchy: &hierarchy,
+            cas_paths_by_pkg_id: &cas_paths,
+            link_options: &LinkBinsOptions::default(),
+            modules_dirs: &modules_dirs,
+        };
+        link_hoisted_modules::<SilentReporter>(&opts).expect("linker succeeds");
+
+        assert!(outside_pkg.exists(), "external={external}: {outside_pkg:?} was deleted");
+    }
+}
+
 #[test]
 fn no_prev_graph_still_installs() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -749,7 +827,7 @@ fn no_prev_graph_still_installs() {
     );
 }
 
-/// Orphan removal tolerates errors silently — matches upstream's
+/// Orphan removal tolerates errors silently, matches upstream's
 /// `tryRemoveDir` EPERM/EBUSY swallowing. We can't easily provoke
 /// a permission error in a test, but a non-existent directory in
 /// `prev_graph` (e.g. one already removed by another process)
@@ -796,7 +874,7 @@ fn orphan_already_removed_is_tolerated() {
 }
 
 /// Pins fail-fast on internal inconsistency between the hierarchy
-/// and graph — the walker keeps the two in sync, but a
+/// and graph, the walker keeps the two in sync, but a
 /// future bug there shouldn't yield a partial install layout.
 #[test]
 fn hierarchy_entry_missing_from_graph_errors() {
@@ -839,7 +917,7 @@ fn hierarchy_entry_missing_from_graph_errors() {
     }
 }
 
-/// One `pnpm:progress imported` per imported node — the event the
+/// One `pnpm:progress imported` per imported node, the event the
 /// default reporter counts as `added`, and the only source of that
 /// counter under `nodeLinker: hoisted`.
 #[test]

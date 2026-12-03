@@ -1,5 +1,12 @@
-use pnpm_cmd_shim::LinkBinsOptions;
-use pnpm_config::{Config, NodeLinker};
+use pnpm_cmd_shim::{
+    CustomModulesDir,
+    LinkBinsOptions,
+    OwnNodePaths,
+};
+use pnpm_config::{
+    Config,
+    NodeLinker,
+};
 use std::path::Path;
 
 /// The config-derived options for every bin an install links. Its
@@ -10,15 +17,21 @@ pub fn shim_link_options(config: &Config, node_linker: NodeLinker) -> LinkBinsOp
     let extra_node_paths = hoisted_node_paths(config, node_linker, &config.install_state_dir);
     LinkBinsOptions {
         force: false,
+        shared_package_shims: false,
         extra_node_paths,
+        own_node_paths: OwnNodePaths::WithExtras,
         prefer_symlinked_executables: config.prefer_symlinked_executables.unwrap_or(false),
         relocatable_root: config.modules_dir_anchor().map(Path::to_path_buf),
-        project_modules_dir_name: (config.extend_node_path
-            && config.modules_dir_name() != "node_modules")
-            .then(|| config.modules_dir_name().to_owned()),
-        installed_modules_dir: (config.modules_dir_name() != "node_modules").then(|| {
-            config.modules_dir.clone()
-        }),
+        custom_modules_dir: CustomModulesDir {
+            name_on_node_path: (config.extend_node_path
+                && config.modules_dir_name() != "node_modules")
+                .then(|| config.modules_dir_name().to_owned()),
+            installed: (config.modules_dir_name() != "node_modules").then(|| {
+                config.modules_dir.clone()
+            }),
+        },
+        native_shim_source: crate::install_package_by_snapshot::running_pnpm_execpath()
+            .map(Path::to_path_buf),
     }
 }
 

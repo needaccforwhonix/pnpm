@@ -29,8 +29,10 @@ A skill is instructions that an agent follows in every session, and it may inclu
 During install, pnpm looks for skills in the direct dependencies of every project. Only the dependency groups the install includes count, so `pnpm install --prod` skips the skills of `devDependencies`. The packages whose skills await approval are listed after the install:
 
 ```
-Agent skills awaiting approval: drizzle-kit.
-Run "pnpm approve" to review them.
+Packages awaiting approval:
+  drizzle-kit  skills
+
+Run "pnpm approve" to review the packages awaiting approval.
 ```
 
 A pending skill never fails the install. Run [`pnpm approve`](./cli/permissions.md) to decide. The decision is recorded in the [`permissions`](./settings/build.md#permissions) setting:
@@ -83,4 +85,4 @@ pnpm removes a link once the package is removed, the approval is revoked, or the
 
 If a skill is approved but there is no directory to link it into, pnpm installs dependencies without linking the skill.
 
-Global installs, `pnpm dlx`, and `pnpm deploy` do not link skills.
+`pnpm dlx` and `pnpm deploy` do not link skills. Global installs link approved skills into agent skill directories under your home directory. Use `pnpm approve -g` or `pnpm permissions approve -g` to review pending global skill and build approvals, which are stored in [`globalPackagesConfig.permissions`](./configuring.md#settings-for-global-packages) in the global `config.yaml`.

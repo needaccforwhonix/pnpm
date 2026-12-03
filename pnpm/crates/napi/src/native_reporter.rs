@@ -1,38 +1,53 @@
 //! Rendering pnpm's terminal output inside the engine.
 //!
 //! Without this, an embedder gets the raw event stream through `onLog` and
-//! has to render it itself — in practice by keeping `@pnpm/logger` and
+//! has to render it itself, in practice by keeping `@pnpm/logger` and
 //! `@pnpm/cli.default-reporter` around and feeding the events into them.
 //! That works only for as long as the JS reporter of one pnpm line stays
 //! wire-compatible with the events of another, which is a coupling an
 //! embedder should not have to maintain. [`NativeRenderer`] folds the same
-//! events through [`pnpm_default_reporter`] — the reporter `pnpm install`
-//! itself renders with — so an embedder gets pnpm's real output and no JS
+//! events through [`pnpm_default_reporter`] (the reporter `pnpm install`
+//! itself renders with) so an embedder gets pnpm's real output and no JS
 //! reporter.
 //!
 //! Output goes to stdout (or stderr) by default. An embedder that owns the
-//! terminal — Bit's CLI server replaces `process.stdout` with a stream that
-//! forwards to connected editors — passes an `onOutput` callback instead,
+//! terminal (Bit's CLI server replaces `process.stdout` with a stream that
+//! forwards to connected editors) passes an `onOutput` callback instead,
 //! and every rendered chunk is handed back to JS rather than written to a
 //! file descriptor the host has already redirected at the JS level.
 
 use std::{
-    io::{IsTerminal, Write},
-    time::{Duration, Instant},
+    io::{
+        IsTerminal,
+        Write,
+    },
+    time::{
+        Duration,
+        Instant,
+    },
 };
 
 use napi::{
     Status,
-    threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode, UnknownReturnValue},
+    threadsafe_function::{
+        ThreadsafeFunction,
+        ThreadsafeFunctionCallMode,
+        UnknownReturnValue,
+    },
 };
 use napi_derive::napi;
 use pnpm_default_reporter::{
     MaxLogLevel,
     colors::Colors,
     diff::Diff,
-    state::{Output, ReporterOptions as StateOptions, ReporterState},
+    state::{
+        CommandOutcome,
+        Output,
+        ReporterOptions as StateOptions,
+        ReporterState,
+    },
 };
-use pnpm_reporter::{FetchingProgressMessage, LogEvent};
+use pnpm_reporter::LogEvent;
 
 /// A JS `(chunk: string) => void` callback. Same shape as the log sink:
 /// `CalleeHandled = false`, return value discarded, never blocking.
@@ -74,7 +89,7 @@ pub struct ReporterOptions {
     /// `"error"`, `"warn"`, `"info"` (the default), or `"debug"`.
     pub log_level: Option<String>,
     /// Terminal width to wrap at, at least one column. Defaults to the
-    /// width of the output stream when it is a terminal, and 80 otherwise —
+    /// width of the output stream when it is a terminal, and 80 otherwise,
     /// an `onOutput` callback always needs it passed explicitly, since the
     /// engine cannot see where the chunks end up.
     pub width: Option<u32>,
@@ -143,7 +158,7 @@ impl Destination {
     }
 
     /// The terminal width of *this* destination. Measuring stdout while
-    /// rendering to stderr would size the frame from an unrelated stream —
+    /// rendering to stderr would size the frame from an unrelated stream;
     /// they are separately redirectable and need not be the same width.
     fn terminal_columns(&self) -> Option<usize> {
         match self {
@@ -159,7 +174,7 @@ impl Destination {
 /// One engine call's renderer: the folded reporter state plus the frame
 /// differ and throttle that turn it into terminal writes. A fresh one is
 /// built per call, so consecutive installs in one process do not inherit
-/// each other's counters or options — unlike the CLI's process-global
+/// each other's counters or options, unlike the CLI's process-global
 /// reporter, which is configured once at startup.
 pub struct NativeRenderer {
     state: ReporterState,
@@ -170,6 +185,9 @@ pub struct NativeRenderer {
     throttle: Duration,
     last_write: Option<Instant>,
     destination: Destination,
+    /// Decides the checks footer printed on drop. Failed until the engine
+    /// call marks its success.
+    outcome: CommandOutcome,
 }
 
 impl NativeRenderer {
@@ -211,7 +229,12 @@ impl NativeRenderer {
             throttle,
             last_write: None,
             destination,
+            outcome: CommandOutcome::Failed,
         }
+    }
+
+    pub fn mark_succeeded(&mut self) {
+        self.outcome = CommandOutcome::Succeeded;
     }
 
     /// Fold one event and write whatever it produced.
@@ -220,14 +243,9 @@ impl NativeRenderer {
     /// approval from its `allowBuilds` option and never prompts, so there
     /// is no interactive frame to hold back for.
     pub fn handle(&mut self, event: &LogEvent) {
+        let coalesceable = self.state.is_coalesceable(event);
         let output = self.state.handle(event);
-        // Drop a high-volume progress redraw inside the throttle window.
-        // The state is already folded, so the next event that is not
-        // coalesceable (stats, the summary, the footer) renders the
-        // current counts.
-        if is_coalesceable(event)
-            && self.last_write.is_some_and(|last| last.elapsed() < self.throttle)
-        {
+        if coalesceable && self.last_write.is_some_and(|last| last.elapsed() < self.throttle) {
             return;
         }
         if self.write(output) {
@@ -270,6 +288,16 @@ impl NativeRenderer {
     }
 }
 
+/// An engine call has no `Done in ...` footer, and its guard drops the
+/// renderer when the call ends, successful or not, so the checks footer is
+/// printed here.
+impl Drop for NativeRenderer {
+    fn drop(&mut self) {
+        let output = self.state.flush_pending_checks(self.outcome);
+        self.write(output);
+    }
+}
+
 /// Match pnpm's outputMaxWidth, floored at one column for narrow terminals.
 fn renderer_state_options(options: &ReporterOptions, append_only: bool) -> StateOptions {
     StateOptions {
@@ -305,18 +333,6 @@ fn renderer_width(
     width.max(1)
 }
 
-/// Whether an event is a high-volume progress update that may be dropped
-/// under throttling, mirroring pnpm's `throttleProgress`.
-fn is_coalesceable(event: &LogEvent) -> bool {
-    match event {
-        LogEvent::Progress(_) => true,
-        LogEvent::FetchingProgress(log) => {
-            matches!(log.message, FetchingProgressMessage::InProgress { .. })
-        }
-        _ => false,
-    }
-}
-
 /// An unrecognized level falls back to pnpm's own default rather than
 /// failing the install: a reporting setting must never be what stops an
 /// install from running.
@@ -338,18 +354,10 @@ enum StreamFd {
 
 #[cfg(unix)]
 fn terminal_columns(stream: StreamFd) -> Option<usize> {
-    let fd = match stream {
-        StreamFd::Stdout => libc::STDOUT_FILENO,
-        StreamFd::Stderr => libc::STDERR_FILENO,
-    };
-    // SAFETY: `winsize` is plain-old-data; `ioctl` only writes into it and
-    // the return code is checked before it is read.
-    unsafe {
-        let mut ws: libc::winsize = std::mem::zeroed();
-        (libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0).then_some(
-            ws.ws_col as usize,
-        )
-    }
+    pnpm_ffi_terminal::terminal_columns(match stream {
+        StreamFd::Stdout => pnpm_ffi_terminal::Stream::Output,
+        StreamFd::Stderr => pnpm_ffi_terminal::Stream::Error,
+    })
 }
 
 #[cfg(not(unix))]

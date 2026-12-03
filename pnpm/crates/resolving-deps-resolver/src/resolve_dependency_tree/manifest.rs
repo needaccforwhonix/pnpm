@@ -3,18 +3,32 @@
 //! leaf classification, and whether it is deprecated.
 
 use pnpm_catalogs_types::Catalogs;
-use pnpm_package_manifest::{DependencyGroup, engines_runtime_dependencies, is_truthy};
+use pnpm_package_manifest::{
+    DependencyGroup,
+    engines_runtime_dependencies,
+    is_truthy,
+};
 use pnpm_patching::get_patch_info;
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use pnpm_tool_protocol::RegistryToolRequest;
+use rustc_hash::{
+    FxHashMap as HashMap,
+    FxHashSet as HashSet,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 use crate::resolved_tree::PeerSet;
 
 use super::{
-    DependencySpec, Deprecation, ResolveDependencyTreeError,
-    catalogs::{catalog_anchor, resolve_catalog_specifier},
-    dependency_is_injected, lock_recoverable,
+    DependencySpec,
+    Deprecation,
+    ResolveDependencyTreeError,
+    catalogs::{
+        catalog_anchor,
+        resolve_catalog_specifier,
+    },
+    dependency_is_injected,
+    lock_recoverable,
     tree_ctx::TreeCtx,
 };
 
@@ -32,13 +46,14 @@ use super::{
 ///    `ERR_PNPM_UNUSED_PATCH` check sees the hit.
 ///
 /// Packages whose resolver didn't supply [`pnpm_resolving_resolver_base::ResolvedPackageInfo::name_ver`]
-/// use the manifest's `name` and, for non-directory resolutions, its
-/// `version`. Local directories remain linked rather than patched, matching
-/// the TypeScript CLI and the lockfile format, which omits their manifest
-/// version. The lookup is skipped when either field is unavailable or no
-/// patches are configured.
+/// use the manifest's `name` and `version`. A local directory is matched by
+/// the `file:` locator its key records instead, as a frozen install reads it
+/// back, so only a wildcard patch reaches it. A `link:` dependency is never
+/// patched. The lookup is skipped when no version is known or no patches are
+/// configured.
 pub(super) async fn build_pkg_id_with_patch_hash(
     ctx: &TreeCtx,
+    wanted: &pnpm_resolving_resolver_base::WantedDependency,
     result: &pnpm_resolving_resolver_base::ResolveResult,
 ) -> Result<String, ResolveDependencyTreeError> {
     let raw_id = result.id.as_str();
@@ -50,35 +65,18 @@ pub(super) async fn build_pkg_id_with_patch_hash(
         }
         return Ok(link_pkg_id(ctx, target));
     }
-    // Resolvers that learn the name from the fetched manifest (git,
-    // tarball, directory) leave `name_ver` unset. The `name` is read
-    // from the manifest itself and the id is prefixed regardless — so a
-    // `file:project-1` id becomes `project-1@file:project-1`. Skipping
-    // the prefix would leave `(` as the first paren-bearing character in
-    // the downstream depPath, which `PkgNameVerPeer`'s `@`-split parser
-    // can't recover from (it finds the `@` inside the peer suffix first).
-    let manifest = result.package.manifest.as_deref();
-    let manifest_name = manifest
-        .and_then(|manifest| manifest.get("name"))
-        .and_then(serde_json::Value::as_str);
-    let manifest_version =
-        (!matches!(result.resolution, pnpm_lockfile::LockfileResolution::Directory(_)))
-            .then(|| {
-                manifest
-                    .and_then(|manifest| manifest.get("version"))
-                    .and_then(serde_json::Value::as_str)
-            })
-            .flatten();
-    let (name, version) = match (result.package.name_ver.as_ref(), manifest_name) {
-        (Some(name_ver), _) => (name_ver.name.to_string(), name_ver.suffix.to_string()),
-        (None, Some(name)) => (name.to_string(), manifest_version.unwrap_or_default().to_string()),
-        (None, None) => return Ok(raw_id.to_string()),
+    let Some((name, mut version)) = pkg_name_and_version(wanted, result)? else {
+        return Ok(raw_id.to_string());
     };
-    let prefixed = if raw_id.starts_with(&format!("{name}@")) {
+    let name_prefix = format!("{name}@");
+    let prefixed = if raw_id.starts_with(&name_prefix) {
         raw_id.to_string()
     } else {
-        format!("{name}@{raw_id}")
+        format!("{name_prefix}{raw_id}")
     };
+    if matches!(result.resolution, pnpm_lockfile::LockfileResolution::Directory(_)) {
+        version = prefixed[name_prefix.len()..].to_string();
+    }
     // `patched_dependencies` keys carry a `name@version` shape. Bail
     // out when the resolver and manifest both omitted the version so
     // the patch lookup doesn't run a `name@""` query.
@@ -93,6 +91,43 @@ pub(super) async fn build_pkg_id_with_patch_hash(
     };
     lock_recoverable(&ctx.workspace.policy.applied_patches).insert(patch.key.clone());
     Ok(format!("{prefixed}(patch_hash={})", patch.hash))
+}
+
+/// The name and version a package id is built from, or `None` when the
+/// resolver returned neither a name nor a manifest. A manifest without a
+/// `name` fails with `ERR_PNPM_MISSING_PACKAGE_NAME`.
+///
+/// Resolvers that learn the name from the fetched manifest (git, tarball,
+/// directory) leave `name_ver` unset. The `name` is read from the manifest
+/// itself and the id is prefixed regardless, so a `file:project-1` id becomes
+/// `project-1@file:project-1`. Skipping the prefix would leave `(` as the
+/// first paren-bearing character in the downstream depPath, which
+/// `PkgNameVerPeer`'s `@`-split parser can't recover from (it finds the `@`
+/// inside the peer suffix first).
+fn pkg_name_and_version(
+    wanted: &pnpm_resolving_resolver_base::WantedDependency,
+    result: &pnpm_resolving_resolver_base::ResolveResult,
+) -> Result<Option<(String, String)>, ResolveDependencyTreeError> {
+    if let Some(name_ver) = result.package.name_ver.as_ref() {
+        return Ok(Some((name_ver.name.to_string(), name_ver.suffix.to_string())));
+    }
+    let Some(manifest) = result.package.manifest.as_deref() else {
+        return Ok(None);
+    };
+    let manifest_field = |field: &str| manifest.get(field).and_then(serde_json::Value::as_str);
+    let Some(name) = manifest_field("name").filter(|name| !name.is_empty()) else {
+        let specifier = wanted.bare_specifier.as_deref().unwrap_or(result.id.as_str());
+        return Err(ResolveDependencyTreeError::MissingPackageName {
+            specifier: display_specifier(specifier),
+        });
+    };
+    if !is_valid_fetched_manifest_name(name) {
+        return Err(ResolveDependencyTreeError::InvalidManifestName {
+            id: display_pkg_id(result.id.as_str()),
+            name: pnpm_network::redact_and_sanitize(name),
+        });
+    }
+    Ok(Some((name.to_string(), manifest_field("version").unwrap_or_default().to_string())))
 }
 
 /// A `link:` id re-anchored on the lockfile directory, so the same external
@@ -132,7 +167,7 @@ pub(super) fn extract_children(
 /// The child dependency specs the resolver walks for a package whose
 /// manifest is `manifest`: its `dependencies` + `optionalDependencies`.
 ///
-/// Peer dependencies are **not** walked as regular edges here — they're
+/// Peer dependencies are **not** walked as regular edges here, they're
 /// hoisted to the importer level by the
 /// [`fn@crate::resolve_importer`] orchestrator (which calls [`extend_tree`]
 /// with the hoist-picker's output) so a peer ends up shared across
@@ -190,36 +225,33 @@ pub fn manifest_child_specs(
             injected: false,
         });
     }
-    add_variant_child_specs(manifest, parent, &mut out)?;
     out.sort_unstable();
     Ok(out)
 }
 
-/// Add the dependencies only a platform variant declares. Every archive's
-/// dependencies are resolved on every machine, so the lockfile is the same
-/// everywhere; the lockfile writer splits them into the version's snapshot
-/// and each variant's. A name the version already declares keeps the
-/// version's specifier, since a package resolves one version per name.
-fn add_variant_child_specs(
+pub fn declared_specifiers(
     manifest: &Value,
     parent: &str,
-    out: &mut Vec<DependencySpec>,
-) -> Result<(), ResolveDependencyTreeError> {
-    for (_, variant) in pnpm_platform_variants::variant_manifests(manifest) {
-        let bundled = bundled_dependency_names(&variant);
-        let mut specs = Vec::new();
-        collect_deps(&variant, DependencyGroup::Prod, parent, &bundled, &mut specs)?;
-        collect_deps(&variant, DependencyGroup::Optional, parent, &bundled, &mut specs)?;
-        for spec in specs {
-            if !out
-                .iter()
-                .any(|existing| existing.alias == spec.alias)
-            {
-                out.push(spec);
-            }
-        }
-    }
-    Ok(())
+) -> Result<pnpm_lockfile::DeclaredSpecifiers, ResolveDependencyTreeError> {
+    let children = manifest_child_specs(manifest, parent)?;
+    let group = |group: DependencyGroup| {
+        let specifiers: std::collections::HashMap<String, String> = children
+            .iter()
+            .filter(|child| child.optional == matches!(group, DependencyGroup::Optional))
+            .map(|child| (child.alias.clone(), child.bare_specifier.clone()))
+            .collect();
+        (!specifiers.is_empty()).then_some(specifiers)
+    };
+    let injected: std::collections::BTreeSet<String> = children
+        .iter()
+        .filter(|child| child.injected)
+        .map(|child| child.alias.clone())
+        .collect();
+    Ok(pnpm_lockfile::DeclaredSpecifiers {
+        dependencies: group(DependencyGroup::Prod),
+        optional_dependencies: group(DependencyGroup::Optional),
+        injected: (!injected.is_empty()).then_some(injected),
+    })
 }
 
 /// The dependency names a manifest declares as bundled, read from
@@ -277,6 +309,13 @@ fn collect_deps(
         if bundled.contains(name.as_str()) {
             continue;
         }
+        if RegistryToolRequest::parse(range_str).is_some() {
+            return Err(ResolveDependencyTreeError::RegistryToolInDependency {
+                parent: parent.to_string(),
+                alias: name.clone(),
+                specifier: range_str.to_string(),
+            });
+        }
         out.push(DependencySpec {
             alias: name.clone(),
             bare_specifier: range_str.to_string(),
@@ -305,19 +344,49 @@ pub(super) fn extract_peer_dependencies(
     lockfile_dir: &std::path::Path,
 ) -> Result<PeerSet, ResolveDependencyTreeError> {
     let Some(manifest) = result.package.manifest.as_ref() else { return Ok(PeerSet::default()) };
-    let peer_set = PeerSet::from_manifest(manifest, |name| peer_shadowed.contains(name));
-    let Some(catalogs) = catalogs else { return Ok(peer_set) };
-    let declaring_dir = super::declaring_manifest_dir(lockfile_dir, result);
-    let anchor = catalog_anchor(catalogs_dir, declaring_dir.as_deref());
-    peer_set.try_map_taken_ranges(|name, range| {
-        resolve_catalog_specifier(name.to_string(), range, catalogs, anchor).map(|(_, range)| range)
-    })
+    let mut peer_set = PeerSet::from_manifest(manifest, |name| peer_shadowed.contains(name));
+    if let Some(catalogs) = catalogs {
+        let declaring_dir = super::declaring_manifest_dir(lockfile_dir, result);
+        let anchor = catalog_anchor(catalogs_dir, declaring_dir.as_deref());
+        peer_set = peer_set.try_map_taken_ranges(|name, range| {
+            resolve_catalog_specifier(name.to_string(), range, catalogs, anchor)
+                .map(|(_, range)| range)
+        })?;
+    }
+    // A peer the package's own dependency shadows is never installed, and
+    // that dependency is checked with the package's other children.
+    let peers = peer_set
+        .taken()
+        .iter()
+        .map(|(name, peer)| (name.as_str(), peer.version.as_str()));
+    reject_registry_tools(result, peers)?;
+    Ok(peer_set)
+}
+
+/// Reject a registry tool among what the package `result` resolved asks
+/// for. An auto-installed peer would otherwise put one in the project that
+/// depends on the package.
+pub(super) fn reject_registry_tools<'a>(
+    result: &pnpm_resolving_resolver_base::ResolveResult,
+    wanted: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<(), ResolveDependencyTreeError> {
+    let tool = wanted
+        .into_iter()
+        .find(|(_, specifier)| RegistryToolRequest::parse(specifier).is_some());
+    match tool {
+        Some((alias, specifier)) => Err(ResolveDependencyTreeError::RegistryToolInDependency {
+            parent: render_parent(result),
+            alias: alias.to_string(),
+            specifier: specifier.to_string(),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// `true` when the package has no `dependencies`, `optionalDependencies`,
 /// `peerDependencies`, or `peerDependenciesMeta`.
 ///
-/// Conservatively returns `false` when the manifest is missing —
+/// Conservatively returns `false` when the manifest is missing,
 /// collapsing onto a leaf `NodeId` would claim knowledge of children
 /// there is none of. Resolutions reaching here always carry one, real
 /// or synthesized by `walk::fallback_manifest`.
@@ -327,21 +396,37 @@ pub(super) fn pkg_is_leaf(result: &pnpm_resolving_resolver_base::ResolveResult) 
         && is_empty_or_absent(manifest.get("optionalDependencies"))
         && is_empty_or_absent(manifest.get("peerDependencies"))
         && is_empty_or_absent(manifest.get("peerDependenciesMeta"))
-        && pnpm_platform_variants::variant_manifests(manifest)
-            .iter()
-            .all(|(_, variant)| {
-                is_empty_or_absent(variant.get("dependencies"))
-                    && is_empty_or_absent(variant.get("optionalDependencies"))
-            })
 }
 
 fn is_empty_or_absent(value: Option<&Value>) -> bool {
     value.and_then(Value::as_object).is_none_or(serde_json::Map::is_empty)
 }
 
+/// Report a package the walk just added to the graph: tell
+/// [`crate::WorkspaceResolveHooks::resolved_package`] and emit its
+/// deprecation, if any.
+pub(super) fn report_created_package(
+    ctx: &TreeCtx,
+    result: &pnpm_resolving_resolver_base::ResolveResult,
+    id: &str,
+    depth: i32,
+) {
+    if let Some(resolved_package) = ctx.workspace.hooks.resolved_package.as_ref() {
+        resolved_package(id);
+    }
+    emit_deprecation_if_needed(ctx, result, id, depth);
+}
+
 /// Emits a [`Deprecation`] when a newly-resolved package's manifest is marked
 /// deprecated and the version is not covered by `allowedDeprecatedVersions`.
-pub(super) fn emit_deprecation_if_needed(
+#[cfg_attr(
+    dylint_lib = "perfectionist",
+    expect(
+        perfectionist::needless_borrowed_parameters,
+        reason = "`id` is copied only for a deprecated package that no policy allows, after the early returns, and callers reuse it, so an owned parameter would allocate on every call."
+    )
+)]
+fn emit_deprecation_if_needed(
     ctx: &TreeCtx,
     result: &pnpm_resolving_resolver_base::ResolveResult,
     id: &str,
@@ -385,7 +470,7 @@ fn is_deprecated_in_manifest(manifest: Option<&Value>) -> bool {
 
 /// The name/version a `pnpm:deprecation` payload reports:
 /// [`pnpm_resolving_resolver_base::ResolvedPackageInfo::name_ver`] when the resolver filled it, otherwise
-/// the manifest's `name`/`version` — the canonical source for non-npm
+/// the manifest's `name`/`version`, the canonical source for non-npm
 /// resolutions (see the `name_ver` field doc). `None`, suppressing the
 /// warning, when neither carries both fields.
 ///
@@ -404,7 +489,7 @@ fn deprecated_pkg_name_ver(
 
 /// Whether `pkg_name@pkg_version` satisfies its entry in the
 /// `pnpm.allowedDeprecatedVersions` map, matching the TS check at
-/// `pnpm11/installing/deps-resolver/src/resolveDependencies.ts:2122`.
+/// [`pnpm11/installing/deps-resolver/src/addResolvedPackageToGraph.ts:125`](https://github.com/pnpm/pnpm/blob/664d81d95b84d7fca2f91f737c5ab56e3784a81e/pnpm11/installing/deps-resolver/src/addResolvedPackageToGraph.ts#L125).
 fn is_deprecation_allowed(
     pkg_name: &str,
     pkg_version: &str,
@@ -437,6 +522,33 @@ const NON_EXOTIC_RESOLVED_VIA: &[&str] = &[
 
 pub(super) fn is_exotic_resolved_via(resolved_via: &str) -> bool {
     !NON_EXOTIC_RESOLVED_VIA.contains(&resolved_via)
+}
+
+/// A specifier for an error message. An HTTP URL also loses its fragment,
+/// which a git specifier needs to name its commit.
+fn display_specifier(specifier: &str) -> String {
+    if pnpm_network::has_http_scheme(specifier) {
+        pnpm_network::redact_url_for_display(specifier)
+    } else {
+        display_pkg_id(specifier)
+    }
+}
+
+/// A resolver id for an error message. A URL id of any scheme, such as
+/// `git+https:`, loses its credentials and its query, which can carry a token.
+fn display_pkg_id(id: &str) -> String {
+    let redacted = pnpm_network::redact_and_sanitize(id);
+    match redacted.split_once('?') {
+        Some((before_query, _)) if redacted.contains("://") => before_query.to_string(),
+        _ => redacted,
+    }
+}
+
+/// Whether a fetched manifest's `name` may prefix a package id. The name
+/// comes from the package itself, so it must not carry an `@` that reads as
+/// a version separator or a parenthesis that reads as a peer suffix.
+fn is_valid_fetched_manifest_name(name: &str) -> bool {
+    pnpm_package_name::is_valid_old_npm_package_name(name) && !name.contains(['(', ')'])
 }
 
 #[cfg(test)]

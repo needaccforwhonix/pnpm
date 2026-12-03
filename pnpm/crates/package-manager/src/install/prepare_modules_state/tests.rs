@@ -2,25 +2,51 @@ use std::{
     collections::BTreeMap,
     fs,
     path::Path,
-    time::{Duration, SystemTime},
+    time::{
+        Duration,
+        SystemTime,
+    },
 };
 
-use pnpm_config::{Config, NodeLinker};
+use pnpm_config::{
+    Config,
+    NodeLinker,
+};
 use pnpm_lockfile::Lockfile;
-use pnpm_modules_yaml::{AllowBuildValue, IncludedDependencies, LayoutVersion, ModulesLayout};
+use pnpm_modules_yaml::{
+    AllowBuildValue,
+    IncludedDependencies,
+    LayoutVersion,
+    ModulesLayout,
+};
 use pnpm_package_manifest::PackageManifest;
-use pnpm_workspace_state::{ProjectEntry, WorkspaceState, load_workspace_state};
+use pnpm_workspace_state::{
+    ProjectEntry,
+    WorkspaceState,
+    load_workspace_state,
+};
 use tempfile::tempdir;
 
 use crate::install::{
     apply_materialization::commit::pruned_at,
     moved_tree_is_reusable,
     prepare_modules_state::{
-        purge::{is_safe_modules_purge_target, purge_modules_dir_entries},
+        purge::{
+            is_safe_modules_purge_target,
+            purge_modules_dir_entries,
+        },
         recorded_workspace,
-        up_to_date::{FrozenTreeUpToDate, frozen_tree_up_to_date, modules_cache_prune_due},
+        up_to_date::{
+            FrozenTreeUpToDate,
+            frozen_tree_up_to_date,
+            modules_cache_prune_due,
+        },
     },
-    state_options::{ModulesTreeContext, RecordedWorkspace, RepeatInstallPolicy},
+    state_options::{
+        ModulesTreeContext,
+        RecordedWorkspace,
+        RepeatInstallPolicy,
+    },
 };
 
 #[test]
@@ -51,7 +77,8 @@ fn purge_removes_directory_links_without_following_them() {
 
     let remaining = fs::read_dir(&modules_dir)
         .unwrap()
-        .map(|entry| entry.unwrap().file_name())
+        .map(Result::unwrap)
+        .map(|value| value.file_name())
         .collect::<Vec<_>>();
     dbg!(&remaining);
     assert!(remaining.is_empty());
@@ -94,15 +121,6 @@ const TWO_SLOTS: &str =
 /// tree, and a record no install can have written.
 const HOISTED_OUTSIDE: &str = "hoistedLocations:\n  a@1.0.0:\n    - ../outside\n";
 const UNREADABLE_RECORD: &str = "hoistedLocations: [";
-
-/// A workspace state that records only the host as the linked platform, as
-/// an install without `supportedArchitectures` writes.
-fn host_linked_state() -> WorkspaceState {
-    let mut state = WorkspaceState::default();
-    state.settings.linked_platform =
-        Some(pnpm_deps_restorer::platform_selection::linked_platform_record(None));
-    state
-}
 
 fn parse_lockfile(yaml: &str) -> Lockfile {
     serde_saphyr::from_str(yaml).expect("parse lockfile")
@@ -239,7 +257,7 @@ fn short_circuits_over_allow_builds(
         (&project_root, config, NodeLinker::Isolated),
         &modules,
         RecordedWorkspace {
-            state: Some(&host_linked_state()),
+            state: Some(&WorkspaceState::default()),
             moved: false,
             projects: &projects,
             bin_projects: &projects,
@@ -296,7 +314,7 @@ fn a_moved_tree_with_an_absolute_bin_is_refused() {
                 true,
                 bin_dir,
                 ABSOLUTE_TARGET,
-                Some(&host_linked_state()),
+                Some(&WorkspaceState::default()),
             ),
             "{node_linker:?} {bin_dir}",
         );
@@ -311,7 +329,7 @@ fn frozen_short_circuit_unchanged_in_place() {
         false,
         ROOT_BIN,
         ABSOLUTE_TARGET,
-        Some(&host_linked_state()),
+        Some(&WorkspaceState::default()),
     ));
 }
 
@@ -337,7 +355,7 @@ fn a_moved_tree_with_relative_bins_is_reused() {
                 true,
                 ROOT_BIN,
                 RELATIVE_TARGET,
-                Some(&host_linked_state()),
+                Some(&WorkspaceState::default()),
             ),
             "{node_linker:?}",
         );

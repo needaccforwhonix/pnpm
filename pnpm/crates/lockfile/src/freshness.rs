@@ -16,20 +16,38 @@
 pub(crate) use manifest::auto_installed_peer_deps;
 pub use manifest::satisfies_package_manifest;
 pub use recorded_settings::{
-    auto_install_peers_changed, exclude_links_from_lockfile_changed,
-    recorded_add_missing_peer_types, recorded_dedupe_peers, recorded_inject_workspace_packages,
-    recorded_peers_suffix_max_length, recorded_project_scoped_optional_peers,
+    auto_install_peers_changed,
+    exclude_links_from_lockfile_changed,
+    recorded_add_missing_peer_types,
+    recorded_dedupe_peers,
+    recorded_inject_workspace_packages,
+    recorded_peers_suffix_max_length,
+    recorded_project_scoped_optional_peers,
 };
 pub use spec_diff::SpecDiff;
 
 use crate::{
-    Lockfile, ProjectSnapshot, RegistryContext, ResolvedDependencyMap, ResolvedDependencySpec,
+    Lockfile,
+    ProjectSnapshot,
+    RegistryContext,
+    ResolvedDependencyMap,
+    ResolvedDependencySpec,
 };
-use derive_more::{Display, Error};
+use derive_more::{
+    Display,
+    Error,
+};
 use pnpm_catalogs_types::Catalogs;
-use pnpm_package_manifest::{DependencyGroup, PackageManifest};
+use pnpm_package_manifest::{
+    DependencyGroup,
+    PackageManifest,
+};
 use pnpm_resolving_parse_wanted_dependency::git_specifiers_are_equivalent;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{
+    BTreeMap,
+    BTreeSet,
+    HashMap,
+};
 
 #[derive(Clone, Copy)]
 pub struct LockfileSettingsCheck<'a> {
@@ -65,7 +83,7 @@ pub struct ResolutionSettingsCheck<'a> {
 /// The value is not a plain config read: pnpm records a checksum only
 /// when a loaded pnpmfile exports a `hooks` object, so computing it can
 /// mean evaluating the pnpmfile. Callers that already know the
-/// pnpmfiles are unchanged — or that have no pnpmfile to speak of —
+/// pnpmfiles are unchanged (or that have no pnpmfile to speak of)
 /// say so with [`PnpmfileChecksumCheck::Skip`] instead of inventing a
 /// value, since passing `Current(None)` would fail every install in a
 /// project whose lockfile legitimately records one.
@@ -86,12 +104,32 @@ pub enum PnpmfileChecksumCheck<'a> {
 #[derive(Debug, Display, Error, PartialEq)]
 #[non_exhaustive]
 pub enum StalenessReason {
+    #[display("supportedArchitectures.resolve has changed")]
+    ResolvePlatformsChanged,
+    #[display("{package} has no locked download for required platform {platform}")]
+    MissingRequiredPlatform { package: String, platform: String },
+    #[display("ghReleaseTools has changed for {}", repositories.join(", "))]
+    GhReleaseToolsChanged {
+        #[error(not(source))]
+        repositories: Vec<String>,
+    },
+
     /// A catalog entry recorded in the lockfile's `catalogs:` snapshot
     /// no longer matches the current workspace catalog config. This is
     /// the first drift branch checked, surfaced when
-    /// `all_catalogs_are_up_to_date` fails.
+    /// the catalog check fails.
     #[display("`catalogs` in the lockfile don't match the current config")]
     CatalogsChanged { lockfile: Option<crate::CatalogSnapshots>, config: Catalogs },
+
+    #[display(
+        "importer {importer:?} records {alias}@{version}, but its catalog records {expected}"
+    )]
+    InconsistentCatalogVersion {
+        importer: String,
+        alias: String,
+        version: String,
+        expected: String,
+    },
 
     /// The lockfile has no `importers["."]` (or whatever id) entry,
     /// so we can't even start the comparison.
@@ -240,7 +278,7 @@ pub enum StalenessReason {
 
     /// The lockfile's `(patch_hash=...)` depPath suffixes disagree with its
     /// own `patchedDependencies` map. Unlike every other reason here this
-    /// one is not drift against the config — it is the lockfile
+    /// one is not drift against the config; it is the lockfile
     /// contradicting itself, which only a hand edit or an incorrectly
     /// resolved merge conflict produces. See
     /// [`check_patched_dep_paths`](crate::check_patched_dep_paths).
@@ -344,11 +382,13 @@ impl StalenessReason {
     #[must_use]
     pub fn setting_name(&self) -> Option<&'static str> {
         match self {
+            StalenessReason::ResolvePlatformsChanged => Some("supportedArchitectures.resolve"),
+            StalenessReason::MissingRequiredPlatform { .. } => None,
             StalenessReason::CatalogsChanged { .. } => Some("catalogs"),
             StalenessReason::OverridesChanged { .. } => Some("overrides"),
-            StalenessReason::PackageExtensionsChecksumChanged { .. } => {
-                Some("packageExtensionsChecksum")
-            }
+            StalenessReason::PackageExtensionsChecksumChanged { .. }
+            | StalenessReason::PnpmfileChecksumChanged { .. }
+            | StalenessReason::GhReleaseToolsChanged { .. } => self.hashed_setting_name(),
             StalenessReason::IgnoredOptionalDependenciesChanged { .. } => {
                 Some("ignoredOptionalDependencies")
             }
@@ -361,7 +401,6 @@ impl StalenessReason {
             | StalenessReason::PeersSuffixMaxLengthChanged { .. }
             | StalenessReason::InjectWorkspacePackagesChanged { .. }
             | StalenessReason::IntegrityTargetChanged { .. } => self.settings_block_key(),
-            StalenessReason::PnpmfileChecksumChanged { .. } => Some("pnpmfileChecksum"),
             StalenessReason::ResolutionSettingChanged { setting, .. } => {
                 Some(setting.lockfile_key())
             }
@@ -369,6 +408,7 @@ impl StalenessReason {
             // with any configured value, so it gets its own error rather
             // than the config-mismatch one.
             StalenessReason::InconsistentPatchHashes
+            | StalenessReason::InconsistentCatalogVersion { .. }
             | StalenessReason::UncheckablePatchHashes
             | StalenessReason::NoImporter { .. }
             | StalenessReason::RemovedImporter { .. }
@@ -409,11 +449,21 @@ pub fn check_lockfile_settings(
     check_recorded_settings(lockfile, &check.resolution)?;
     check_integrity_target(lockfile, check.integrity_target)?;
     check_project_scoped_optional_peers(lockfile, check.project_scoped_optional_peers)?;
-    // Last, because every gate above reports a cause this one cannot: each
-    // compares the lockfile against a configured value the user can act on,
-    // while this compares the lockfile against itself. A lockfile that drifted
-    // from the config is re-resolved either way, so running this first would
-    // only risk naming the wrong reason.
+    if let Some(catalogs) = &lockfile.catalogs {
+        for (importer, snapshot) in &lockfile.importers {
+            if let Some((alias, version, entry)) =
+                crate::catalog_snapshots::inconsistent_catalog_dependency(snapshot, Some(catalogs))
+            {
+                return Err(StalenessReason::InconsistentCatalogVersion {
+                    importer: importer.clone(),
+                    alias: alias.to_string(),
+                    version,
+                    expected: entry.version.clone(),
+                });
+            }
+        }
+    }
+
     check_patched_dep_paths(lockfile)
 }
 
@@ -494,6 +544,16 @@ pub fn check_lockfile_patches(
 ) -> Result<(), StalenessReason> {
     check_recorded_patches(lockfile, patched_dependencies)?;
     check_patched_dep_paths(lockfile)
+}
+
+/// Settings that govern the content fetched from an already resolved lockfile.
+pub fn check_fetch_settings(
+    lockfile: &Lockfile,
+    patched_dependencies: Option<&BTreeMap<String, String>>,
+    integrity_target: crate::IntegrityTarget,
+) -> Result<(), StalenessReason> {
+    check_lockfile_patches(lockfile, patched_dependencies)?;
+    check_integrity_target(lockfile, integrity_target)
 }
 
 fn check_patched_dep_paths(lockfile: &Lockfile) -> Result<(), StalenessReason> {
@@ -615,5 +675,7 @@ mod spec_diff;
 
 use manifest::dependency_specifiers_equal;
 use recorded_settings::{
-    check_integrity_target, check_project_scoped_optional_peers, check_recorded_settings,
+    check_integrity_target,
+    check_project_scoped_optional_peers,
+    check_recorded_settings,
 };

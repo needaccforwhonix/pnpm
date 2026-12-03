@@ -1,22 +1,27 @@
 use super::{
-    BadGhActionsEnvFileValue, append_gh_actions_env_files, validate_gh_actions_env_file_values,
+    BadGhActionsEnvFileValue,
+    append_gh_actions_env_files,
+    validate_gh_actions_env_file_values,
     write_gh_actions_env_files,
 };
+use crate::no_env_host::NoEnv;
 use pnpm_config::EnvVarOs;
-use pnpm_reporter::{LogEvent, LogLevel, PnpmLog, Reporter, SilentReporter};
+use pnpm_reporter::{
+    LogEvent,
+    LogLevel,
+    PnpmLog,
+    Reporter,
+    SilentReporter,
+};
 use pretty_assertions::assert_eq;
 use std::{
     ffi::OsString,
     path::PathBuf,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex,
+        OnceLock,
+    },
 };
-
-struct NoEnv;
-impl EnvVarOs for NoEnv {
-    fn var_os(_name: &str) -> Option<OsString> {
-        None
-    }
-}
 
 /// The `GITHUB_ENV` path is never opened by the tests using this fake.
 struct InGitHubActions;

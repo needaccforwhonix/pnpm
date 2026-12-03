@@ -1,16 +1,30 @@
 use super::{
-    ALL_CAPABILITIES, Capabilities, IgnoredBuildsScan, PermissionCapability, disambiguated_labels,
-    emit_global_warning, partition_params,
+    Capabilities,
+    IgnoredBuildsScan,
+    PermissionCapability,
+    disambiguated_labels,
 };
 use indexmap::IndexSet;
 use miette::IntoDiagnostic;
 use pnpm_config::SkillsPermission;
-use pnpm_modules_yaml::{Host, write_modules_manifest};
-use pnpm_package_manager::allow_build_key_from_ignored_build;
-use pnpm_reporter::Reporter;
-use pnpm_workspace_manifest_writer::{PermissionValue, set_permissions};
+use pnpm_modules_yaml::{
+    Host,
+    write_modules_manifest,
+};
+use pnpm_package_manager::{
+    allow_build_key_from_ignored_build,
+    skill_approval_key,
+};
+use pnpm_package_name::git_repo_allow_build_key_from_dep_path;
+use pnpm_workspace_manifest_writer::{
+    PermissionValue,
+    set_permissions,
+};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{
+        BTreeMap,
+        BTreeSet,
+    },
     path::Path,
 };
 
@@ -24,7 +38,40 @@ pub(crate) struct PackageDecisions {
     pub(crate) skills: Option<SkillsPermission>,
 }
 
+pub(super) enum PermissionVerdict {
+    Grant,
+    Deny,
+}
+
+impl PermissionVerdict {
+    pub(super) fn for_capabilities(self, capabilities: &Capabilities) -> PackageDecisions {
+        let allowed = match self {
+            Self::Grant => true,
+            Self::Deny => false,
+        };
+        PackageDecisions {
+            build: capabilities.contains(&PermissionCapability::Build).then_some(allowed),
+            skills: capabilities
+                .contains(&PermissionCapability::Skills)
+                .then_some(SkillsPermission::All(allowed)),
+        }
+    }
+}
+
 pub(crate) type Decisions = BTreeMap<String, PackageDecisions>;
+
+pub(crate) fn confirmation(
+    approved: &BTreeSet<String>,
+    pending: &BTreeMap<String, Capabilities>,
+) -> String {
+    let labels = disambiguated_labels(pending.keys().map(String::as_str));
+    let packages = approved
+        .iter()
+        .map(|pkg| format!("{} ({})", labels[pkg.as_str()], capability_list(&pending[pkg])))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("Approve {packages}?")
+}
 
 /// The decisions of one approval run, plus the `skills.dirs` answer that
 /// goes with them. Recording nothing keeps the detected directories.
@@ -57,73 +104,29 @@ pub(super) fn pending_builds_approved(
     decisions: &Decisions,
     pending: &BTreeMap<String, Capabilities>,
 ) -> Vec<String> {
-    decisions
+    pending
         .iter()
-        .filter_map(|(pkg, decided)| {
-            decided.build
-                .filter(|&allowed| {
-                    allowed
-                        && pending
-                            .get(pkg)
-                            .is_some_and(|requested| {
-                                requested.contains(&PermissionCapability::Build)
-                            })
-                })
-                .map(|_| pkg.clone())
+        .filter(|(_, requested)| requested.contains(&PermissionCapability::Build))
+        .filter(|(pkg, _)| {
+            matching_decisions(decisions, pkg)
+                .filter_map(|decision| decision.build)
+                .min()
+                .unwrap_or(false)
         })
+        .map(|(pkg, _)| pkg.clone())
         .collect()
 }
 
-pub(crate) fn confirmation(
-    approved: &BTreeSet<String>,
-    pending: &BTreeMap<String, Capabilities>,
-) -> String {
-    let labels = disambiguated_labels(pending.keys().map(String::as_str));
-    let packages = approved
-        .iter()
-        .map(|pkg| format!("{} ({})", labels[pkg.as_str()], capability_list(&pending[pkg])))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("Approve {packages}?")
-}
-
-/// The decisions of `<pkg>` / `!<pkg>` arguments. A package that is not
-/// awaiting approval is decided for every capability.
-pub(super) fn named_decisions<Reporter: self::Reporter>(
-    params: &[String],
-    pending: &BTreeMap<String, Capabilities>,
-) -> miette::Result<Decisions> {
-    let pending_names: Vec<String> = pending.keys().cloned().collect();
-    let partition = partition_params(params, &pending_names);
-    if !partition.unknown.is_empty() {
-        emit_global_warning::<Reporter>(&format!(
-            "The following packages are not awaiting approval: {}",
-            partition.unknown.join(", "),
-        ));
-    }
-    partition.reject_contradictions()?;
-    let decide = |names: &[String], value: bool| -> Vec<(String, PackageDecisions)> {
-        names
-            .iter()
-            .map(|pkg| {
-                let capabilities: Capabilities = pending
-                    .get(pkg)
-                    .cloned()
-                    .unwrap_or_else(|| ALL_CAPABILITIES.into_iter().collect());
-                let decided = PackageDecisions {
-                    build: capabilities.contains(&PermissionCapability::Build).then_some(value),
-                    skills: capabilities
-                        .contains(&PermissionCapability::Skills)
-                        .then_some(SkillsPermission::All(value)),
-                };
-                (pkg.clone(), decided)
-            })
-            .collect()
-    };
-    Ok(decide(&partition.approved, true)
+fn matching_decisions<'a>(
+    decisions: &'a Decisions,
+    key: &str,
+) -> impl Iterator<Item = &'a PackageDecisions> {
+    let repository =
+        git_repo_allow_build_key_from_dep_path(key).and_then(|repo| decisions.get(repo.as_ref()));
+    decisions
+        .get(key)
         .into_iter()
-        .chain(decide(&partition.denied, false))
-        .collect())
+        .chain(repository)
 }
 
 /// The decisions for `--all`: every capability of every pending package is
@@ -132,15 +135,7 @@ pub(super) fn decisions_for_all(pending: &BTreeMap<String, Capabilities>) -> Dec
     pending
         .iter()
         .map(|(pkg, capabilities)| {
-            (
-                pkg.clone(),
-                PackageDecisions {
-                    build: capabilities.contains(&PermissionCapability::Build).then_some(true),
-                    skills: capabilities
-                        .contains(&PermissionCapability::Skills)
-                        .then_some(SkillsPermission::All(true)),
-                },
-            )
+            (pkg.clone(), PermissionVerdict::Grant.for_capabilities(capabilities))
         })
         .collect()
 }
@@ -177,23 +172,35 @@ pub(super) fn decisions_by_approval(
         .collect()
 }
 
+fn is_decided(decisions: &Decisions, dep_path: &str, capability: PermissionCapability) -> bool {
+    match capability {
+        PermissionCapability::Build => {
+            matching_decisions(decisions, &allow_build_key_from_ignored_build(dep_path))
+                .any(|decided| decided.build.is_some())
+        }
+        PermissionCapability::Skills => {
+            matching_decisions(decisions, &skill_approval_key(dep_path))
+                .any(|decided| decided.skills.is_some())
+                || decisions
+                    .get(&allow_build_key_from_ignored_build(dep_path))
+                    .is_some_and(|decided| decided.skills.is_some())
+        }
+    }
+}
+
 /// Drop the decided entries from `.modules.yaml`'s pending build scripts
 /// and agent skills.
 pub(super) fn clear_decided(scan: IgnoredBuildsScan, decisions: &Decisions) -> miette::Result<()> {
     let Some(mut modules) = scan.modules_manifest else { return Ok(()) };
-    let decided = |dep_path: &str, capability: PermissionCapability| {
-        decisions
-            .get(&allow_build_key_from_ignored_build(dep_path))
-            .is_some_and(|decided| match capability {
-                PermissionCapability::Build => decided.build.is_some(),
-                PermissionCapability::Skills => decided.skills.is_some(),
-            })
-    };
     if let Some(ignored) = modules.ignored_builds.as_mut() {
-        ignored.retain(|dep_path| !decided(dep_path.as_str(), PermissionCapability::Build));
+        ignored.retain(|dep_path| {
+            !is_decided(decisions, dep_path.as_str(), PermissionCapability::Build)
+        });
     }
     if let Some(pending) = modules.pending_skills.as_mut() {
-        pending.retain(|dep_path| !decided(dep_path.as_str(), PermissionCapability::Skills));
+        pending.retain(|dep_path| {
+            !is_decided(decisions, dep_path.as_str(), PermissionCapability::Skills)
+        });
     }
     if modules.ignored_builds.as_ref().is_some_and(IndexSet::is_empty) {
         modules.ignored_builds = None;

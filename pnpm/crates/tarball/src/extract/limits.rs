@@ -1,8 +1,17 @@
 //! The decoded-output budget: how much a tar may make pnpm decode before
 //! its hash is known to match.
 
-use super::{MAX_UNTRUSTED_PREALLOC_BYTES, Read, TarballError};
-use std::{cell::Cell, io};
+pub use pnpm_network::DEFAULT_MAX_TARBALL_UNPACKED_SIZE;
+
+use super::{
+    MAX_UNTRUSTED_PREALLOC_BYTES,
+    Read,
+    TarballError,
+};
+use std::{
+    cell::Cell,
+    io,
+};
 
 /// Error attached to [`TarballError::ReadTarballEntries`] when a
 /// `package.json` entry claims more than [`MAX_UNTRUSTED_PREALLOC_BYTES`].
@@ -23,9 +32,6 @@ pub(crate) fn oversized_manifest_error(file_size: u64) -> TarballError {
         OversizedManifestError { file_size },
     ))
 }
-
-/// Default of the payload ceiling a [`TarLimits`] starts from.
-pub const DEFAULT_MAX_TARBALL_UNPACKED_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Ceiling on the tar bytes that are not regular-file payload: entry
 /// headers, extension headers, padding, the end-of-archive marker, and the
@@ -56,6 +62,10 @@ impl Default for TarLimits {
 }
 
 impl TarLimits {
+    pub(crate) fn max_payload(self) -> u64 {
+        self.max_payload
+    }
+
     /// Every byte a tar under these limits may decode to.
     pub(crate) fn max_decoded(self) -> u64 {
         self.max_payload.saturating_add(self.max_non_payload)
@@ -72,14 +82,15 @@ impl TarLimits {
     /// worked before tars existed.
     #[must_use]
     pub fn with_unpacked_size(self, unpacked_size: Option<usize>) -> Self {
-        let unpacked_size = unpacked_size.and_then(|size| u64::try_from(size).ok());
+        let unpacked_size = unpacked_size.map(u64::try_from).and_then(Result::ok);
         Self { unpacked_size, ..self }
     }
 
     /// The limits for an archive that turned out to be a plain tar.
     pub(crate) fn for_tar(self) -> Self {
-        let max_payload =
-            self.unpacked_size.map_or(self.max_payload, |size| size.min(self.max_payload));
+        let max_payload = self.unpacked_size
+            .map(|size| size.min(self.max_payload))
+            .unwrap_or(self.max_payload);
         Self { max_payload, unpacked_size: None, ..self }
     }
 }
@@ -133,21 +144,14 @@ impl TarBudget {
     }
 
     /// Check a walk over a buffered archive that stopped `consumed` bytes in:
-    /// the non-payload limit, an archive that is not empty, and its trailer.
-    pub(crate) fn check_buffered_end(
-        &self,
-        tar_data: &[u8],
-        consumed: u64,
-    ) -> Result<(), TarballError> {
+    /// the non-payload limit and an archive that is not empty. What follows
+    /// the end-of-archive marker is ignored, as node-tar ignores it.
+    pub(crate) fn check_buffered_end(&self, consumed: u64) -> Result<(), TarballError> {
         self.check_consumed(consumed)?;
         if consumed == 0 {
             return Err(empty_archive_error());
         }
-        let rest = usize::try_from(consumed)
-            .ok()
-            .and_then(|start| tar_data.get(start..))
-            .unwrap_or_default();
-        check_trailer(rest)
+        Ok(())
     }
 
     /// Fail a walk whose reader overran a limit that a caller swallowed, as
@@ -301,8 +305,8 @@ fn rejected_entry_path_error(error: RejectedEntryPathError) -> TarballError {
 /// instead of silently landing outside the store.
 ///
 /// An entry that is only one segment long keeps that segment. Such an
-/// entry sits at the archive root — beside `package/`, or in a flat
-/// archive with no wrapping directory at all — so there is no
+/// entry sits at the archive root (beside `package/`, or in a flat
+/// archive with no wrapping directory at all) so there is no
 /// top-level directory on it to drop, and pnpm keys it by its own name
 /// (`parseString` in `parseTarball.ts` advances past the first
 /// separator, which a single segment has none of). Dropping the segment
@@ -317,7 +321,13 @@ fn rejected_entry_path_error(error: RejectedEntryPathError) -> TarballError {
 /// pass the `to_string_lossy` rendering, which coerces non-UTF-8 bytes
 /// to U+FFFD per component.
 pub(crate) fn clean_archive_entry_path(raw: &str) -> Result<String, TarballError> {
-    let Some(mut parts) = archive_entry_segments(raw) else {
+    // npm's `strip: 1` drops the empty first component of a path that starts
+    // with `/`, and node-tar then drops the leading `/` of what is left.
+    let (relative, has_top_level_dir) = match raw.strip_prefix('/') {
+        Some(_) => (raw.trim_start_matches('/'), false),
+        None => (raw, true),
+    };
+    let Some(mut parts) = archive_entry_segments(relative) else {
         return Err(rejected_entry_path_error(RejectedEntryPathError::NonNormalComponent {
             raw: raw.to_string(),
         }));
@@ -327,7 +337,9 @@ pub(crate) fn clean_archive_entry_path(raw: &str) -> Result<String, TarballError
             raw: raw.to_string(),
         }));
     }
-    if parts.len() > 1 {
+    // The removed component is the top-level directory, or else a leading
+    // `.` that names the package directory itself.
+    if parts.len() > 1 && (has_top_level_dir || parts[0] == ".") {
         parts.remove(0);
     }
     Ok(parts.join("/"))
@@ -338,8 +350,8 @@ pub(crate) fn clean_archive_entry_path(raw: &str) -> Result<String, TarballError
 ///
 /// `\` is treated as a separator, as pnpm does before it validates
 /// (`parseTarball.ts`). Without that, a Windows-built entry keeps its
-/// backslashes verbatim on Unix — where they are ordinary filename
-/// characters — and the resulting key travels through the `index.db`
+/// backslashes verbatim on Unix (where they are ordinary filename
+/// characters) and the resulting key travels through the `index.db`
 /// both implementations share to a reader that *does* treat them as
 /// separators.
 ///
